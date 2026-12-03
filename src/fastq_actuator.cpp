@@ -498,7 +498,9 @@ void FastqCodecActuator::mappingFastqGen2(const uint8_t* base, uint32_t baseLeng
     uint32_t bestIsPair = 0;
     uint32_t bestUnmatches = UINT32_MAX;
     uint32_t bestAlign4 = 0;
-    uint32_t bestPos = UINT32_MAX;
+    /* Base offsets into a reference can exceed 4 Gbp (wheat, oat, ...), so the
+       match position must be computed and stored in 64 bits. */
+    uint64_t bestPos = UINT64_MAX;
     const uint64_t xSquashTab[2] = {0xFCFFFFFFFFFFFFFF, 0xFCFFFFFFFFFFFFFF};
 
     /* case 1: base length is not greater than reference index corresponding base length */
@@ -604,7 +606,7 @@ void FastqCodecActuator::mappingFastqGen2(const uint8_t* base, uint32_t baseLeng
                 unmatches += ((ch >> (6 - (m << 1)) & 0x3) != (mappingTable[align4Curr].rightUnalign[matchPair][m]));
             }
             if (unmatches < bestUnmatches) {
-                bestPos = (matchPos << 2) - (lOffset << 2) - mappingTable[align4Curr].leftUnalignLen[matchPair];
+                bestPos = ((uint64_t)matchPos << 2) - ((uint64_t)lOffset << 2) - mappingTable[align4Curr].leftUnalignLen[matchPair];
                 bestPosInRefe = matchPos - lOffset;
                 bestIsPair = matchPair;
                 bestAlign4 = align4Curr;
@@ -683,7 +685,7 @@ void FastqCodecActuator::mappingFastqGen2(const uint8_t* base, uint32_t baseLeng
                     unmatches += ((ch >> (6 - (m << 1)) & 0x3) != (mappingTable[align4Curr].rightUnalign[matchPair][m]));
                 }
                 if (unmatches < bestUnmatches) {
-                    bestPos = (matchPos << 2) - (lOffset << 2) - mappingTable[align4Curr].leftUnalignLen[matchPair];
+                    bestPos = ((uint64_t)matchPos << 2) - ((uint64_t)lOffset << 2) - mappingTable[align4Curr].leftUnalignLen[matchPair];
                     bestPosInRefe = matchPos - lOffset;
                     bestIsPair = matchPair;
                     bestAlign4 = align4Curr;
@@ -1208,6 +1210,7 @@ int32_t FastqCodecActuator::compressBaseWithRef() {
         uint32_t runStart = 0;
         uint32_t runLen = 0;
         uint32_t prevRunEnd = 0;
+        uint32_t runCount = 0;
         for (uint64_t n = 0; n < baseNCount; ++n) {
             const uint32_t pos = baseNPosBuffer[n];
             appendVarint(deltaBuf, pos - prevPos);
@@ -1218,6 +1221,7 @@ int32_t FastqCodecActuator::compressBaseWithRef() {
                     appendVarint(gapsBuf, runStart - prevRunEnd);
                     appendVarint(lensBuf, runLen);
                     prevRunEnd = prevPos + 1;
+                    runCount++;
                 }
                 runStart = pos;
                 runLen = 1;
@@ -1227,6 +1231,7 @@ int32_t FastqCodecActuator::compressBaseWithRef() {
         if (runLen != 0) {
             appendVarint(gapsBuf, runStart - prevRunEnd);
             appendVarint(lensBuf, runLen);
+            runCount++;
         }
         const uint32_t absBytes = (uint32_t)(baseNCount << 2);
         const uint32_t deltaBytes = (uint32_t)deltaBuf.size();
@@ -1259,7 +1264,7 @@ int32_t FastqCodecActuator::compressBaseWithRef() {
         metaSubs["sname"] = nposName;
         /* Entry count: positions for the first two forms, runs for "nposr". */
         metaSubs["count"] = (Json::Value::UInt)(strcmp(nposName, "nposr") == 0
-                                                    ? lensBuf.size()
+                                                    ? runCount
                                                     : (size_t)baseNCount);
         metaStreams.append(metaSubs);
         outBlockPtr->setDataLen(outBlockPtr->getDataLen() + nposIo->data_len);
