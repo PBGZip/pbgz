@@ -65,6 +65,10 @@ private:
     int32_t encodeTypedColumn(uint32_t fieldIdx, CoderType type, const uint8_t* data, size_t size,
                               Json::Value& streamMeta, const char* name, const char* mode);
 
+    /* Aux tags: archive strips the tag sequence into a per-block table and
+       codes the values typed (the SAM opt_strip_t layout); fast is raw. */
+    int32_t encodeTagsColumn(Json::Value& streamMeta);
+
     /* Archive QNAME: coder_qname fed one name per line. */
     int32_t encodeQnameArchive(const uint8_t* qnameStream, size_t qnameStreamSize,
                                Json::Value& streamMeta, const char* name = "QNAME",
@@ -84,6 +88,9 @@ private:
     /* Archive CIGAR: the SAM text form, one record per line (best for short reads). */
     int32_t encodeCigarText(Json::Value& streamMeta);
     int32_t encodeQualColumn(Json::Value& streamMeta);
+
+    /* Read lengths: archive stores only records whose CIGAR does not imply them. */
+    int32_t encodeLseqColumn(Json::Value& streamMeta);
 
     /* SEQ against a reference: per-base diff stream, or plain text SEQ when no reference is usable. */
     int32_t encodeSeqColumnRef(Json::Value& streamMeta);

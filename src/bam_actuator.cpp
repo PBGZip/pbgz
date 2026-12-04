@@ -551,6 +551,52 @@ static inline bool bamIsActg(uint8_t ch)
 static inline uint32_t cigLen(uint32_t v) { return v >> 4; }
 static inline uint32_t cigOp(uint32_t v) { return v & 0xf; }
 
+/* Byte length of one BAM aux value at p, or false when the type/length is bad. */
+static bool bamAuxValueLen(const uint8_t* p, const uint8_t* end, uint8_t type, size_t& len)
+{
+    const size_t avail = (size_t)(end - p);
+    size_t n = 0;
+    switch (type) {
+        case 'A': case 'c': case 'C': n = 1; break;
+        case 's': case 'S': n = 2; break;
+        case 'i': case 'I': case 'f': n = 4; break;
+        case 'Z': case 'H': {
+            const uint8_t* z = (const uint8_t*)memchr(p, 0, avail);
+            if (z == nullptr) {
+                return false;
+            }
+            len = (size_t)(z - p) + 1;
+            return true;
+        }
+        case 'B': {
+            if (avail < 5) {
+                return false;
+            }
+            size_t elem = 0;
+            switch (p[0]) {
+                case 'c': case 'C': elem = 1; break;
+                case 's': case 'S': elem = 2; break;
+                case 'i': case 'I': case 'f': elem = 4; break;
+                default: return false;
+            }
+            int32_t count = 0;
+            memcpy(&count, p + 1, sizeof(count));
+            if (count < 0 || (uint64_t)5 + (uint64_t)count * elem > (uint64_t)avail) {
+                return false;
+            }
+            len = 5 + (size_t)count * elem;
+            return true;
+        }
+        default:
+            return false;
+    }
+    if (n > avail) {
+        return false;
+    }
+    len = n;
+    return true;
+}
+
 /* Shared by encoder and decoder so the per-record reference decision is symmetric. */
 static bool seqRefEligible(uint32_t flag, int32_t refId, int32_t pos,
                            const uint32_t* ops, size_t nOps, int32_t lSeq,
@@ -616,8 +662,8 @@ static int32_t bamTlenCompute(int64_t flag, int64_t refId, int64_t pos,
         return 0;
     if (refId < 0 || pos < 0 || nextPos < 0)
         return 0;
-    if (!(nextRefId == refId || nextRefId >= 0))
-        return 0;   /* '=' or a real reference */
+    if (nextRefId != refId)
+        return 0;   /* a mate on another reference has no template length */
     return samTemplateLen(pos, nextPos, selfSpan, mateSpan, minusOne);
 }
 
@@ -674,7 +720,12 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
         if (picked == CoderType::FC && (size <= FC_MIN_LEN || size >= FC_MAX_LEN)) {
             picked = CoderType::BWT_CM;
         }
-        coder = makeEncoderOfType(picked, io.get(), false, CoderType::BWT_CM);
+        if (fieldIdx == SAM_TLEN) {
+            /* The SAM path writes TLEN exceptions at the coder's default level. */
+            coder = CoderFactory::makeEncoder(picked, io.get());
+        } else {
+            coder = makeEncoderOfType(picked, io.get(), false, CoderType::BWT_CM);
+        }
     } else {
         coder = makeFieldEncoder(fieldIdx, fallback, io.get(), false);
     }
@@ -687,7 +738,6 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
     Json::Value m;
-    m["field"] = fieldIdx;
     m["name"] = name;
     m["mode"] = mode;
     m["srclen"] = (Json::Value::UInt)size;
@@ -700,6 +750,300 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
     return (int32_t)io->data_len;
 }
 
+
+int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
+{
+    auto rawTags = [&]() -> int32_t {
+        std::vector<uint8_t> tagLenStream;
+        tagLenStream.reserve(cols->tagsLen.size() * 2);
+        for (size_t i = 0; i < cols->tagsLen.size(); ++i) {
+            putUvarint(tagLenStream, cols->tagsLen[i]);
+        }
+        if (encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, tagLenStream.data(),
+                         tagLenStream.size(), streamMeta, "TAGS_N", "varint") < 0) {
+            return -1;
+        }
+        return encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, cols->tags.data(),
+                            cols->tags.size(), streamMeta, "TAGS", "bytes");
+    };
+
+    if (compressMode() != PBGZ_MODE_ARCHIVE || cols->tags.empty()) {
+        return rawTags();
+    }
+
+    /* The SAM archive's opt_strip layout: a per-block table of tag/type
+       sequences, one index per record, and one values stream.  Values are
+       tried as typed (varint/length+bytes) and as text; the smaller wins. */
+    std::map<std::string, uint32_t> seqMap;
+    std::vector<std::vector<std::pair<std::string, std::string>>> seqs;
+    std::vector<uint8_t> sidx;
+    std::vector<uint8_t> typed;
+    std::vector<uint8_t> text;
+    bool textOk = true;
+    sidx.reserve(cols->nRecords * 2);
+    typed.reserve(cols->tags.size());
+    text.reserve(cols->tags.size());
+
+    size_t off = 0;
+    for (uint32_t r = 0; r < cols->nRecords; ++r) {
+        const uint8_t* p = cols->tags.data() + off;
+        const uint8_t* end = p + cols->tagsLen[r];
+        off += cols->tagsLen[r];
+        std::string key;
+        std::vector<std::pair<std::string, std::string>> entries;
+        while (p < end) {
+            if ((size_t)(end - p) < 3) {
+                return rawTags();
+            }
+            const uint8_t type = p[2];
+            size_t vlen = 0;
+            if (!bamAuxValueLen(p + 3, end, type, vlen)) {
+                return rawTags();
+            }
+            key.append((const char*)p, 3);
+            entries.emplace_back(std::string((const char*)p, 2),
+                                 std::string(1, (char)type));
+            switch (type) {
+                case 'c': {
+                    int8_t v = 0;
+                    memcpy(&v, p + 3, 1);
+                    putSvarint(typed, (int64_t)v);
+                    if (textOk) {
+                        char buf[16];
+                        const int n = snprintf(buf, sizeof(buf), "%d", (int)v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 'C': {
+                    const uint8_t v = p[3];
+                    putUvarint(typed, v);
+                    if (textOk) {
+                        char buf[16];
+                        const int n = snprintf(buf, sizeof(buf), "%u", (unsigned)v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 's': {
+                    int16_t v = 0;
+                    memcpy(&v, p + 3, 2);
+                    putSvarint(typed, (int64_t)v);
+                    if (textOk) {
+                        char buf[16];
+                        const int n = snprintf(buf, sizeof(buf), "%d", (int)v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 'S': {
+                    uint16_t v = 0;
+                    memcpy(&v, p + 3, 2);
+                    putUvarint(typed, v);
+                    if (textOk) {
+                        char buf[16];
+                        const int n = snprintf(buf, sizeof(buf), "%u", (unsigned)v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 'i': {
+                    int32_t v = 0;
+                    memcpy(&v, p + 3, 4);
+                    putSvarint(typed, (int64_t)v);
+                    if (textOk) {
+                        char buf[24];
+                        const int n = snprintf(buf, sizeof(buf), "%d", v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 'I': {
+                    uint32_t v = 0;
+                    memcpy(&v, p + 3, 4);
+                    putUvarint(typed, v);
+                    if (textOk) {
+                        char buf[24];
+                        const int n = snprintf(buf, sizeof(buf), "%u", v);
+                        text.insert(text.end(), buf, buf + n);
+                    }
+                    break;
+                }
+                case 'A':
+                    typed.push_back(p[3]);
+                    if (textOk) {
+                        text.push_back(p[3]);
+                    }
+                    break;
+                case 'Z': case 'H':
+                    putUvarint(typed, vlen);
+                    typed.insert(typed.end(), p + 3, p + 3 + vlen);
+                    if (textOk) {
+                        /* SAM text has no trailing NUL. */
+                        text.insert(text.end(), p + 3, p + 3 + vlen - 1);
+                    }
+                    break;
+                case 'f': case 'B':
+                    putUvarint(typed, vlen);
+                    typed.insert(typed.end(), p + 3, p + 3 + vlen);
+                    textOk = false;
+                    break;
+                default:
+                    return rawTags();
+            }
+            if (textOk) {
+                text.push_back('\t');
+            }
+            p += 3 + vlen;
+        }
+        if (textOk) {
+            if (entries.empty()) {
+                text.push_back('\n');
+            } else {
+                text.back() = '\n';
+            }
+        }
+        auto it = seqMap.find(key);
+        uint32_t id;
+        if (it == seqMap.end()) {
+            if (seqs.size() >= 4096) {
+                return rawTags();
+            }
+            id = (uint32_t)seqs.size();
+            seqMap.emplace(key, id);
+            seqs.push_back(std::move(entries));
+        } else {
+            id = it->second;
+        }
+        putUvarint(sidx, id);
+    }
+
+    auto encodeBlob = [&](const std::vector<uint8_t>& blob, CoderType type,
+                          std::vector<uint8_t>& out, Json::Value& coderMeta) -> uint32_t {
+        if (blob.empty()) {
+            return 0;
+        }
+        std::vector<uint8_t> buf(blob.size() * 2 + (1u << 20));
+        std::shared_ptr<coder_io> io =
+            std::make_shared<coder_io>(buf.data(), (int32_t)buf.size(), &ioErrSink, "OPTION");
+        std::shared_ptr<coder> c = makeEncoderOfType(type, io.get(), false, type);
+        if (c == nullptr) {
+            return 0;
+        }
+        c->encode_line(blob.data(), (uint32_t)blob.size());
+        c->encode_flush();
+        if (io->err != coder_io::IO_OK) {
+            return 0;
+        }
+        out.assign(buf.data(), buf.data() + io->data_len);
+        coderMeta = io->meta;
+        return (uint32_t)io->data_len;
+    };
+
+    std::vector<uint8_t> sidxBytes, typedBytes, textBytes;
+    Json::Value sidxCoder, typedCoder, textCoder;
+    const uint32_t sidxDst = encodeBlob(sidx, CoderType::BWT_CM, sidxBytes, sidxCoder);
+    uint32_t typedDst = encodeBlob(typed, CoderType::BWT_CM, typedBytes, typedCoder);
+    if (typedDst > 0 && typed.size() > FC_MIN_LEN && typed.size() < FC_MAX_LEN) {
+        std::vector<uint8_t> fcBytes;
+        Json::Value fcCoder;
+        const uint32_t fcDst = encodeBlob(typed, CoderType::FC, fcBytes, fcCoder);
+        if (fcDst > 0 && fcDst < typedDst) {
+            typedBytes.swap(fcBytes);
+            typedCoder = fcCoder;
+            typedDst = fcDst;
+        }
+    }
+    const uint32_t textDst =
+        textOk ? encodeBlob(text, CoderType::BWT_CM, textBytes, textCoder) : 0;
+    if (sidxDst == 0 || (typedDst == 0 && textDst == 0)) {
+        return rawTags();
+    }
+    const bool useTyped = (textDst == 0) || (typedDst > 0 && typedDst + 8 < textDst);
+    const std::vector<uint8_t>& bestBytes = useTyped ? typedBytes : textBytes;
+    const uint32_t bestDst = useTyped ? typedDst : textDst;
+    const uint32_t bestSrc =
+        useTyped ? (uint32_t)typed.size() : (uint32_t)text.size();
+
+    auto commit = [&](const std::vector<uint8_t>& bytes, const std::vector<uint8_t>& plain,
+                      const char* name, const char* mode, uint32_t srcLen, uint32_t dstLen,
+                      const Json::Value& coder) -> int32_t {
+        if (dstLen > 0) {
+            const size_t at = (size_t)outBlockPtr->getDataLen();
+            if (at + bytes.size() > outBlockPtr->getBufferSize()) {
+                if (0 != outBlockPtr->ensureCapacity(at + bytes.size())) {
+                    return -1;
+                }
+            }
+            memcpy(outBlockPtr->getBuffer() + at, bytes.data(), bytes.size());
+            outBlockPtr->setDataLen((int64_t)(at + bytes.size()));
+        }
+        Json::Value m;
+        m["name"] = name;
+        m["mode"] = mode;
+        m["srclen"] = (Json::Value::UInt)srcLen;
+        m["dstlen"] = (Json::Value::UInt)dstLen;
+        m["coder"] = coder;
+        appendColumnChecksum(columnChecksums_, name, plain.data(), plain.size(),
+                             (int64_t)dstLen);
+        streamMeta.append(m);
+        return 0;
+    };
+
+    /* Also build the raw candidate: either layout can win depending on how
+       constant the tag set is, and the per-block choice keeps both safe. */
+    std::vector<uint8_t> rawLens;
+    rawLens.reserve(cols->nRecords * 2);
+    for (size_t i = 0; i < cols->tagsLen.size(); ++i) {
+        putUvarint(rawLens, cols->tagsLen[i]);
+    }
+    std::vector<uint8_t> rawLensBytes, rawBytesEnc;
+    Json::Value rawLensCoder, rawCoderMeta;
+    const uint32_t rawLensDst =
+        encodeBlob(rawLens, CoderType::BWT_CM, rawLensBytes, rawLensCoder);
+    const uint32_t rawDst = encodeBlob(cols->tags, CoderType::BWT_CM, rawBytesEnc,
+                                       rawCoderMeta);
+    const uint32_t stripDst = sidxDst + bestDst;
+    if (rawDst > 0 && (stripDst == 0 || rawDst + rawLensDst <= stripDst)) {
+        if (commit(rawLensBytes, rawLens, "TAGS_N", "varint", (uint32_t)rawLens.size(),
+                   rawLensDst, rawLensCoder) < 0) {
+            return -1;
+        }
+        if (commit(rawBytesEnc, cols->tags, "TAGS", "bytes",
+                   (uint32_t)cols->tags.size(), rawDst, rawCoderMeta) < 0) {
+            return -1;
+        }
+        recordBamFieldStats(pbgzEngine, SAM_FIELD_COUNT, (uint32_t)cols->tags.size(),
+                            rawLensDst + rawDst);
+        return 0;
+    }
+
+    if (commit(sidxBytes, sidx, "TAGS_SIDX", "tag-sidx", (uint32_t)sidx.size(), sidxDst,
+               sidxCoder) < 0) {
+        return -1;
+    }
+    Json::Value& head = streamMeta[streamMeta.size() - 1];
+    /* Compact table: every entry is "TTt" (tag+type), sequences end with '\n'. */
+    std::string seqTable;
+    for (const auto& seq : seqs) {
+        for (const auto& e : seq) {
+            seqTable += e.first;
+            seqTable += e.second;
+        }
+        seqTable.push_back('\n');
+    }
+    head["optseq"] = seqTable;
+    head["tagtyped"] = (Json::Value::UInt)(useTyped ? 1 : 0);
+
+    if (commit(bestBytes, useTyped ? typed : text, "TAGS_VALS",
+               useTyped ? "tag-vals" : "tag-vals-text", bestSrc, bestDst,
+               useTyped ? typedCoder : textCoder) < 0) {
+        return -1;
+    }
+    recordBamFieldStats(pbgzEngine, SAM_FIELD_COUNT, (uint32_t)cols->tags.size(),
+                        sidxDst + bestDst);
+    return 0;
+}
 
 int32_t BamCodecActuator::encodeQnameColumn(const uint8_t* qnameStream, size_t qnameStreamSize,
                                             uint32_t nRecords, Json::Value& streamMeta)
@@ -789,7 +1133,6 @@ int32_t BamCodecActuator::encodeQnameColumn(const uint8_t* qnameStream, size_t q
                     const uint32_t dst =
                         (uint32_t)(outBlockPtr->getDataLen() - before);
                     Json::Value m;
-                    m["field"] = SAM_QNAME;
                     m["name"] = "QNAME";
                     m["mode"] = "samqname";
                     m["srclen"] = (Json::Value::UInt)qnameStreamSize;
@@ -835,7 +1178,6 @@ int32_t BamCodecActuator::encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* d
     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
     Json::Value m;
-    m["field"] = fieldIdx;
     m["name"] = name;
     m["mode"] = "block";
     m["srclen"] = (Json::Value::UInt)size;
@@ -863,7 +1205,6 @@ int32_t BamCodecActuator::encodeTypedColumn(uint32_t fieldIdx, CoderType type,
     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
     Json::Value m;
-    m["field"] = fieldIdx;
     m["name"] = name;
     m["mode"] = mode;
     m["srclen"] = (Json::Value::UInt)size;
@@ -904,7 +1245,6 @@ int32_t BamCodecActuator::encodeQnameArchive(const uint8_t* qnameStream, size_t 
     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
     Json::Value m;
-    m["field"] = SAM_QNAME;
     m["name"] = name;
     m["mode"] = (mode != nullptr) ? mode
                                    : ((type == CoderType::AFFIX_MATCH) ? "affix" : "qname");
@@ -1004,7 +1344,6 @@ int32_t BamCodecActuator::encodePnextColumn(Json::Value& streamMeta)
     }
 
     Json::Value m;
-    m["field"] = SAM_PNEXT;
     m["name"] = "PNEXT";
     m["mode"] = "pnext_qname_rebuild";
     m["srclen"] = (Json::Value::UInt)(cols->nextPos.size() * 4);
@@ -1115,40 +1454,30 @@ int32_t BamCodecActuator::encodeTlenColumn(Json::Value& streamMeta)
             excVals.push_back(v);
         }
     }
-    /* payload: [u8 conv][ (varint lineDelta)(svarint value) ]* */
+    if (excLines.empty()) {
+        bool allZero = true;
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            if (cols->tlen[r] != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero) {
+            return 0;
+        }
+    }
+    /* The SAM layout always keeps the exception form (the convention is a
+       per-block vote); only blocks with no exceptions carry a one-byte marker. */
     std::vector<uint8_t> opt;
-    size_t optBytes = 1;
+    opt.push_back((uint8_t)(minusOne ? 1 : 0));
     uint32_t prevLine = 0;
     for (size_t i = 0; i < excLines.size(); ++i) {
-        optBytes += (size_t)varintLenU(excLines[i] - prevLine);
+        putUvarint(opt, excLines[i] - prevLine);
         prevLine = excLines[i];
-        uint64_t zz = (excVals[i] < 0) ? (~((uint64_t)excVals[i]) << 1) | 1u
-                                       : ((uint64_t)excVals[i] << 1);
-        optBytes += (size_t)varintLenU(zz);
+        putSvarint(opt, excVals[i]);
     }
-    size_t plainBytes = 0;
-    for (uint32_t r = 0; r < cols->nRecords; ++r) {
-        const int64_t v = cols->tlen[r];
-        const uint64_t zz = (v < 0) ? (~((uint64_t)v) << 1) | 1u : ((uint64_t)v << 1);
-        plainBytes += (size_t)varintLenU(zz);
-    }
-    if (optBytes < plainBytes) {
-        opt.push_back((uint8_t)(minusOne ? 1 : 0));
-        prevLine = 0;
-        for (size_t i = 0; i < excLines.size(); ++i) {
-            putUvarint(opt, excLines[i] - prevLine);
-            prevLine = excLines[i];
-            putSvarint(opt, excVals[i]);
-        }
-        return encodeColumn(SAM_TLEN, CoderType::BWT_CM, opt.data(), opt.size(),
-                            streamMeta, "TLEN_R", "rebuild");
-    }
-    std::vector<uint8_t> buf;
-    buf.reserve(cols->tlen.size() * 2);
-    for (size_t i = 0; i < cols->tlen.size(); ++i)
-        putSvarint(buf, cols->tlen[i]);
-    return encodeColumn(SAM_TLEN, CoderType::BWT_CM, buf.data(), buf.size(),
-                        streamMeta, "TLEN", "varint");
+    return encodeColumn(SAM_TLEN, CoderType::BWT_CM, opt.data(), opt.size(),
+                        streamMeta, "TLEN_R", "rebuild");
 }
 
 int32_t BamCodecActuator::encodeCigarText(Json::Value& streamMeta)
@@ -1201,7 +1530,6 @@ int32_t BamCodecActuator::encodeCigarText(Json::Value& streamMeta)
     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
     Json::Value m;
-    m["field"] = SAM_CIGAR;
     m["name"] = "CIGAR";
     m["mode"] = "cigar-text";
     m["srclen"] = (Json::Value::UInt)allText.size();
@@ -1251,6 +1579,64 @@ bool BamCodecActuator::seqReferenceUsable()
         }
     }
     return refeUsableForSeq;
+}
+
+int32_t BamCodecActuator::encodeLseqColumn(Json::Value& streamMeta)
+{
+    if (compressMode() != PBGZ_MODE_ARCHIVE) {
+        /* Fast keeps the plain length column. */
+        std::vector<uint8_t> stream;
+        stream.reserve(cols->lSeq.size() * 2);
+        for (size_t i = 0; i < cols->lSeq.size(); ++i) {
+            putUvarint(stream, cols->lSeq[i]);
+        }
+        return encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, stream.data(), stream.size(),
+                            streamMeta, "L_SEQ", "varint", SAM_SEQ);
+    }
+
+    /* SAM archive's baselen: the CIGAR implies M/I/S/=/X, so only records
+       whose real length differs need to carry it. */
+    std::vector<uint32_t> excLine;
+    std::vector<uint32_t> excLen;
+    size_t cOff = 0;
+    for (uint32_t r = 0; r < cols->nRecords; ++r) {
+        const uint32_t nOps = cols->cigarLen[r];
+        uint32_t derived = 0;
+        for (uint32_t k = 0; k < nOps; ++k) {
+            const uint32_t v = cols->cigar[cOff + k];
+            const uint32_t op = cigOp(v);
+            if (op == 0 || op == 1 || op == 4 || op == 7 || op == 8) {
+                derived += cigLen(v);
+            }
+        }
+        cOff += nOps;
+        if (derived != cols->lSeq[r]) {
+            excLine.push_back(r);
+            excLen.push_back(cols->lSeq[r]);
+        }
+    }
+
+    std::vector<uint8_t> blob;
+    blob.reserve(excLine.size() * 4 + 1);
+    uint32_t prev = 0;
+    for (uint32_t r : excLine) {
+        putUvarint(blob, r - prev);
+        prev = r;
+    }
+    for (uint32_t len : excLen) {
+        putUvarint(blob, len);
+    }
+    if (blob.empty()) {
+        /* A one-byte marker keeps a stream (and its meta) in the block. */
+        blob.push_back(0);
+    }
+    /* SAM's baselen stream is always BWT (it is too small for coder_fc). */
+    if (encodeTypedColumn(SAM_SEQ, CoderType::BWT_CM, blob.data(), blob.size(), streamMeta,
+                          "L_SEQ", "derived") < 0) {
+        return -1;
+    }
+    streamMeta[streamMeta.size() - 1]["count"] = (Json::Value::UInt)excLine.size();
+    return 0;
 }
 
 int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
@@ -1834,7 +2220,6 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
         outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
 
         Json::Value m;
-        m["field"] = SAM_QUAL;
         m["name"] = "QUAL";
         m["mode"] = "qual";
         m["srclen"] = (Json::Value::UInt)cols->qual.size();
@@ -1951,17 +2336,11 @@ int32_t BamCodecActuator::compress()
         return -1;
     }
 
-    /* Read length is needed to split SEQ/QUAL back into records. */
-    std::vector<uint8_t> lseqStream;
-    for (size_t i = 0; i < cols->lSeq.size(); ++i) {
-        putUvarint(lseqStream, (uint64_t)cols->lSeq[i]);
-    }
-    if (encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, lseqStream.data(), lseqStream.size(), streamMeta,
-                     "L_SEQ", "varint", SAM_SEQ) < 0) {
+    if (encodeCigarColumn(streamMeta) < 0) {
         return -1;
     }
-
-    if (encodeCigarColumn(streamMeta) < 0) {
+    /* Read lengths must follow CIGAR: the archive stores only the exceptions. */
+    if (encodeLseqColumn(streamMeta) < 0) {
         return -1;
     }
     if (encodePnextColumn(streamMeta) < 0) {
@@ -1980,17 +2359,8 @@ int32_t BamCodecActuator::compress()
         return -1;
     }
 
-    /* Aux tags: payload + per-record length. */
-    std::vector<uint8_t> tagLenStream;
-    for (size_t i = 0; i < cols->tagsLen.size(); ++i) {
-        putUvarint(tagLenStream, cols->tagsLen[i]);
-    }
-    if (encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, tagLenStream.data(), tagLenStream.size(), streamMeta,
-                     "TAGS_N", "varint") < 0) {
-        return -1;
-    }
-    if (encodeColumn(SAM_FIELD_COUNT, CoderType::BWT_CM, cols->tags.data(), cols->tags.size(), streamMeta,
-                     "TAGS", "bytes") < 0) {
+    /* Aux tags: archive uses the SAM opt_strip_t layout. */
+    if (encodeTagsColumn(streamMeta) < 0) {
         return -1;
     }
 
@@ -2003,7 +2373,6 @@ int32_t BamCodecActuator::compress()
     bamMeta["records"] = cols->nRecords;
     bamMeta["streams"] = streamMeta;
     bamMeta["colchk"] = (Json::Value::UInt)1;
-    bamMeta["profile"] = (compressMode() == PBGZ_MODE_ARCHIVE) ? "archive" : "fast";
     if (qnameSplitNseg_ > 0) {
         Json::Value qs(Json::objectValue);
         qs["sep"] = qnameSplitSep_;
@@ -2287,6 +2656,13 @@ int32_t BamCodecActuator::decompress()
     std::vector<uint32_t> lSeq(nRec);
     std::vector<std::vector<uint32_t>> cigar(nRec);
     std::vector<uint32_t> tagsLen(nRec);
+
+    /* Archive opt_strip_t state. */
+    bool tagStrip = false;
+    bool tagTyped = false;
+    std::vector<std::vector<std::pair<std::string, std::string>>> tagSeqs;
+    std::vector<uint8_t> tagSidxRaw;
+    std::vector<uint8_t> tagValsRaw;
 
     /* TLEN rebuild state (TLEN_R column) */
     bool tlenHasConv = false;
@@ -2860,6 +3236,45 @@ int32_t BamCodecActuator::decompress()
             for (uint32_t r = 0; r < nRec; ++r) {
                 mapq[r] = raw[r];
             }
+        } else if (name == "L_SEQ" && sm["mode"].asString() == "derived") {
+            for (uint32_t r = 0; r < nRec; ++r) {
+                uint32_t derived = 0;
+                for (uint32_t v : cigar[r]) {
+                    const uint32_t op = cigOp(v);
+                    if (op == 0 || op == 1 || op == 4 || op == 7 || op == 8) {
+                        derived += cigLen(v);
+                    }
+                }
+                lSeq[r] = derived;
+            }
+            const uint32_t cnt = sm["count"].asUInt();
+            if (cnt > 0) {
+                const uint8_t* rp = raw.data();
+                const uint8_t* rend = raw.data() + raw.size();
+                std::vector<uint32_t> lines(cnt);
+                uint32_t ordinal = 0;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    uint64_t step = 0;
+                    if (!readVarint(rp, rend, step)) {
+                        LOG_ERROR("BAM L_SEQ: exception ordinal truncated");
+                        return -1;
+                    }
+                    ordinal += (uint32_t)step;
+                    lines[i] = ordinal;
+                }
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    uint64_t len = 0;
+                    if (!readVarint(rp, rend, len) || lines[i] >= nRec) {
+                        LOG_ERROR("BAM L_SEQ: exception length truncated");
+                        return -1;
+                    }
+                    lSeq[lines[i]] = (uint32_t)len;
+                }
+                if (rp != rend) {
+                    LOG_ERROR("BAM L_SEQ: trailing exception bytes");
+                    return -1;
+                }
+            }
         } else if (name == "L_SEQ") {
             for (uint32_t r = 0; r < nRec; ++r) {
                 uint64_t v = 0;
@@ -3081,6 +3496,40 @@ int32_t BamCodecActuator::decompress()
                                       sm.isMember("xor") && sm["xor"].asUInt() != 0)) {
                 return -1;
             }
+        } else if (name == "TAGS_SIDX" &&
+                   (sm.isMember("optseq") || sm.isMember("optseqs"))) {
+            tagSeqs.clear();
+            if (sm.isMember("optseq")) {
+                const std::string table = sm["optseq"].asString();
+                size_t pos = 0;
+                while (pos < table.size()) {
+                    size_t e = table.find('\n', pos);
+                    if (e == std::string::npos) {
+                        e = table.size();
+                    }
+                    std::vector<std::pair<std::string, std::string>> seq;
+                    for (size_t k = pos; k + 3 <= e; k += 3) {
+                        seq.emplace_back(table.substr(k, 2), table.substr(k + 2, 1));
+                    }
+                    tagSeqs.push_back(std::move(seq));
+                    pos = e + 1;
+                }
+            } else {
+                const Json::Value& seqs = sm["optseqs"];
+                for (Json::ArrayIndex s = 0; s < seqs.size(); ++s) {
+                    std::vector<std::pair<std::string, std::string>> seq;
+                    const Json::Value& one = seqs[s];
+                    for (Json::ArrayIndex k = 0; k < one.size(); ++k) {
+                        seq.emplace_back(one[k][0].asString(), one[k][1].asString());
+                    }
+                    tagSeqs.push_back(std::move(seq));
+                }
+            }
+            tagSidxRaw.assign(raw.begin(), raw.end());
+            tagTyped = sm.isMember("tagtyped") && sm["tagtyped"].asUInt() != 0;
+            tagStrip = true;
+        } else if (name == "TAGS_VALS") {
+            tagValsRaw.assign(raw.begin(), raw.end());
         } else if (name == "TAGS_N") {
             for (uint32_t r = 0; r < nRec; ++r) {
                 uint64_t v = 0;
@@ -3105,6 +3554,182 @@ int32_t BamCodecActuator::decompress()
         if (expected.empty() || actual != expected) {
             LOG_ERROR("BAM block aggregate checksum failed: blockid=%ld, expected=%s, got=%s",
                       (long)inBlockPtr->getBlockId(), expected.c_str(), actual.c_str());
+            return -1;
+        }
+    }
+
+    /* Rebuild the aux byte stream from the opt_strip sequence table. */
+    if (tagStrip) {
+        tagAll.clear();
+        const uint8_t* sp = tagSidxRaw.data();
+        const uint8_t* se = sp + tagSidxRaw.size();
+        const uint8_t* vp = tagValsRaw.data();
+        const uint8_t* ve = vp + tagValsRaw.size();
+
+        auto signedText = [&](int64_t& out) -> bool {
+            bool neg = false;
+            if (vp < ve && *vp == '-') {
+                neg = true;
+                ++vp;
+            }
+            uint64_t v = 0;
+            bool any = false;
+            while (vp < ve && *vp >= '0' && *vp <= '9') {
+                v = v * 10 + (uint64_t)(*vp - '0');
+                ++vp;
+                any = true;
+            }
+            if (!any) {
+                return false;
+            }
+            out = neg ? -(int64_t)v : (int64_t)v;
+            return true;
+        };
+        auto unsignedText = [&](uint64_t& out) -> bool {
+            uint64_t v = 0;
+            bool any = false;
+            while (vp < ve && *vp >= '0' && *vp <= '9') {
+                v = v * 10 + (uint64_t)(*vp - '0');
+                ++vp;
+                any = true;
+            }
+            out = v;
+            return any;
+        };
+        auto takeDelim = [&]() -> bool {
+            if (vp < ve && (*vp == '\t' || *vp == '\n')) {
+                ++vp;
+                return true;
+            }
+            return false;
+        };
+
+        for (uint32_t r = 0; r < nRec; ++r) {
+            uint64_t seqId = 0;
+            if (!readVarint(sp, se, seqId) || seqId >= tagSeqs.size()) {
+                LOG_ERROR("BAM TAGS: sequence index truncated at record %u", r);
+                return -1;
+            }
+            const size_t start = tagAll.size();
+            for (const auto& e : tagSeqs[(size_t)seqId]) {
+                if (e.first.size() != 2 || e.second.size() != 1) {
+                    LOG_ERROR("BAM TAGS: malformed sequence table");
+                    return -1;
+                }
+                tagAll.insert(tagAll.end(), e.first.begin(), e.first.end());
+                const uint8_t type = (uint8_t)e.second[0];
+                tagAll.push_back(type);
+                if (tagTyped) {
+                    switch (type) {
+                        case 'c': case 's': case 'i': {
+                            bool ok = false;
+                            const int64_t v = readSvarint(vp, ve, ok);
+                            if (!ok) {
+                                LOG_ERROR("BAM TAGS: signed value truncated");
+                                return -1;
+                            }
+                            if (type == 'c') {
+                                appendLe(tagAll, (uint32_t)(uint8_t)v, 1);
+                            } else if (type == 's') {
+                                appendLe(tagAll, (uint32_t)(uint16_t)v, 2);
+                            } else {
+                                appendLe(tagAll, (uint32_t)(int32_t)v, 4);
+                            }
+                            break;
+                        }
+                        case 'C': case 'S': case 'I': {
+                            uint64_t v = 0;
+                            if (!readVarint(vp, ve, v)) {
+                                LOG_ERROR("BAM TAGS: unsigned value truncated");
+                                return -1;
+                            }
+                            appendLe(tagAll, (uint32_t)v,
+                                     (type == 'C') ? 1 : (type == 'S') ? 2 : 4);
+                            break;
+                        }
+                        case 'A': {
+                            if (vp >= ve) {
+                                LOG_ERROR("BAM TAGS: 'A' value truncated");
+                                return -1;
+                            }
+                            tagAll.push_back(*vp++);
+                            break;
+                        }
+                        default: {
+                            uint64_t len = 0;
+                            if (!readVarint(vp, ve, len) || len > (uint64_t)(ve - vp)) {
+                                LOG_ERROR("BAM TAGS: value length truncated");
+                                return -1;
+                            }
+                            tagAll.insert(tagAll.end(), vp, vp + (size_t)len);
+                            vp += (size_t)len;
+                            break;
+                        }
+                    }
+                } else {
+                    /* Text values: decimal integers, one char for A, and the
+                       string bytes (without NUL) for Z/H. */
+                    switch (type) {
+                        case 'c': case 's': case 'i': {
+                            int64_t v = 0;
+                            if (!signedText(v) || !takeDelim()) {
+                                LOG_ERROR("BAM TAGS: bad signed text value");
+                                return -1;
+                            }
+                            if (type == 'c') {
+                                appendLe(tagAll, (uint32_t)(uint8_t)v, 1);
+                            } else if (type == 's') {
+                                appendLe(tagAll, (uint32_t)(uint16_t)v, 2);
+                            } else {
+                                appendLe(tagAll, (uint32_t)(int32_t)v, 4);
+                            }
+                            break;
+                        }
+                        case 'C': case 'S': case 'I': {
+                            uint64_t v = 0;
+                            if (!unsignedText(v) || !takeDelim()) {
+                                LOG_ERROR("BAM TAGS: bad unsigned text value");
+                                return -1;
+                            }
+                            appendLe(tagAll, (uint32_t)v,
+                                     (type == 'C') ? 1 : (type == 'S') ? 2 : 4);
+                            break;
+                        }
+                        case 'A': {
+                            if (vp >= ve || *vp == '\t' || *vp == '\n') {
+                                LOG_ERROR("BAM TAGS: bad 'A' text value");
+                                return -1;
+                            }
+                            tagAll.push_back(*vp++);
+                            if (!takeDelim()) {
+                                LOG_ERROR("BAM TAGS: missing delimiter");
+                                return -1;
+                            }
+                            break;
+                        }
+                        case 'Z': case 'H': {
+                            const uint8_t* vs = vp;
+                            while (vp < ve && *vp != '\t' && *vp != '\n') {
+                                ++vp;
+                            }
+                            tagAll.insert(tagAll.end(), vs, vp);
+                            tagAll.push_back(0);
+                            if (!takeDelim()) {
+                                LOG_ERROR("BAM TAGS: missing delimiter");
+                                return -1;
+                            }
+                            break;
+                        }
+                        default:
+                            LOG_ERROR("BAM TAGS: text layout cannot carry type '%c'", type);
+                            return -1;
+                    }
+                }
+            }
+            tagsLen[r] = (uint32_t)(tagAll.size() - start);
+        }
+        if (sp != se || vp != ve) {
+            LOG_ERROR("BAM TAGS: trailing sequence/value data");
             return -1;
         }
     }
