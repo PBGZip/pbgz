@@ -128,7 +128,8 @@ void SamIndex::loadFromFile(std::string& fileName) {
             int64_t referenceMapPos = std::stoll(tokens[1]);
             uint32_t readNumber = static_cast<uint32_t>(std::stoul(tokens[2]));
             uint32_t blockId = static_cast<uint32_t>(std::stoul(tokens[3]));
-            uint32_t fileOffset = static_cast<uint32_t>(std::stoul(tokens[4]));
+            /* A pbgz container can be larger than 4 GiB, so the block offset must stay 64-bit. */
+            int64_t fileOffset = std::stoll(tokens[4]);
             addSamIndex(chrIndex, referenceMapPos, readNumber, blockId, fileOffset);
         }
     }
