@@ -25,11 +25,17 @@
 
 #pragma once
 
+#include <string>
+
 #include <json/json.h>
 
 #include "bam_columns.h"
 #include "codec_actuator.h"
 #include "reference.h"
+
+/* Build a SAM-text sample from one structured BAM block, for CodecSelector's
+   trial pass.  Returns the sample length written, or -1 on failure. */
+int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample);
 
 class BamCodecActuator : public CodecActuator {
 public:
@@ -55,6 +61,16 @@ private:
     int32_t encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* data, size_t size,
                                Json::Value& streamMeta, const char* name);
 
+    /* Whole-column coding with one explicitly chosen coder (archive QNAME/QUAL paths). */
+    int32_t encodeTypedColumn(uint32_t fieldIdx, CoderType type, const uint8_t* data, size_t size,
+                              Json::Value& streamMeta, const char* name, const char* mode);
+
+    /* Archive QNAME: coder_qname fed one name per line. */
+    int32_t encodeQnameArchive(const uint8_t* qnameStream, size_t qnameStreamSize,
+                               Json::Value& streamMeta, const char* name = "QNAME",
+                               CoderType type = CoderType::QNAME,
+                               const char* mode = nullptr);
+
     /* LEB128 helpers for the numeric columns. */
     static void putUvarint(std::vector<uint8_t>& out, uint64_t v);
     static void putSvarint(std::vector<uint8_t>& out, int64_t v);
@@ -64,10 +80,32 @@ private:
     int32_t encodePnextColumn(Json::Value& streamMeta);
     int32_t encodeTlenColumn(Json::Value& streamMeta);
     int32_t encodeCigarColumn(Json::Value& streamMeta);
+
+    /* Archive CIGAR: the SAM text form, one record per line (best for short reads). */
+    int32_t encodeCigarText(Json::Value& streamMeta);
     int32_t encodeQualColumn(Json::Value& streamMeta);
 
     /* SEQ against a reference: per-base diff stream, or plain text SEQ when no reference is usable. */
     int32_t encodeSeqColumnRef(Json::Value& streamMeta);
+
+    /* Write the reference-diff column, using the archive run/value split when it applies.
+       xorMode marks a payload of 2-bit XOR codes (vs plain ASCII bases). */
+    int32_t encodeSeqDiffColumn(const std::vector<uint8_t>& diff, Json::Value& streamMeta,
+                                bool xorMode);
+
+    /* Reference-coded records and records that cannot use the reference, kept in
+       separate streams so the run/value split sees the sparse half alone. */
+    int32_t encodeSeqSplitDiffColumn(const std::vector<uint8_t>& match,
+                                     const std::vector<uint8_t>& raw,
+                                     Json::Value& streamMeta);
+
+    /* Build a block consensus from the reads themselves (no usable reference). */
+    bool buildBamConsensus(std::vector<uint8_t>& squash, int64_t& windowStart,
+                           int64_t& windowBases);
+
+    /* SEQ coded against a block consensus, including the consensus stream. */
+    int32_t encodeSeqConsensus(const std::vector<uint8_t>& squash, int64_t windowStart,
+                               int64_t windowBases, Json::Value& streamMeta);
 
     uint32_t pickedFor(uint32_t fieldIdx, CoderType fallback) const;
 
@@ -80,4 +118,13 @@ private:
     /* seqReferenceUsable's cached verdict; false until it has been taken. */
     bool refeUsableChecked = false;
     bool refeUsableForSeq = false;
+
+    /* Per-column payload hashes, concatenated in stream order for the block's
+       single aggregate checksum.  The individual hashes are not written to the
+       file; only the final aggregate is stored in the block meta. */
+    std::string columnChecksums_;
+
+    /* Archive QNAME split layout: separator and segment count, 0 = no split. */
+    std::string qnameSplitSep_;
+    uint32_t qnameSplitNseg_ = 0;
 };

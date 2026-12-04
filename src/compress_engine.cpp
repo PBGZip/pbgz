@@ -140,29 +140,18 @@ CompressEngine::~CompressEngine() {
 }
 
 BlockReader* CompressEngine::createBlockReader() {
-    const bool bamStruct = (parameter.mode == PBGZ_MODE_FAST);
+    /* BAM always uses the structured column reader, for both -m archive and
+       -m fast.  The mode now selects the encoder profile inside BamActuator;
+       SAM files continue to use the text reader and SamActuator. */
     /* pbgzAsOpaque: read a pbgz file as opaque binary instead of decoding it. bgzfThreads
        sizes the parallel BAM inflate stage (one per six coding threads, see
        bamInflateThreadNum). */
     BlockReader* blockReader = BlockFactory::createBlockReader(
-        ioReader, parameter.compressLevel, true, bamStruct, true, bamInflateThreadNum(parameter.threadNum));
+        ioReader, parameter.compressLevel, true, /*bamStruct=*/true, true,
+        bamInflateThreadNum(parameter.threadNum));
     if (blockReader == nullptr) {
         LOG_ERROR("Create block reader failed.");
         return nullptr;
-    }
-    /* Archive mode: stream raw BAM records after the leading text blocks so BAM->SAM
-       rendering and MD5 run on the render thread pool instead of the reader. */
-    if (!bamStruct) {
-        /* Keep enough leading SAM-text blocks for the second-stage QNAME layout trial even
-           with one worker (-t1).  With fewer text blocks the reader could not gather any
-           later QNAME sample and the first-block verdict would stand forever. */
-        const int64_t textLimit = std::max<int64_t>(
-            (int64_t)((parameter.threadNum > 0) ? parameter.threadNum : 1), 5);
-        if (BamGzBlockReader* bam = dynamic_cast<BamGzBlockReader*>(blockReader)) {
-            bam->setRawStreamMode(true, textLimit);
-        } else if (BamBlockReader* bam = dynamic_cast<BamBlockReader*>(blockReader)) {
-            bam->setRawStreamMode(true, textLimit);
-        }
     }
     return blockReader;
 }
@@ -439,9 +428,34 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
 
     preprocessInfo.inputTotalBytes = inputTotalBytes;
 
+    /* BAM structured blocks need a SAM-text sample for the existing trial pass:
+       parse the first block's columns (if the worker has not done it yet), render
+       one sample, and let CodecSelector choose the same per-field coders it
+       chooses for the SAM text path.  The real block still uses columns. */
+    RoughIOBlock* analysisBlock = inBlockPtr;
+    std::unique_ptr<RoughIOBlock> bamSample;
+    if (inBlockPtr->getBamColumns() != nullptr) {
+        BamColumns* cols = inBlockPtr->getBamColumns().get();
+        if (cols != nullptr && cols->nRecords > 0) {
+            if (!cols->columnsBuilt) {
+                const uint8_t* stream = inBlockPtr->getBuffer() + cols->recordStreamOffset;
+                const size_t streamLen = (size_t)inBlockPtr->getDataLen() - cols->recordStreamOffset;
+                if (bamcol::parseRecordStream(stream, streamLen, *cols) != 0) {
+                    cols->clear();
+                }
+            }
+            if (cols->nRecords > 0) {
+                bamSample = std::make_unique<RoughIOBlock>((size_t)16 << 20);
+                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample) > 0) {
+                    analysisBlock = bamSample.get();
+                }
+            }
+        }
+    }
+
     /* -m selects the per-field candidate lists; CoderFactory additionally gates them
        by profile/level (see CodecSelector::analyze). */
-    const int32_t analyzeRet = CodecSelector::analyze(inBlockPtr, inputTotalBytes, preprocessInfo,
+    const int32_t analyzeRet = CodecSelector::analyze(analysisBlock, inputTotalBytes, preprocessInfo,
                                                       parameter.compressLevel, parameter.mode,
                                                       getReference());
 
