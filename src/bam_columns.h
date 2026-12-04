@@ -61,7 +61,8 @@ struct BamColumns {
     std::vector<uint32_t> seqLen;     /* packed bytes per record */
     std::vector<int32_t>  lSeq;       /* base count per record */
 
-    std::vector<uint8_t>  qual;       /* raw quality bytes, lSeq per record */
+    std::vector<uint8_t>  qual;       /* quality text bytes, lSeq per record */
+    std::vector<uint8_t>  qualMissing;/* 1 when the source QUAL was all 0xFF (missing) */
 
     std::vector<uint8_t>  tags;       /* raw aux bytes */
     std::vector<uint32_t> tagsLen;
@@ -85,6 +86,7 @@ struct BamColumns {
         seqLen.clear();
         lSeq.clear();
         qual.clear();
+        qualMissing.clear();
         tags.clear();
         tagsLen.clear();
     }
@@ -168,10 +170,18 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     p += packedLen;
 
     const size_t qualLen = (size_t)(lSeq > 0 ? lSeq : 0);
+    bool qualMissing = qualLen > 0;
+    for (size_t i = 0; i < qualLen; ++i) {
+        if (p[i] != 0xFF) {
+            qualMissing = false;
+            break;
+        }
+    }
+    cols.qualMissing.push_back(qualMissing ? 1 : 0);
     const size_t qualBase = cols.qual.size();
     cols.qual.resize(qualBase + qualLen);
     for (size_t i = 0; i < qualLen; ++i) {
-        cols.qual[qualBase + i] = (p[i] == 0xFF) ? (uint8_t)'*' : (uint8_t)(p[i] + 33);
+        cols.qual[qualBase + i] = qualMissing ? (uint8_t)'*' : (uint8_t)(p[i] + 33);
     }
     p += qualLen;
 

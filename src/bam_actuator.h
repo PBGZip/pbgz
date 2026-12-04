@@ -89,6 +89,9 @@ private:
     int32_t encodeCigarText(Json::Value& streamMeta);
     int32_t encodeQualColumn(Json::Value& streamMeta);
 
+    /* Records whose BAM QUAL was the all-0xFF missing marker. */
+    int32_t encodeQualMissing(Json::Value& streamMeta);
+
     /* Read lengths: archive stores only records whose CIGAR does not imply them. */
     int32_t encodeLseqColumn(Json::Value& streamMeta);
 
