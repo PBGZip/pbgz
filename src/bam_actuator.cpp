@@ -551,6 +551,25 @@ static inline bool bamIsActg(uint8_t ch)
 static inline uint32_t cigLen(uint32_t v) { return v >> 4; }
 static inline uint32_t cigOp(uint32_t v) { return v & 0xf; }
 
+/* QUAL byte offset in a serialized BAM record (after var fields). */
+static bool bamRecQualOffset(const std::vector<uint8_t>& rec, size_t& off)
+{
+    if (rec.size() < 36) {
+        return false;
+    }
+    const uint32_t lReadName = rec[12];
+    uint16_t nCigar = 0;
+    uint32_t lSeq = 0;
+    memcpy(&nCigar, rec.data() + 16, sizeof(nCigar));
+    memcpy(&lSeq, rec.data() + 20, sizeof(lSeq));
+    const size_t q = 36 + (size_t)lReadName + (size_t)nCigar * 4 + ((size_t)lSeq + 1) / 2;
+    if (q + lSeq > rec.size()) {
+        return false;
+    }
+    off = q;
+    return true;
+}
+
 /* coder_fc rejects some very small inputs even above its advertised FC_MIN_LEN
    (fc_encode fails on e.g. 34 bytes); BAM streams use this safer floor. */
 static constexpr size_t kBamFcMin = 256;
@@ -3940,6 +3959,19 @@ int32_t BamCodecActuator::decompress()
             }
             if (built == 0) {
                 continue;   /* invalid record: the text path drops it in BamWriter too */
+            }
+            /* Keep the original BAM QUAL bytes instead of re-quantizing from SAM
+               text: CRAM does the same. Missing stays 0xFF; everything else is
+               the parser's ASCII+33 byte minus 33. */
+            if (lSeq[r] > 0) {
+                size_t qoff = 0;
+                if (bamRecQualOffset(bamScratch.rec, qoff)) {
+                    const uint8_t* src = qualAll.data() + qualReadOff - lSeq[r];
+                    for (uint32_t qi = 0; qi < lSeq[r]; ++qi) {
+                        bamScratch.rec[qoff + qi] =
+                            qualIsMissing ? (uint8_t)0xFF : (uint8_t)(src[qi] - 33);
+                    }
+                }
             }
             payload = bamScratch.rec.data();
             payloadLen = bamScratch.rec.size();
