@@ -23,7 +23,12 @@
 
 #include "sam_seq_payload.h"
 
+#include "seq_coder_probe.h"
+
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <vector>
 #include "seq_stream_util.h"   /* appendVarint, used by the payload writers */
 #include <cctype>
 #include <cstdio>
@@ -32,6 +37,8 @@
 #include <unordered_map>
 
 #include "actg.h"
+#include "coder_factory.h"
+#include "coder/coder_io.h"
 #include "log/logger.h"
 #include "sam_info.h"
 
@@ -637,4 +644,59 @@ void buildRunForm(const SeqExceptionClass& exc, std::vector<uint8_t>& out)
     for (uint32_t len : exc.runLens) {
         appendVarint(out, len);
     }
+}
+
+/* ---- shared SEQ match-stream coder probe (SAM and BAM actuators) ---- */
+
+static const uint32_t kSeqFastProbeBytes = 4u << 20;   /* 4 MiB */
+
+bool seqTrialCoder(CoderType type, const uint8_t* buf, uint32_t len, uint8_t level, bool noPack,
+                   uint32_t& outSize, uint64_t& outUs)
+{
+    if (buf == nullptr || len == 0) {
+        return false;
+    }
+    if (len > kSeqFastProbeBytes) {
+        len = kSeqFastProbeBytes;
+    }
+    const int32_t cap = (int32_t)((uint64_t)len * 2 + 65536);
+    std::vector<uint8_t> out((size_t)cap);
+    coder_err_sink sink;
+    coder_io io(out.data(), cap, &sink, "SEQ coder trial");
+    CoderFactory::applyLevel(&io, type, level);
+    if (type == CoderType::ARITH_K && noPack) {
+        io.meta["aknopack"] = 1;
+    }
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::shared_ptr<coder> enc = CoderFactory::makeEncoder(type, &io);
+        enc->encode_line(buf, len);
+        enc->encode_flush();
+        outUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    } catch (...) {
+        return false;
+    }
+    if (!sink.ok() || io.data_len <= 0) {
+        return false;
+    }
+    outSize = (uint32_t)io.data_len;
+    return true;
+}
+
+CoderType seqDecideCoder(int64_t fcSize, int64_t ctxSize, int64_t akSize, uint64_t fileBytes)
+{
+    if (akSize <= 0) {
+        return CoderType::ARITH_K;
+    }
+    const double fcGain = 1.0 - (double)fcSize / (double)akSize;
+    const double ctxGain = 1.0 - (double)ctxSize / (double)akSize;
+    const bool large = (fileBytes >= (8ull << 30));
+    if (fcGain >= 0.03 && !(large && fcGain < 0.10)) {
+        return CoderType::FC;
+    }
+    if (ctxGain >= 0.05) {
+        return CoderType::ARITH_CTX;
+    }
+    return CoderType::ARITH_K;
 }

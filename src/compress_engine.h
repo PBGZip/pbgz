@@ -171,7 +171,6 @@ private:
     std::unique_ptr<BlockingQueueType> freeIndexBlockQueue;
     std::unique_ptr<PbgzStat> stats;
     bool statsInitialized = false;
-
     PreprocessInfo preprocessInfo;
 
     /* Absolute offset of the QUAL prior block header; -1 means no prior. Written by the

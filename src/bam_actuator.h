@@ -35,7 +35,13 @@
 
 /* Build a SAM-text sample from one structured BAM block, for CodecSelector's
    trial pass.  Returns the sample length written, or -1 on failure. */
-int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample);
+int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample,
+                          uint32_t maxRecords = 0);
+
+/* Build a QNAME-only SAM-text sample straight from a raw BAM record stream,
+   for the reader-thread QNAME layout confirmation.  Returns the sample length. */
+int32_t buildBamQnameSample(const uint8_t* recordStream, size_t len,
+                            RoughIOBlock& sample, uint32_t maxRecords);
 
 class BamCodecActuator : public CodecActuator {
 public:
@@ -99,15 +105,36 @@ private:
     int32_t encodeSeqColumnRef(Json::Value& streamMeta);
 
     /* Write the reference-diff column, using the archive run/value split when it applies.
-       xorMode marks a payload of 2-bit XOR codes (vs plain ASCII bases). */
+       xorMode marks a payload of 2-bit XOR codes (vs plain ASCII bases). ins, when
+       non-empty, carries the I/S bases of reference-coded records in their own stream. */
     int32_t encodeSeqDiffColumn(const std::vector<uint8_t>& diff, Json::Value& streamMeta,
-                                bool xorMode);
+                                bool xorMode, CoderType matchCoder,
+                                const std::vector<uint8_t>* ins = nullptr,
+                                bool codeMapping = false);
 
     /* Reference-coded records and records that cannot use the reference, kept in
        separate streams so the run/value split sees the sparse half alone. */
     int32_t encodeSeqSplitDiffColumn(const std::vector<uint8_t>& match,
                                      const std::vector<uint8_t>& raw,
-                                     Json::Value& streamMeta);
+                                     Json::Value& streamMeta, CoderType matchCoder,
+                                     const std::vector<uint8_t>* ins = nullptr,
+                                     bool codeMapping = false);
+
+    /* The I/S half of the archive split layout (RANS, like the SAM path). */
+    int32_t encodeSeqInsStream(const std::vector<uint8_t>& ins, Json::Value& streamMeta);
+
+    /* N / non-ACGT bases removed from the coded base stream: positions (varint deltas)
+       and characters.  Matches the SAM path's exception lists. */
+    int32_t encodeSeqExceptions(Json::Value& streamMeta);
+    std::vector<uint32_t> seqExcPos_;
+    std::vector<uint8_t> seqExcCh_;
+
+    /* The SEQ match-payload coder picked for this file (SAM's seqMatchCoderFor). */
+    CoderType seqMatchStreamCoder();
+
+    /* Per-block probe over the first few blocks, shared with the SAM actuator's logic. */
+    CoderType chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
+                                  bool fastCandidate, bool& noPack);
 
     /* Build a block consensus from the reads themselves (no usable reference). */
     bool buildBamConsensus(std::vector<uint8_t>& squash, int64_t& windowStart,
@@ -138,3 +165,12 @@ private:
     std::string qnameSplitSep_;
     uint32_t qnameSplitNseg_ = 0;
 };
+
+/* Build a block-local consensus (used by the BAM encoder and its reader-side probe). */
+bool bamBuildConsensus(const BamColumns& cols, uint8_t level, std::vector<uint8_t>& squash,
+                       int64_t& windowStart, int64_t& windowBases);
+
+/* Probe the SEQ match coder once on a structured BAM block's reference-coded payload
+   (called from the reader thread before any worker compresses the file). */
+void bamProbeSeqMatchCoder(RoughIOBlock* block, Reference* reference, PreprocessInfo& info,
+                           uint8_t level);

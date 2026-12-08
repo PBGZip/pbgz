@@ -61,9 +61,12 @@ std::shared_ptr<coder> createArithK(coder_io* io)    {
                                            /*useRans=*/true, /*ransPack=*/!noPack);
 }
 std::shared_ptr<coder> createArithCtx(coder_io* io)   {
-    /* Order-2 arithmetic context coder for the SAM SEQ match stream only. */
+    /* Order-2 arithmetic context coder for SEQ streams.  aknopack keeps one symbol per
+       byte (used by the consensus squash, where packing would hide the 2-bit symbol). */
+    const bool noPack = (io != nullptr && io->meta.isMember("aknopack") &&
+                         io->meta["aknopack"].asInt() != 0);
     return std::make_shared<coder_arith_k>(io, /*order=*/2, /*mapBases=*/true,
-                                           /*useRans=*/false, /*ransPack=*/true,
+                                           /*useRans=*/false, /*ransPack=*/!noPack,
                                            "coder_arith_ctx");
 }
 std::shared_ptr<coder> createRans(coder_io* io)      { return std::make_shared<coder_rans>(io); }

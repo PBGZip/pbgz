@@ -30,6 +30,7 @@
 #include "coder_json.h"
 #include "codec_actuator_adapter.h"
 #include "codec_selector.h"
+#include "bam_actuator.h"
 #include "field_coder_config.h"
 #include "pbgz_index.h"   /* SamIndex / BlockPosition, used by the index paths below */
 #include "sam_info.h"
@@ -319,6 +320,27 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
         }
     }
     if (blockPtr->getBamColumns() != nullptr) {
+        /* Structured BAM: the first block's SAM sample seeded the QNAME layout.
+           Confirm/switch it on later blocks exactly like the SAM text path, using
+           a QNAME-only sample built straight from the raw record stream. */
+        if (preprocessInfo.isDone() && !preprocessInfo.qnameConfirmed) {
+            BamColumns* cols = blockPtr->getBamColumns().get();
+            const size_t off = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+            const size_t len = (size_t)blockPtr->getDataLen();
+            if (off <= len) {
+                RoughIOBlock qnameSample((size_t)16 << 20);
+                if (buildBamQnameSample(blockPtr->getBuffer() + off, len - off,
+                                        qnameSample, 20000) > 0) {
+                    qnameSample.setBlockId(blockPtr->getBlockId());
+                    CodecSelector::confirmQnameLayout(&qnameSample, preprocessInfo);
+                }
+            }
+        }
+        /* QUAL coder confirmation on the same reader thread; the sample walker
+           understands structured BAM columns (see collectQualSamplesInto). */
+        if (preprocessInfo.isDone() && !preprocessInfo.qualConfirmDone) {
+            CodecSelector::confirmQualCoder(blockPtr, preprocessInfo, parameter.compressLevel);
+        }
         /* Structured BAM: hashing is deferred to the compressing worker. */
         return;
     }
@@ -446,7 +468,7 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
             }
             if (cols->nRecords > 0) {
                 bamSample = std::make_unique<RoughIOBlock>((size_t)16 << 20);
-                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample) > 0) {
+                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample, 10000) > 0) {
                     analysisBlock = bamSample.get();
                 }
             }

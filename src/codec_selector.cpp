@@ -31,13 +31,15 @@
 
 #include "io_block.h"
 #include "block_wrapper.h"
+#include "bam_columns.h"
 #include "log/logger.h"
 #include "safe_line_reader.h"
 #include "reference.h"
 #include "sam_info.h"
 #include "sam_qname_column.h"
 #include "sam_seq_payload.h"
-#include "seq_stream_util.h"   /* SeqRleSplit, used by the SEQ trials below */
+#include "seq_stream_util.h"
+#include "seq_coder_probe.h"   /* SeqRleSplit, used by the SEQ trials below */
 #include "coder/coder_bwt_cm.h"
 #include "coder/coder_fc.h"
 #include "coder/coder_fcv2.h"
@@ -534,9 +536,65 @@ FieldCodecSelection CodecSelector::selectPosDeltaCoder(const std::vector<LineSam
     return sel;
 }
 
+namespace {
+/* BAM structured block: the SAM text reader cannot see these records, so walk the
+   parsed columns.  QUAL holds the ASCII text (and '*' for a missing quality), SEQ the
+   per-base characters, exactly like the rendered SAM lines the text path samples. */
+void collectBamQualSamplesInto(RoughIOBlock* block,
+                               std::vector<QualSampleRecord>& records,
+                               std::vector<uint32_t>& freqByByte,
+                               uint32_t sampleBudget,
+                               uint64_t qualBudget,
+                               uint64_t& collectedQualBytes)
+{
+    BamColumns* cols = block->getBamColumns().get();
+    if (cols == nullptr) {
+        return;
+    }
+    if (!cols->columnsBuilt) {
+        if ((size_t)cols->recordStreamOffset > (size_t)block->getDataLen()) {
+            return;
+        }
+        const uint8_t* stream = block->getBuffer() + cols->recordStreamOffset;
+        const size_t streamLen = (size_t)block->getDataLen() - cols->recordStreamOffset;
+        if (bamcol::parseRecordStream(stream, streamLen, *cols) != 0) {
+            return;
+        }
+    }
+    size_t qOff = 0;
+    size_t sOff = 0;
+    for (uint32_t r = 0; r < cols->nRecords; ++r) {
+        const uint32_t qualLen = (uint32_t)(cols->lSeq[r] > 0 ? cols->lSeq[r] : 0);
+        if (qualLen == 0) {
+            continue;
+        }
+        if (sampleBudget != UINT32_MAX && qOff >= (size_t)sampleBudget) {
+            break;
+        }
+        const uint8_t* qual = cols->qual.data() + qOff;
+        const uint8_t* seq = cols->seq.data() + sOff;
+        qOff += qualLen;
+        sOff += qualLen;
+        if (r < cols->qualMissing.size() && cols->qualMissing[r] != 0) {
+            continue;   /* '*' in the SAM text path is not sampled either */
+        }
+        if (collectedQualBytes + qualLen > qualBudget) {
+            continue;
+        }
+        for (uint32_t p = 0; p < qualLen; ++p) {
+            freqByByte[qual[p]]++;
+        }
+        QualSampleRecord rec;
+        rec.qual.assign((const char*)qual, qualLen);
+        rec.seq.assign((const char*)seq, qualLen);
+        rec.rev = (cols->flag[r] & 16) != 0;
+        records.push_back(std::move(rec));
+        collectedQualBytes += qualLen;
+    }
+}
+
 /* Append QUAL records from a block; supports single-shot and cross-block
    accumulation. qualBudget is the total cap, not the remaining budget. */
-namespace {
 void collectQualSamplesInto(RoughIOBlock* block,
                             std::vector<QualSampleRecord>& records,
                             std::vector<uint32_t>& freqByByte,
@@ -544,6 +602,11 @@ void collectQualSamplesInto(RoughIOBlock* block,
                             uint64_t qualBudget,
                             uint64_t& collectedQualBytes)
 {
+    if (block != nullptr && block->getBamColumns() != nullptr) {
+        collectBamQualSamplesInto(block, records, freqByByte, sampleBudget, qualBudget,
+                                  collectedQualBytes);
+        return;
+    }
     SafeLineReader reader(block);
 
     const uint8_t* line = nullptr;
@@ -1108,7 +1171,8 @@ static uint16_t chrIndexOf(const LineSample& field)
    extreme-ratio level (-l9) coder_bwt_cm joins it and the smaller of the two is taken.
    Returned as a FieldCodecSelection so the per-field table reports the choice. */
 static FieldCodecSelection seqMatchCoderChoice(const uint8_t* sample, uint32_t segmentLen,
-                                               uint8_t level)
+                                               uint8_t level, uint64_t fileBytes,
+                                               bool allowOrder1)
 {
     FieldCodecSelection sel;
     sel.status = FieldStatus::SELECTED;
@@ -1117,7 +1181,28 @@ static FieldCodecSelection seqMatchCoderChoice(const uint8_t* sample, uint32_t s
     sel.decidedLen = segmentLen;
     sel.rounds = 1;
 
+    if (level < 9 && !allowOrder1) {
+        return sel;
+    }
     if (level < 9) {
+        /* Deterministic version of the actuator's per-block probe, run once on the
+           pre-selection sample so every block uses the same coder. */
+        uint32_t fc = 0, ctx = 0, ak = 0;
+        uint64_t fcu = 0, ctxu = 0, aku = 0;
+        const bool okFc = seqTrialCoder(CoderType::FC, sample, segmentLen, level, false, fc, fcu);
+        const bool okCtx =
+            seqTrialCoder(CoderType::ARITH_CTX, sample, segmentLen, level, false, ctx, ctxu);
+        const bool okAk =
+            seqTrialCoder(CoderType::ARITH_K, sample, segmentLen, level, false, ak, aku);
+        if (!okAk) {
+            return sel;
+        }
+        if (!okFc) { fc = ak; }
+        if (!okCtx) { ctx = ak; }
+        sel.selectedCoder = seqDecideCoder(fc, ctx, ak, fileBytes);
+        sel.bestCompLen = (sel.selectedCoder == CoderType::FC)
+                              ? fc
+                              : (sel.selectedCoder == CoderType::ARITH_CTX ? ctx : ak);
         return sel;
     }
 
@@ -1337,7 +1422,8 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
     const FieldCodecSelection verdict =
         (mode == PBGZ_MODE_FAST)
             ? fixedSelection(CoderType::RANS, payloadLen)
-            : seqMatchCoderChoice(payload, payloadLen, level);
+            : seqMatchCoderChoice(payload, payloadLen, level, info.inputTotalBytes,
+                                  reference != nullptr);
     info.fields[SAM_SEQ] = verdict;
 
     /* A caller-published verdict (>= 0) wins over this trial; -1 is undecided. */
@@ -1474,6 +1560,9 @@ static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
         fieldTabs.push_back(std::move(tabs));
     }
 
+    if (!sawFirstRecord) {
+        return false;
+    }
     return sawFirstRecord && !analysis.symbols.empty() && !analysis.unavailable &&
            analysis.posLength != UINT32_MAX;
 }

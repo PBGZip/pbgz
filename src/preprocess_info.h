@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -221,6 +222,22 @@ struct PreprocessInfo {
        per file from a size trial on the pre-selection sample (see selectSeqReferenceCoder). */
     std::atomic<int32_t> seqSplitMode;
 
+    /* OPTION value layout: 0 = one record-order stream, 1 = one column per tag, -1 undecided.
+       Decided once per file on the first tags block by encoding both and keeping the smaller. */
+    std::atomic<int32_t> tagLayout;
+
+    /* No-usable-reference SEQ: 1 = block consensus, 0 = plain 2-bit bases, -1 = undecided.
+       The first block trials both and the file keeps the smaller. */
+    std::atomic<int32_t> seqSelfRefMode;
+
+    /* Whether the first SEQ block already trialled its match coder against BWT. */
+    std::atomic<int32_t> seqMatchTrialDone;
+
+    /* Per-tag value layout chosen on the first tags block: one full trial per tag, then
+       every later block encodes only the winner (SAM's file-level OPTION plan). */
+    std::mutex tagPlanMutex;
+    std::map<std::string, uint8_t> tagPlan;   /* 0 typed, 1 text, 2 delta */
+
 
     /* Which form the block's N positions travel in: 0 = absolute 4-byte offsets ("npos"),
        1 = varint deltas ("nposd"), 2 = runs ("nposr"), -1 while undecided. All three are
@@ -290,7 +307,7 @@ struct PreprocessInfo {
 
     /* Initializers follow the declaration order of the members. */
     PreprocessInfo() : fileType(TYPE_UNKNOW), state(PreprocessState::IDLE), sampleBytes(0), scannedBytes(0),
-                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), nposForm(-1), qnameUseAffix(-1),
+                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
                        qnameAffixSize(0), qnameQnameSize(0), qnameDedupSize(0), qnameTrialBytes(0), qnameTrialLines(0),
                        qnameConfirmBlocks(0), qnameInitialBlockId(UINT32_MAX), qnameConfirmed(true),
                        seqFastEligible(-1), seqChosenCoder(-1),
@@ -309,6 +326,13 @@ struct PreprocessInfo {
         posPriorSnapshot.clear();
         seqMatchCoder.store(-1, std::memory_order_relaxed);
         seqSplitMode.store(-1, std::memory_order_relaxed);
+        tagLayout.store(-1, std::memory_order_relaxed);
+        seqSelfRefMode.store(-1, std::memory_order_relaxed);
+        seqMatchTrialDone.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(tagPlanMutex);
+            tagPlan.clear();
+        }
         nposForm.store(-1, std::memory_order_relaxed);
         qnameUseAffix.store(-1, std::memory_order_relaxed);
         qualCoderOverride.store(-1, std::memory_order_relaxed);

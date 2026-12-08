@@ -27,6 +27,7 @@
 #include <sstream>
 #include <thread>
 #include "sam_actuator.h"
+#include "seq_coder_probe.h"
 #include "profile_stats.h"
 #include "sam_field_layout.h"
 #include "sam_field_rules.h"
@@ -3037,64 +3038,17 @@ int32_t SamCodecActuator::writeSeqBaseLengthStream(Json::Value& metaSubs, Json::
    would cost seconds on files that end up keeping coder_fc. */
 static const uint32_t kSeqFastProbeBytes = 4u << 20;   /* 4 MiB */
 
-/* Trial one SEQ match-stream coder on a bounded prefix. The sample is the same for all
-   three candidates, so their sizes and times are directly comparable. */
+/* Shared with the BAM actuator (see seq_coder_probe.h). */
 static bool trialSeqCoder(CoderType type, const uint8_t* buf, uint32_t len, uint8_t level,
                           bool noPack, uint32_t& outSize, uint64_t& outUs)
 {
-    if (buf == nullptr || len == 0) {
-        return false;
-    }
-    if (len > kSeqFastProbeBytes) {
-        len = kSeqFastProbeBytes;
-    }
-    const int32_t cap = (int32_t)((uint64_t)len * 2 + 65536);
-    std::vector<uint8_t> out((size_t)cap);
-    coder_err_sink sink;
-    coder_io io(out.data(), cap, &sink, "SEQ coder trial");
-    CoderFactory::applyLevel(&io, type, level);
-    if (type == CoderType::ARITH_K && noPack) {
-        io.meta["aknopack"] = 1;
-    }
-    try {
-        const auto t0 = std::chrono::steady_clock::now();
-        std::shared_ptr<coder> enc = CoderFactory::makeEncoder(type, &io);
-        enc->encode_line(buf, len);
-        enc->encode_flush();
-        outUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-    } catch (...) {
-        return false;
-    }
-    if (!sink.ok() || io.data_len <= 0) {
-        return false;
-    }
-    outSize = (uint32_t)io.data_len;
-    return true;
+    return seqTrialCoder(type, buf, len, level, noPack, outSize, outUs);
 }
 
-/* Data-characteristic verdict: fc when it saves at least 3% and is not much slower (or
-   saves 10%+); arith_ctx only when it is smaller than order-1 *and* faster than it;
-   otherwise the speed tier order-1. */
 static CoderType decideSeqCoder(int64_t fcSize, int64_t ctxSize, int64_t akSize,
                                 uint64_t fileBytes)
 {
-    if (akSize <= 0) {
-        return CoderType::ARITH_K;
-    }
-    const double fcGain = 1.0 - (double)fcSize / (double)akSize;
-    const double ctxGain = 1.0 - (double)ctxSize / (double)akSize;
-    /* Very large high-entropy files are the speed-sensitive case: a file above 8 GiB
-       keeps its fast tier unless fc's SEQ gain is clear (>=10%), so ERR11436629/639
-       stay on order-1 while a large redundant file still picks fc. */
-    const bool large = (fileBytes >= (8ull << 30));
-    if (fcGain >= 0.03 && !(large && fcGain < 0.10)) {
-        return CoderType::FC;
-    }
-    if (ctxGain >= 0.05) {
-        return CoderType::ARITH_CTX;
-    }
-    return CoderType::ARITH_K;
+    return seqDecideCoder(fcSize, ctxSize, akSize, fileBytes);
 }
 
 CoderType SamCodecActuator::chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
