@@ -887,16 +887,14 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const int32_t earlyLayout =
         (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
-    uint32_t layoutSamples = 0;
-    uint32_t layoutNext = 0;
-    if (tagPre != nullptr) {
-        std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
-        layoutSamples = tagPre->tagLayoutSamples;
-        layoutNext = tagPre->tagLayoutNextBlock;
-    }
     const uint32_t tagBlockId = (uint32_t)inBlockPtr->getBlockId();
+    /* Front-loaded layout selection: the first kWarm data blocks trial both
+       layouts, and the file-level winner is the aggregate over exactly those
+       blocks (independent of worker completion order). The winner is then
+       locked for the rest of the file. */
+    constexpr uint32_t kWarm = 128;
     const bool decideLayout =
-        (layoutSamples == 0) || (layoutSamples < 4 && tagBlockId >= layoutNext);
+        (tagBlockId >= 1 && tagBlockId <= kWarm);
     const bool wantPerTag = decideLayout || earlyLayout == 1;
     const bool wantCombined = decideLayout || earlyLayout == 0;
     const bool buildCombinedData = wantCombined;
@@ -1376,18 +1374,14 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         useCombined = combBestDst > 0 && combBestDst + 8 < tagValsDstTotal;
         if (tagPre != nullptr) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
-            tagPre->tagLayout.store(useCombined ? 0 : 1, std::memory_order_relaxed);
             ++tagPre->tagLayoutSamples;
-            if (tagPre->tagLayoutSamples == 1) {
-                tagPre->tagLayoutFirstBlock = tagBlockId;
-                tagPre->tagLayoutNextBlock = tagBlockId + 8;
-            } else if (tagPre->tagLayoutSamples == 2) {
-                tagPre->tagLayoutNextBlock = tagPre->tagLayoutFirstBlock + 32;
-            } else if (tagPre->tagLayoutSamples == 3) {
-                tagPre->tagLayoutNextBlock = tagPre->tagLayoutFirstBlock + 128;
-            } else {
-                tagPre->tagLayoutNextBlock = UINT32_MAX;
-            }
+            tagPre->tagCombSum += combBestDst;
+            tagPre->tagPerTagSum += tagValsDstTotal;
+            /* The last warm-up block to finish sees the full aggregate, so the
+               result does not depend on worker completion order. */
+            tagPre->tagLayout.store(
+                (tagPre->tagCombSum < tagPre->tagPerTagSum) ? 0 : 1,
+                std::memory_order_relaxed);
         }
     } else {
         useCombined = (earlyLayout == 0) && combBestDst > 0;

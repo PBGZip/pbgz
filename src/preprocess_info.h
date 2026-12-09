@@ -240,6 +240,9 @@ struct PreprocessInfo {
     uint32_t tagLayoutSamples = 0;
     uint32_t tagLayoutFirstBlock = 0;
     uint32_t tagLayoutNextBlock = 0;
+    /* Aggregate cost of both layouts over the warm-up blocks (file-level choice). */
+    uint64_t tagCombSum = 0;
+    uint64_t tagPerTagSum = 0;
     std::map<std::string, uint8_t> tagPlan;   /* 0 typed, 1 text, 2 delta */
 
 
@@ -340,6 +343,8 @@ struct PreprocessInfo {
         tagLayoutSamples = 0;
         tagLayoutFirstBlock = 0;
         tagLayoutNextBlock = 0;
+        tagCombSum = 0;
+        tagPerTagSum = 0;
         nposForm.store(-1, std::memory_order_relaxed);
         qnameUseAffix.store(-1, std::memory_order_relaxed);
         qualCoderOverride.store(-1, std::memory_order_relaxed);
