@@ -467,8 +467,14 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
                 }
             }
             if (cols->nRecords > 0) {
-                bamSample = std::make_unique<RoughIOBlock>((size_t)16 << 20);
-                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample, 10000) > 0) {
+                /* Match the SAM path's preprocess sample: at l8 a SAM block holds
+                   100k reads (vs 10k at l5), so a 10k cap under-samples QUAL and
+                   picks the wrong coder.  Render the whole block up to a safe cap. */
+                const size_t sampleCap =
+                    std::max<size_t>((size_t)64 << 20,
+                                     (size_t)inBlockPtr->getDataLen() * 2 + (1u << 20));
+                bamSample = std::make_unique<RoughIOBlock>(sampleCap);
+                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample, 0) > 0) {
                     analysisBlock = bamSample.get();
                 }
             }

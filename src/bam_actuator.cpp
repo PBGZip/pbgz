@@ -1735,15 +1735,19 @@ int32_t BamCodecActuator::encodePosColumn(Json::Value& streamMeta)
     if (c == nullptr) {
         return -1;
     }
+    const PreprocessInfo* posPre =
+        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     if (coder_arith* ac = dynamic_cast<coder_arith*>(c.get())) {
-        const PreprocessInfo* pre =
-            (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
-        if (pre != nullptr && !pre->posPrior().empty()) {
-            ac->set_prior(pre->posPrior().data(), (uint32_t)pre->posPrior().size());
+        if (posPre != nullptr && !posPre->posPrior().empty()) {
+            ac->set_prior(posPre->posPrior().data(), (uint32_t)posPre->posPrior().size());
         }
     }
     c->encode_line(buf.data(), (uint32_t)buf.size());
     c->encode_flush();
+    LOG_DEBUG("POSENC coder=%s prior=%zu src=%zu dst=%u",
+              io->meta["magic"].asString().c_str(),
+              (posPre != nullptr ? posPre->posPrior().size() : 0), buf.size(),
+              (unsigned)io->data_len);
     if (io->err != coder_io::IO_OK) {
         LOG_ERROR("BAM POS: encode overflow");
         return -1;
@@ -2983,12 +2987,18 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
 {
     seqExcPos_.clear();
     seqExcCh_.clear();
+    const Json::Value::ArrayIndex seqStreamStart = streamMeta.size();
     auto finishSeq = [&](int32_t rc) -> int32_t {
         if (rc >= 0) {
             const int32_t e = encodeSeqExceptions(streamMeta);
             if (e < 0) {
                 return e;
             }
+        }
+        for (Json::ArrayIndex i = seqStreamStart; i < streamMeta.size(); ++i) {
+            LOG_DEBUG("SEQSTREAM block=%ld name=%s src=%u dst=%u",
+                      (long)inBlockPtr->getBlockId(), streamMeta[i]["name"].asString().c_str(),
+                      streamMeta[i]["srclen"].asUInt(), streamMeta[i]["dstlen"].asUInt());
         }
         return rc;
     };
@@ -3043,8 +3053,16 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
             }
         }
     }
-    const bool splitIns =
-        insBases > 0 && (insBases * 100 >= (insBases + alignedBases));
+    /* Long-read files have a file-level SAM trial verdict; honour it.  Short-read
+       files skip that trial, so fall back to the per-block I/S share. */
+    PreprocessInfo* sPre =
+        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
+    const int32_t fileSplit =
+        (sPre != nullptr) ? sPre->seqSplitMode.load(std::memory_order_relaxed) : -1;
+    const bool splitIns = (fileSplit >= 0)
+                              ? (fileSplit == 1)
+                              : (insBases > 0 &&
+                                 (insBases * 100 >= (insBases + alignedBases)));
     matchDiff.reserve(cols->seq.size());
     std::vector<uint8_t> refBuf;
     size_t sOff = 0;
@@ -4206,6 +4224,8 @@ int32_t BamCodecActuator::decompress()
         const size_t dst = sm["dstlen"].asUInt64();
         const size_t src = sm["srclen"].asUInt64();
         const std::string magic = sm["coder"]["magic"].asString();
+        LOG_DEBUG("DECSTREAM name=%s src=%u dst=%u", name.c_str(), (unsigned)src,
+                  (unsigned)dst);
         /* Decode an optional side stream that follows the current one (the archive
            SEQ split layout's I/S half).  Advances si/off on success. */
         auto decodeAuxStream = [&](const char* expected, std::vector<uint8_t>& out) -> bool {
@@ -4507,7 +4527,23 @@ int32_t BamCodecActuator::decompress()
             continue;
         }
 
-        std::shared_ptr<coder> dec = CoderFactory::makeDecoder(magic, io.get());
+        FieldDecoderArgs decArgs;
+        AuxPayloadPtr posPrior;
+        if (name == "POS") {
+            /* The POS encoder used the file-level prior whenever it was trained; the
+               decoder must attach the same prior or coder_arith diverges. */
+            posPrior = (pbgzEngine != nullptr) ? pbgzEngine->getPosPrior() : AuxPayloadPtr();
+            LOG_DEBUG("POSDEC magic=%s engine_prior=%zu", magic.c_str(),
+                      posPrior ? posPrior->size() : 0);
+            decArgs.posPrior = posPrior.get();
+            LOG_DEBUG("POSDEC passed_prior=%zu",
+                      decArgs.posPrior ? decArgs.posPrior->size() : 0);
+            if (sm["coder"].isMember("level")) {
+                decArgs.level = sm["coder"]["level"].asInt();
+            }
+        }
+        std::shared_ptr<coder> dec =
+            CoderFactory::makeFieldDecoder(magic, io.get(), decArgs);
         if (dec == nullptr) {
             LOG_ERROR("BamCodecActuator::decompress: no decoder for magic %s", magic.c_str());
             return -1;

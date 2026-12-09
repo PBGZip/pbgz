@@ -1443,7 +1443,9 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
         const uint64_t totalBases = (uint64_t)mat.size() + (uint64_t)ins.size();
         const bool enoughIns = (!ins.empty()) && (totalBases > 0) &&
                                ((uint64_t)ins.size() * 10 >= totalBases * 1);
+        bool tried = false;
         if (longReads && !mat.empty() && enoughIns && level < 9) {
+            tried = true;
             const CoderType trialCoder = CoderType::FC;
             const SeqRleSplit srle = splitSeqMatchStream(match.data(), (uint32_t)match.size());
             const uint8_t* sp = srle.useRle ? srle.run.get() : match.data();
@@ -1484,10 +1486,12 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
             /* 1% margin plus a little per-stream overhead: only an unambiguous win switches. */
             useSplit = ok && ok2 && (splitSize + 64 + splitSize / 100 < singleSize);
         }
-        info.seqSplitMode.store(useSplit ? 1 : 0, std::memory_order_relaxed);
-        LOG_INFO("SEQ layout trial: single=%u split=%u (m=%u ins=%u, maxRead=%u) -> %s",
+        if (tried) {
+            info.seqSplitMode.store(useSplit ? 1 : 0, std::memory_order_relaxed);
+        }
+        LOG_INFO("SEQ layout trial: single=%u split=%u (m=%u ins=%u, maxRead=%u, tried=%d) -> %s",
                  singleSize, splitSize, (uint32_t)mat.size(), (uint32_t)ins.size(), maxSeqLen,
-                 useSplit ? "split" : "single");
+                 (int)tried, tried ? (useSplit ? "split" : "single") : "not-tried");
     }
 
     /* The smallest N-position form is a file property, so measure it once here. */
