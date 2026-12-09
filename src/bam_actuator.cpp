@@ -2992,8 +2992,23 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
         }
         return rc;
     };
-    /* The consensus travels first, so the decoder has it before the diff streams. */
-    if (encodeTypedColumn(SAM_SEQ, CoderType::BWT_CM, squash.data(), squash.size(), streamMeta,
+    /* The consensus travels first, so the decoder has it before the diff streams.
+       The packed 2-bit consensus is close to random; coder_fc sometimes beats BWT. */
+    CoderType squashCoder = CoderType::BWT_CM;
+    if (squash.size() > kBamFcMin && squash.size() < FC_MAX_LEN) {
+        uint32_t s1 = 0, s2 = 0;
+        uint64_t t1 = 0, t2 = 0;
+        const uint32_t sample =
+            (uint32_t)(squash.size() <= (4u << 20) ? squash.size() : (4u << 20));
+        if (seqTrialCoder(CoderType::FC, squash.data(), sample, engineCompressLevel(), false,
+                          s1, t1) &&
+            seqTrialCoder(CoderType::BWT_CM, squash.data(), sample, engineCompressLevel(), false,
+                          s2, t2) &&
+            s1 < s2) {
+            squashCoder = CoderType::FC;
+        }
+    }
+    if (encodeTypedColumn(SAM_SEQ, squashCoder, squash.data(), squash.size(), streamMeta,
                           "SEQ_SELFREF", "selfref") < 0) {
         return -1;
     }

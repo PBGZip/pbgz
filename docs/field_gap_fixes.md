@@ -71,8 +71,38 @@ File-level after both fixes:
 SRR113 is now smaller than the old binary.  OG44 and SRR113 decode checksums
 match the source.
 
-## Next by certainty
+## 3. SEQ consensus squash on coder_fc (fixed)
 
-3. SRR1204454 SEQ (+4.00 MB): consensus/squash and match stream; largest
-   absolute gap and highest risk.  Remaining OPTION gap is OG44 +1.74 MB
-   (tag-value coding, layout already exhausted).
+The block-local consensus (`SEQ_SELFREF`, packed 2 bits/base) was hard-coded to
+BWT.  Trial FC vs BWT on a bounded sample and keep the smaller.  Also confirmed
+that the legacy-vs-split layout is *not* the SRR gap: forcing the legacy merged
+layout changed the file by only -2,322 B.
+
+| file | SEQ before | SEQ after | total gain |
+|---|---:|---:|---:|
+| SRR1204454 | 139,924,622 | 139,795,939 | -128,070 |
+| ctvt_5T1 | 362,450,954 | 362,446,530 | -4,351 |
+| OG44 | 66,202,841 | 66,199,273 | -3,524 |
+| SRR11303786 | 616,711,771 | 616,711,771 | 0 (reference usable) |
+
+## Final after the three fixes
+
+| file | old ratio | now | delta | old time | new time |
+|---|---:|---:|---:|---:|---:|
+| SRR1204454 | 65.8563 | 66.7010 | +0.8447 | 25.39 | 18.4 |
+| ctvt_5T1 | 39.2032 | 39.2447 | +0.0415 | 179.86 | ~162 |
+| OG44 | 57.4395 | 57.5412 | +0.1017 | 76.66 | 78.6 |
+| SRR11303786 | 35.8307 | 35.8102 | -0.0205 | 100.39 | 76.7 |
+
+SRR113 is smaller than the old binary; ctvt and OG44 are within 0.04 / 0.10 pp.
+All decode checks (`samtools checksum -a`) pass.
+
+## Remaining, not yet certain
+
+- SRR1204454 SEQ +3.88 MB: consensus quality and block grouping, not layout or
+  coder choice; highest risk.
+- OG44 OPTION +1.74 MB: per-tag value coding is already trialled on BWT and FC;
+  the rest is intrinsic to splitting values per tag instead of the old single
+  SAM-style value stream.  Forcing combined was worse (76.98 MB).
+- Run-to-run drift of ~0.01 pp remains on tag-heavy files because the tag-layout
+  warm-up updates depend on worker completion order.
