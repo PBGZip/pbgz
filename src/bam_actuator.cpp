@@ -1006,13 +1006,6 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
             } else {
                 const std::string colKey((const char*)p, 3);
                 TagCol& col = tagCols[colKey];
-                /* Building decimal text for every integer value is expensive; on large
-                   tag blocks the typed/delta candidates dominate anyway. */
-                if (cols->tags.size() > (256u << 10) &&
-                    (type == 'c' || type == 'C' || type == 's' || type == 'S' ||
-                     type == 'i' || type == 'I')) {
-                    col.textOk = false;
-                }
                 const size_t t0 = col.typed.size();
                 const size_t x0 = col.text.size();
                 switch (type) {
@@ -1102,6 +1095,9 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
                             const size_t vn = vlen - 1;
                             if (memchr(vs, '\t', vn) != nullptr ||
                                 memchr(vs, '\n', vn) != nullptr) {
+                                if (col.textOk) {
+                                    LOG_DEBUG("TEXTFAIL tag=%c%c type=%c tab", p[0], p[1], (char)type);
+                                }
                                 col.textOk = false;
                             } else {
                                 col.text.insert(col.text.end(), vs, vs + vn);
@@ -1112,6 +1108,9 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
                     case 'f': case 'B':
                         putUvarint(col.typed, vlen);
                         col.typed.insert(col.typed.end(), p + 3, p + 3 + vlen);
+                        if (col.textOk) {
+                            LOG_DEBUG("TEXTFAIL tag=%c%c type=%c", p[0], p[1], (char)type);
+                        }
                         col.textOk = false;
                         break;
                     default:
@@ -1381,6 +1380,10 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         combUseTyped =
             (combTextDst == 0) || (combTypedDst > 0 && combTypedDst + 8 < combTextDst);
         combBestDst = combUseTyped ? combTypedDst : combTextDst;
+        LOG_DEBUG("TAGCOMB block=%ld recs=%u seqs=%zu types=%zu typed=%u text=%u useTyped=%d ok=%d tlen=%zu xlen=%zu",
+                  (long)inBlockPtr->getBlockId(), cols->nRecords, seqs.size(), typeSeqs.size(),
+                  combTypedDst, combTextDst, (int)combUseTyped, (int)combTextOk, combTyped.size(),
+                  combText.size());
     }
     bool useCombined;
     if (decideLayout) {
