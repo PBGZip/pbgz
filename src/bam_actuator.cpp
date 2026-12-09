@@ -1310,6 +1310,19 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
             et.coder = deltaCoder;
             chosen = 2;
         }
+        /* Long tag values (MD:Z etc.) are often better on coder_fc than on BWT;
+           try it on the winning representation and keep the smaller. */
+        if (et.dst != UINT32_MAX && et.plain.size() > kBamFcMin &&
+            et.plain.size() < FC_MAX_LEN) {
+            std::vector<uint8_t> fcBytes;
+            Json::Value fcCoder;
+            const uint32_t fcDst = encodeBlob(et.plain, CoderType::FC, fcBytes, fcCoder);
+            if (fcDst > 0 && fcDst < et.dst) {
+                et.dst = fcDst;
+                et.bytes.swap(fcBytes);
+                et.coder = fcCoder;
+            }
+        }
         if (planned == 255 && tagPre != nullptr) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
             tagPre->tagPlan.emplace(kv.first, chosen);
@@ -1390,6 +1403,11 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         useCombined = true;
     }
     const uint64_t tagValueDst = useCombined ? combBestDst : tagValsDstTotal;
+    LOG_DEBUG("TAGLAYOUT block=%ld recs=%u layout=%s sidx=%u tidx=%u vals=%llu comb=%u derived=%llu",
+              (long)inBlockPtr->getBlockId(), cols->nRecords,
+              useCombined ? "comb" : "pertag", sidxDst, tidxDst,
+              (unsigned long long)tagValueDst, combBestDst,
+              (unsigned long long)derivedDstTotal);
 
     if (sidxDst == 0 || (tagValueDst == 0 && derivedDstTotal == 0)) {
         return rawTags();
