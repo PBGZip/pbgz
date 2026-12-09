@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "coder/coder_fc.h"
+#include "coder/coder_arith.h"
 #include "coder/coder_json.h"
 #include "coder/id_int_model.h"
 #include "compress_engine.h"
@@ -867,6 +868,9 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
     std::vector<std::vector<std::pair<std::string, std::string>>> seqs;
     std::map<std::string, uint32_t> typeMap;
     std::vector<std::string> typeSeqs;
+    std::vector<uint32_t> recSeqIds;
+    std::vector<uint32_t> recTypeIds;
+    std::map<uint32_t, std::map<uint32_t, uint32_t>> seqTypeCounts;
     std::vector<uint8_t> sidx;
     std::vector<uint8_t> tidxs;
     /* One value column per tag (the SAM CRAM-style split): constant strings and
@@ -883,7 +887,11 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const int32_t earlyLayout =
         (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
-    const bool buildCombinedData = true;
+    const bool decideLayout =
+        (earlyLayout < 0) || ((inBlockPtr->getBlockId() % 256) == 0);
+    const bool wantPerTag = decideLayout || earlyLayout == 1;
+    const bool wantCombined = decideLayout || earlyLayout == 0;
+    const bool buildCombinedData = wantCombined;
     /* The same values in record order, for the single-stream layout. */
     std::vector<uint8_t> combTyped;
     std::vector<uint8_t> combText;
@@ -992,6 +1000,13 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
             } else {
                 const std::string colKey((const char*)p, 3);
                 TagCol& col = tagCols[colKey];
+                /* Building decimal text for every integer value is expensive; on large
+                   tag blocks the typed/delta candidates dominate anyway. */
+                if (cols->tags.size() > (256u << 10) &&
+                    (type == 'c' || type == 'C' || type == 's' || type == 'S' ||
+                     type == 'i' || type == 'I')) {
+                    col.textOk = false;
+                }
                 const size_t t0 = col.typed.size();
                 const size_t x0 = col.text.size();
                 switch (type) {
@@ -1135,7 +1150,9 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         } else {
             tid = tit->second;
         }
-        putUvarint(tidxs, tid);
+        recSeqIds.push_back(id);
+        recTypeIds.push_back(tid);
+        ++seqTypeCounts[id][tid];
     }
 
     auto encodeBlob = [&](const std::vector<uint8_t>& blob, CoderType type,
@@ -1186,6 +1203,33 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         return 0;
     };
 
+    std::vector<uint32_t> seqDef(seqs.size(), 0);
+    for (size_t si = 0; si < seqs.size(); ++si) {
+        uint32_t bestTid = 0, bestCount = 0;
+        auto it = seqTypeCounts.find((uint32_t)si);
+        if (it != seqTypeCounts.end()) {
+            for (const auto& kv : it->second) {
+                if (kv.second > bestCount) {
+                    bestCount = kv.second;
+                    bestTid = kv.first;
+                }
+            }
+        }
+        seqDef[si] = bestTid;
+    }
+    tidxs.clear();
+    {
+        uint32_t prevRec = 0;
+        for (size_t r = 0; r < recSeqIds.size(); ++r) {
+            const uint32_t def = seqDef[recSeqIds[r]];
+            if (recTypeIds[r] == def) {
+                continue;
+            }
+            putUvarint(tidxs, (uint32_t)r - prevRec);
+            prevRec = (uint32_t)r;
+            putUvarint(tidxs, recTypeIds[r]);
+        }
+    }
     std::vector<uint8_t> sidxBytes, tidxBytes;
     Json::Value sidxCoder, tidxCoder;
     const uint32_t sidxDst = encodeBlob(sidx, CoderType::BWT_CM, sidxBytes, sidxCoder);
@@ -1203,6 +1247,7 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
     };
     std::vector<EncTag> encTags;
     uint64_t tagValsDstTotal = 0;
+    if (wantPerTag)
     for (auto& kv : tagCols) {
         TagCol& col = kv.second;
         uint8_t planned = 255;
@@ -1294,14 +1339,11 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
 
     /* Layout is a file-level decision: encode both on the first tags block, then only the
        winner.  The loser doubled the tag BWT work on every block. */
-    const int32_t knownLayout =
-        (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : 1;
-    const bool decideLayout = (knownLayout < 0);
     std::vector<uint8_t> combBytes, combTextBytes;
     Json::Value combCoder, combTextCoder;
     uint32_t combBestDst = 0;
     bool combUseTyped = true;
-    {
+    if (wantCombined) {
         uint32_t combTypedDst =
             encodeBlob(combTyped, CoderType::BWT_CM, combBytes, combCoder);
         if (combTypedDst > 0 && combTyped.size() > kBamFcMin &&
@@ -1321,7 +1363,18 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
             (combTextDst == 0) || (combTypedDst > 0 && combTypedDst + 8 < combTextDst);
         combBestDst = combUseTyped ? combTypedDst : combTextDst;
     }
-    const bool useCombined = combBestDst > 0 && combBestDst + 8 < tagValsDstTotal;
+    bool useCombined;
+    if (decideLayout) {
+        useCombined = combBestDst > 0 && combBestDst + 8 < tagValsDstTotal;
+        if (tagPre != nullptr) {
+            tagPre->tagLayout.store(useCombined ? 0 : 1, std::memory_order_relaxed);
+        }
+    } else {
+        useCombined = (earlyLayout == 0) && combBestDst > 0;
+    }
+    if (!useCombined && encTags.empty() && combBestDst > 0) {
+        useCombined = true;
+    }
     const uint64_t tagValueDst = useCombined ? combBestDst : tagValsDstTotal;
 
     if (sidxDst == 0 || (tagValueDst == 0 && derivedDstTotal == 0)) {
@@ -1623,7 +1676,8 @@ int32_t BamCodecActuator::encodeQnameArchive(const uint8_t* qnameStream, size_t 
 
 int32_t BamCodecActuator::encodePosColumn(Json::Value& streamMeta)
 {
-    /* POS: zigzag-varint delta against the previous record, reset on a chromosome switch. */
+    /* SAM's POS layout: 1-based SAM POS as unsigned-LEB128 deltas, baseline reset on
+       a chromosome switch; unmapped (-1) becomes 0. */
     std::vector<uint8_t> buf;
     buf.reserve(cols->pos.size() * 2);
     int64_t prev = 0;
@@ -1633,11 +1687,46 @@ int32_t BamCodecActuator::encodePosColumn(Json::Value& streamMeta)
             prev = 0;
             prevRef = cols->refId[i];
         }
-        const int64_t d = (int64_t)cols->pos[i] - prev;
-        putSvarint(buf, d);
-        prev = cols->pos[i];
+        const int64_t val = (cols->pos[i] < 0) ? 0 : (int64_t)cols->pos[i] + 1;
+        const int64_t d = val - prev;
+        putUvarint(buf, (uint64_t)d);
+        prev = val;
     }
-    return encodeColumn(SAM_POS, CoderType::BWT_CM, buf.data(), buf.size(), streamMeta, "POS", "varint-delta");
+    CoderType coderType = pickedCoder(SAM_POS, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+    if (coderType != CoderType::ARITH) {
+        coderType = CoderType::BWT_CM;
+    }
+    std::shared_ptr<coder_io> io =
+        makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "POS delta");
+    std::shared_ptr<coder> c = CoderFactory::makeProfileEncoder(
+        SAM_POS, compressMode(), io.get(), coderType, true, /*level=*/0);
+    if (c == nullptr) {
+        return -1;
+    }
+    if (coder_arith* ac = dynamic_cast<coder_arith*>(c.get())) {
+        const PreprocessInfo* pre =
+            (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
+        if (pre != nullptr && !pre->posPrior().empty()) {
+            ac->set_prior(pre->posPrior().data(), (uint32_t)pre->posPrior().size());
+        }
+    }
+    c->encode_line(buf.data(), (uint32_t)buf.size());
+    c->encode_flush();
+    if (io->err != coder_io::IO_OK) {
+        LOG_ERROR("BAM POS: encode overflow");
+        return -1;
+    }
+    outBlockPtr->setDataLen(outBlockPtr->getDataLen() + io->data_len);
+    Json::Value m;
+    m["name"] = "POS";
+    m["mode"] = "varint-delta";
+    m["srclen"] = (Json::Value::UInt)buf.size();
+    m["dstlen"] = (Json::Value::UInt)io->data_len;
+    m["coder"] = io->meta;
+    appendColumnChecksum(columnChecksums_, "POS", buf.data(), buf.size(), (int64_t)io->data_len);
+    streamMeta.append(m);
+    recordBamFieldStats(pbgzEngine, SAM_POS, (uint32_t)buf.size(), (uint32_t)io->data_len);
+    return (int32_t)io->data_len;
 }
 
 int32_t BamCodecActuator::encodePnextColumn(Json::Value& streamMeta)
@@ -2559,11 +2648,16 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
     PreprocessInfo* seqPre =
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const bool noRefFile = !seqReferenceUsable();
+    const uint32_t blockId = (uint32_t)inBlockPtr->getBlockId();
+    bool trialDue = true;
+    if (seqPre != nullptr) {
+        const uint32_t samples = seqPre->seqProbeSamples;
+        trialDue = (samples == 0) ||
+                   (!seqPre->seqProbeDone && blockId >= seqPre->seqProbeNextBlock);
+    }
     const bool trialSeqCoder =
         (compressMode() == PBGZ_MODE_ARCHIVE) && !diff.empty() &&
-        matchCoder != CoderType::BWT_CM &&
-        (noRefFile || seqPre == nullptr ||
-         seqPre->seqMatchTrialDone.load(std::memory_order_relaxed) == 0);
+        matchCoder != CoderType::BWT_CM && trialDue;
     if (trialSeqCoder) {
         uint32_t s1 = 0, s2 = 0;
         uint64_t t1 = 0, t2 = 0;
@@ -2575,9 +2669,20 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
             s2 < s1) {
             matchCoder = CoderType::BWT_CM;
         }
-        if (seqPre != nullptr && !noRefFile) {
+        if (seqPre != nullptr) {
+            std::lock_guard<std::mutex> lock(seqPre->seqProbeMutex);
             seqPre->seqMatchCoder.store((int32_t)matchCoder, std::memory_order_relaxed);
-            seqPre->seqMatchTrialDone.store(1, std::memory_order_relaxed);
+            ++seqPre->seqProbeSamples;
+            if (seqPre->seqProbeSamples == 1) {
+                seqPre->seqProbeFirstBlock = blockId;
+                seqPre->seqProbeNextBlock = blockId + 8;
+            } else if (seqPre->seqProbeSamples >= 4) {
+                seqPre->seqProbeDone = true;
+            } else if (seqPre->seqProbeSamples == 2) {
+                seqPre->seqProbeNextBlock = seqPre->seqProbeFirstBlock + 32;
+            } else if (seqPre->seqProbeSamples == 3) {
+                seqPre->seqProbeNextBlock = seqPre->seqProbeFirstBlock + 128;
+            }
         }
     }
     rc = encodeTypedColumn(SAM_SEQ, matchCoder, diff.data(), diff.size(), streamMeta, "SEQR",
@@ -2697,7 +2802,7 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level, std::vector<uin
                        int64_t& windowStart, int64_t& windowBases)
 {
     const BamColumns* cols = &colsRef;
-    const int64_t maxWindowBases = (level >= 8) ? (32LL << 20) : (2LL << 20);
+    const int64_t maxWindowBases = (level >= 8) ? (32LL << 20) : (4LL << 20);
     auto atcg = [](uint8_t ch) -> int {
         switch (ch) {
             case 'A': return 0;
@@ -3646,6 +3751,8 @@ int32_t BamCodecActuator::decompress()
     std::vector<uint8_t> tagSidxRaw;
     std::vector<uint8_t> tagTidxRaw;
     std::vector<std::string> tagTypeSeqs;
+    std::vector<uint32_t> tagSeqDef;
+    std::map<uint32_t, uint32_t> tagTypeExc;
     std::vector<uint8_t> tagValsRaw;
     std::map<std::string, std::vector<uint8_t>> tagColDerived;
     std::map<std::string, uint32_t> tagColNValues;
@@ -4274,10 +4381,10 @@ int32_t BamCodecActuator::decompress()
                     prev = 0;
                     prevRef = refId[r];
                 }
-                bool ok = false;
-                prev += readSvarint(p, end, ok);
-                if (!ok) { return -1; }
-                pos[r] = (uint32_t)prev;
+                uint64_t d = 0;
+                if (!readVarint(p, end, d)) { return -1; }
+                prev += (int64_t)d;
+                pos[r] = (int32_t)(prev == 0 ? -1 : prev - 1);
             }
         } else if (name == "MAPQ") {
             for (uint32_t r = 0; r < nRec; ++r) {
@@ -4703,9 +4810,30 @@ int32_t BamCodecActuator::decompress()
                     pos = (e == std::string::npos) ? tt.size() : e + 1;
                 }
             }
+            tagSeqDef.clear();
+            if (sm.isMember("optdef")) {
+                const Json::Value& defs = sm["optdef"];
+                for (Json::ArrayIndex i = 0; i < defs.size(); ++i) {
+                    tagSeqDef.push_back((uint32_t)defs[i].asUInt());
+                }
+            }
             tagStrip = true;
         } else if (name == "TAGS_TIDX") {
             tagTidxRaw.assign(raw.begin(), raw.end());
+            if (!tagSeqDef.empty()) {
+                const uint8_t* ep = tagTidxRaw.data();
+                const uint8_t* ee = ep + tagTidxRaw.size();
+                uint32_t rec = 0;
+                tagTypeExc.clear();
+                while (ep < ee) {
+                    uint64_t dr = 0, tv = 0;
+                    if (!readVarint(ep, ee, dr) || !readVarint(ep, ee, tv)) {
+                        break;
+                    }
+                    rec += (uint32_t)dr;
+                    tagTypeExc[rec] = (uint32_t)tv;
+                }
+            }
         } else if (name == "TAGS_VALS") {
             tagValsRaw.assign(raw.begin(), raw.end());
         } else if (name.rfind("TAGV_", 0) == 0) {
@@ -4835,7 +4963,12 @@ int32_t BamCodecActuator::decompress()
                 return -1;
             }
             uint64_t tid = 0;
-            if (!tagTypeSeqs.empty() && !readVarint(tip, tie, tid)) {
+            if (!tagSeqDef.empty()) {
+                auto eit = tagTypeExc.find(r);
+                tid = (eit != tagTypeExc.end())
+                          ? eit->second
+                          : ((seqId < tagSeqDef.size()) ? tagSeqDef[seqId] : 0);
+            } else if (!tagTypeSeqs.empty() && !readVarint(tip, tie, tid)) {
                 LOG_ERROR("BAM TAGS: type index truncated at record %u", r);
                 return -1;
             }
