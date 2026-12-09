@@ -106,6 +106,31 @@ blocks trial both layouts and the aggregate is close to the per-block result).
 | SRR | +0.9530 | 17.6s |
 | SRR113 | +0.0338 | 76.1s |
 
+### J. Warm-up window sweep: K = 32 / 64 / 128
+
+Variant G (absolute block ids 1..K, aggregate, then locked). One run per
+cell; SRR/SRR113 for K=64 and all K=128 cells were recorded in earlier runs of
+the same decision logic.
+
+| K | SRR | ctvt | OG44 | SRR113 | sum |
+|---:|---|---|---|---|---:|
+| 32 | +0.9068 / 17.8s | +0.0688 / 162.0s | +0.1248 / 74.1s | +0.0421 / 75.7s | 1.1425 |
+| 64 | +0.9055 / 18.1s | +0.0688 / 162.2s | +0.1248 / 75.2s | +0.0421 / 76.5s | **1.1412** |
+| 128 | +0.9029 / 18.2s | +0.0688 / 162.6s | +0.1320 / 76.6s | +0.0379 / 78.6s | 1.1416 |
+
+Time increase vs the old binary (seconds, negative = faster):
+
+| K | SRR | ctvt | OG44 | SRR113 |
+|---:|---:|---:|---:|---:|
+| 32 | -5.8 | -19.5 | -3.5 | -24.3 |
+| 64 | -5.4 | -19.3 | -2.4 | -23.5 |
+| 128 | -5.3 | -18.9 | -1.0 | -21.4 |
+
+K=64 has the best sum: it matches K=128 on ctvt and is only 0.003 pp behind on
+SRR, while keeping OG44 at +0.1248 instead of +0.1320 and finishing 1.4-2.1 s
+sooner on OG44/SRR113. K=32 is close and slightly faster, but a bit worse on
+SRR. K=64 is the chosen window.
+
 ## Conclusions
 
 1. The tag layout genuinely varies block to block. A single file-level layout
@@ -124,6 +149,6 @@ blocks trial both layouts and the aggregate is close to the per-block result).
    still below the old binary.
 4. A larger early window does not keep helping (K=256 makes SRR113 worse,
    +0.0531), and spread/stride sampling is worse on SRR.
-5. Chosen implementation: variant G, K=128 (front-loaded, deterministic,
+5. Chosen implementation: variant G with K=64 (front-loaded, deterministic,
    aggregate, then locked). Variant C (per-block) remains the ratio ceiling but
    is not used because of its tag-encode cost on ctvt/OG44.

@@ -892,7 +892,7 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
        layouts, and the file-level winner is the aggregate over exactly those
        blocks (independent of worker completion order). The winner is then
        locked for the rest of the file. */
-    constexpr uint32_t kWarm = 128;
+    constexpr uint32_t kWarm = 64;
     const bool decideLayout =
         (tagBlockId >= 1 && tagBlockId <= kWarm);
     const bool wantPerTag = decideLayout || earlyLayout == 1;
