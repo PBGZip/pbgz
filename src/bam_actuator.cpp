@@ -2190,6 +2190,52 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
                 if (codes.size() <= kBamFcMin || codes.size() >= FC_MAX_LEN) {
                     rawCoder = CoderType::BWT_CM;
                 }
+
+                /* The SAM path keeps raw bases as ASCII (N inline).  With many Ns the
+                   separate position stream can cost more than the wider alphabet, so
+                   trial ASCII against codes+positions and keep the smaller. */
+                const uint32_t trialLen =
+                    (uint32_t)(cols->seq.size() <= (4u << 20) ? cols->seq.size() : (4u << 20));
+                uint32_t asciiDst = 0, codeDst = 0, nDst = 0;
+                uint64_t trialUs = 0;
+                const bool triedAscii =
+                    seqTrialCoder(rawCoder, cols->seq.data(), trialLen, engineCompressLevel(),
+                                  false, asciiDst, trialUs) &&
+                    seqTrialCoder(rawCoder, codes.data(), trialLen, engineCompressLevel(), false,
+                                  codeDst, trialUs);
+                if (triedAscii) {
+                    std::vector<uint8_t> nblob;
+                    uint32_t prev = 0;
+                    for (uint32_t p : seqExcPos_) {
+                        if (p >= trialLen) {
+                            break;
+                        }
+                        putUvarint(nblob, p - prev);
+                        prev = p;
+                    }
+                    if (!nblob.empty()) {
+                        uint32_t nd = 0;
+                        uint64_t nu = 0;
+                        if (seqTrialCoder(CoderType::BWT_CM, nblob.data(),
+                                          (uint32_t)nblob.size(), engineCompressLevel(), false,
+                                          nd, nu)) {
+                            nDst = nd;
+                        } else {
+                            nDst = (uint32_t)nblob.size();
+                        }
+                    }
+                    LOG_DEBUG("SEQRAW block=%ld recs=%u ascii=%u codes=%u npos=%u",
+                              (long)inBlockPtr->getBlockId(), cols->nRecords, asciiDst,
+                              codeDst, nDst);
+                    if (asciiDst + 32 < codeDst + nDst) {
+                        seqExcPos_.clear();
+                        seqExcCh_.clear();
+                        const int32_t arc = encodeTypedColumn(
+                            SAM_SEQ, rawCoder, cols->seq.data(), cols->seq.size(), meta, "SEQ",
+                            "bytes");
+                        return arc;
+                    }
+                }
                 const int32_t rc = encodeTypedColumn(SAM_SEQ, rawCoder,
                                                      codes.data(), codes.size(), meta, "SEQ",
                                                      "bytes");
@@ -2723,6 +2769,11 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
     }
     rc = encodeTypedColumn(SAM_SEQ, matchCoder, diff.data(), diff.size(), streamMeta, "SEQR",
                            "ref");
+    if (rc >= 0) {
+        const Json::Value& qm = streamMeta[streamMeta.size() - 1];
+        LOG_DEBUG("SEQC name=SEQR coder=%s src=%u dst=%u", qm["coder"]["magic"].asString().c_str(),
+                  qm["srclen"].asUInt(), qm["dstlen"].asUInt());
+    }
     if (rc >= 0 && xorMode) {
         streamMeta[streamMeta.size() - 1]["xor"] = (Json::Value::UInt)1;
     }
@@ -2805,6 +2856,12 @@ int32_t BamCodecActuator::encodeSeqSplitDiffColumn(const std::vector<uint8_t>& m
         }
         rc = encodeTypedColumn(SAM_SEQ, matchCoder, match.data(), match.size(), streamMeta,
                                "SEQR_M", "ref-match");
+        if (rc >= 0) {
+            const Json::Value& qm = streamMeta[streamMeta.size() - 1];
+            LOG_DEBUG("SEQC name=SEQR_M coder=%s src=%u dst=%u",
+                      qm["coder"]["magic"].asString().c_str(), qm["srclen"].asUInt(),
+                      qm["dstlen"].asUInt());
+        }
         if (rc < 0) {
             return -1;
         }

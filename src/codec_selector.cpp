@@ -1444,7 +1444,7 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
         const bool enoughIns = (!ins.empty()) && (totalBases > 0) &&
                                ((uint64_t)ins.size() * 10 >= totalBases * 1);
         bool tried = false;
-        if (longReads && !mat.empty() && enoughIns && level < 9) {
+        if (!mat.empty() && enoughIns && level < 9) {
             tried = true;
             const CoderType trialCoder = CoderType::FC;
             const SeqRleSplit srle = splitSeqMatchStream(match.data(), (uint32_t)match.size());
