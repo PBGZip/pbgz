@@ -3428,9 +3428,108 @@ int32_t BamCodecActuator::compress()
                      "RNAME", "varint-delta") < 0) {
         return -1;
     }
-    if (encodeColumn(SAM_RNEXT, CoderType::BWT_CM, nextRefStream.data(), nextRefStream.size(), streamMeta,
-                     "RNEXT", "varint-delta") < 0) {
-        return -1;
+    /* RNEXT: in coordinate-sorted paired data it is almost always the same as
+       RNAME.  Try "same as RNAME + sparse exceptions" against the delta-varint
+       stream and keep the smaller; the losing encoder is only trialled. */
+    {
+        std::vector<uint8_t> exc;
+        uint32_t nExc = 0, prevRec = 0;
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            if (cols->nextRefId[i] == cols->refId[i]) {
+                continue;
+            }
+            putUvarint(exc, (uint32_t)i - prevRec);
+            prevRec = (uint32_t)i;
+            putSvarint(exc, cols->nextRefId[i]);
+            ++nExc;
+        }
+        std::vector<uint8_t> diffPayload;
+        putUvarint(diffPayload, nExc);
+        diffPayload.insert(diffPayload.end(), exc.begin(), exc.end());
+
+        bool allSame = true;
+        for (uint32_t i = 1; i < cols->nRecords; ++i) {
+            if (cols->nextRefId[i] != cols->nextRefId[0]) {
+                allSame = false;
+                break;
+            }
+        }
+        std::vector<uint8_t> constPayload;
+        if (allSame) {
+            putSvarint(constPayload, cols->nextRefId[0]);
+        }
+
+        auto encodeTrial = [&](const std::vector<uint8_t>& d, std::vector<uint8_t>& out,
+                               Json::Value& meta) -> uint32_t {
+            if (d.empty()) {
+                return 0;
+            }
+            std::vector<uint8_t> buf(d.size() * 2 + (1u << 20));
+            std::shared_ptr<coder_io> io = std::make_shared<coder_io>(
+                buf.data(), (int32_t)buf.size(), &ioErrSink, "RNEXT");
+            CoderType picked = pickedCoder(SAM_RNEXT, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            if (picked == CoderType::FC && (d.size() <= kBamFcMin || d.size() >= FC_MAX_LEN)) {
+                picked = CoderType::BWT_CM;
+            }
+            std::shared_ptr<coder> c =
+                makeEncoderOfType(picked, io.get(), false, CoderType::BWT_CM);
+            if (c == nullptr) {
+                return 0;
+            }
+            c->encode_line(d.data(), (uint32_t)d.size());
+            c->encode_flush();
+            if (io->err != coder_io::IO_OK) {
+                return 0;
+            }
+            out.assign(buf.data(), buf.data() + io->data_len);
+            meta = io->meta;
+            return (uint32_t)io->data_len;
+        };
+
+        std::vector<uint8_t> varBytes, diffBytes, constBytes;
+        Json::Value varMeta, diffMeta, constMeta;
+        const uint32_t varDst = encodeTrial(nextRefStream, varBytes, varMeta);
+        const uint32_t diffDst = encodeTrial(diffPayload, diffBytes, diffMeta);
+        const uint32_t constDst = encodeTrial(constPayload, constBytes, constMeta);
+        const char* mode = "varint-delta";
+        const std::vector<uint8_t>* chosen = &varBytes;
+        const std::vector<uint8_t>* plain = &nextRefStream;
+        const Json::Value* coder = &varMeta;
+        uint32_t dst = varDst;
+        if (diffDst > 0 && (dst == 0 || diffDst + 8 < dst)) {
+            mode = "diffexc";
+            chosen = &diffBytes;
+            plain = &diffPayload;
+            coder = &diffMeta;
+            dst = diffDst;
+        }
+        if (constDst > 0 && (dst == 0 || constDst + 8 < dst)) {
+            mode = "const";
+            chosen = &constBytes;
+            plain = &constPayload;
+            coder = &constMeta;
+            dst = constDst;
+        }
+        if (dst == 0) {
+            return -1;
+        }
+        const size_t at = (size_t)outBlockPtr->getDataLen();
+        if (at + chosen->size() > outBlockPtr->getBufferSize()) {
+            if (0 != outBlockPtr->ensureCapacity(at + chosen->size())) {
+                return -1;
+            }
+        }
+        memcpy(outBlockPtr->getBuffer() + at, chosen->data(), chosen->size());
+        outBlockPtr->setDataLen((int64_t)(at + chosen->size()));
+        Json::Value m;
+        m["name"] = "RNEXT";
+        m["mode"] = mode;
+        m["srclen"] = (Json::Value::UInt)plain->size();
+        m["dstlen"] = (Json::Value::UInt)dst;
+        m["coder"] = *coder;
+        streamMeta.append(m);
+        appendColumnChecksum(columnChecksums_, "RNEXT", plain->data(), plain->size(), (int64_t)dst);
+        recordBamFieldStats(pbgzEngine, SAM_RNEXT, (uint32_t)plain->size(), dst);
     }
 
     if (encodePosColumn(streamMeta) < 0) {
@@ -4508,12 +4607,41 @@ int32_t BamCodecActuator::decompress()
                 refId[r] = (int32_t)prev;
             }
         } else if (name == "RNEXT") {
-            int64_t prev = 0;
-            for (uint32_t r = 0; r < nRec; ++r) {
+            if (sm["mode"].asString() == "const") {
                 bool ok = false;
-                prev += readSvarint(p, end, ok);
+                const int64_t v = readSvarint(p, end, ok);
                 if (!ok) { return -1; }
-                nextRefId[r] = (int32_t)prev;
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    nextRefId[r] = (int32_t)v;
+                }
+            } else if (sm["mode"].asString() == "diffexc") {
+                uint64_t nExc = 0;
+                if (!readVarint(p, end, nExc)) { return -1; }
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    nextRefId[r] = refId[r];
+                }
+                uint32_t prevRec = 0;
+                for (uint64_t k = 0; k < nExc; ++k) {
+                    uint64_t d = 0;
+                    if (!readVarint(p, end, d)) { return -1; }
+                    bool ok = false;
+                    const int64_t v = readSvarint(p, end, ok);
+                    if (!ok) { return -1; }
+                    prevRec += (uint32_t)d;
+                    if (prevRec >= nRec) {
+                        LOG_ERROR("BAM RNEXT: exception index out of range");
+                        return -1;
+                    }
+                    nextRefId[prevRec] = (int32_t)v;
+                }
+            } else {
+                int64_t prev = 0;
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    bool ok = false;
+                    prev += readSvarint(p, end, ok);
+                    if (!ok) { return -1; }
+                    nextRefId[r] = (int32_t)prev;
+                }
             }
         } else if (name == "POS") {
             int64_t prev = 0;
