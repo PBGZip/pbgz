@@ -97,6 +97,46 @@ layout changed the file by only -2,322 B.
 SRR113 is smaller than the old binary; ctvt and OG44 are within 0.04 / 0.10 pp.
 All decode checks (`samtools checksum -a`) pass.
 
+## 4. SEQ consensus: split I/S bases like SAM (fixed)
+
+This is why the BAM path could not match SAM even with the same consensus:
+SAM splits aligned `M/=/X` bases from inserted/soft-clipped (`I/S`) bases into
+separate `mat` and `ins` streams; the BAM consensus path appended `I/S` into the
+match stream.  Measured I/S share:
+
+| file | I/S share |
+|---|---:|
+| SRR1204454 | 52.6% |
+| OG44 | 4.05% |
+| ctvt_5T1 | 0.06% |
+| SRR11303786 | 49.8% (real reference, non-consensus path) |
+
+Per block, split I/S into its own stream only when `I/S >= 1%` of bases; a
+tiny I/S tail keeps the merged layout so 14k blocks do not pay for an almost
+empty stream each.
+
+| file | SEQ before | SEQ after | total before | total after |
+|---|---:|---:|---:|---:|
+| SRR1204454 | 139,795,939 | 131,575,072 | 486,221,427 | 478,005,979 |
+| OG44 | 66,199,273 | 61,978,628 | 1,235,697,468 | 1,231,614,624 |
+| ctvt_5T1 | 362,446,530 | 362,455,763 | 2,240,768,111 | 2,240,799,130 |
+| SRR11303786 | 616,711,771 | ~616,727,307 | 1,143,645,996 | ~1,143,656,342 |
+
+SRR and OG44 save 8.2 MB and 4.1 MB; ctvt keeps the merged layout (the 0.03 MB
+difference is tag-layout run drift).  OG44 also gets much faster (78.6s → 49.2s).
+
+Final ratios:
+
+| file | old | now | delta |
+|---|---:|---:|---:|
+| SRR1204454 | 65.8563 | 65.5738 | **-0.2825** |
+| ctvt_5T1 | 39.2032 | 39.2443 | +0.0411 |
+| OG44 | 57.4395 | 57.3500 | **-0.0895** |
+| SRR11303786 | 35.8307 | 35.8105 | **-0.0202** |
+
+Three of four files are now smaller than the old binary; only ctvt remains
++0.04 pp.  Decode checks pass on all four.
+
 ## Remaining, not yet certain
 
 - SRR1204454 SEQ +3.88 MB: consensus quality and block grouping, not layout or

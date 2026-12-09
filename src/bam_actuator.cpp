@@ -3020,7 +3020,31 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
 
     std::vector<uint8_t> matchDiff;
     std::vector<uint8_t> rawDiff;
+    std::vector<uint8_t> insDiff;   /* I/S bases of consensus-coded records */
     std::vector<uint8_t> recUse(cols->nRecords, 0);
+
+    /* Separate the I/S bases only when they are a real share of the block: with a
+       tiny I/S tail the extra per-block stream costs more than it saves. */
+    uint64_t insBases = 0, alignedBases = 0;
+    {
+        size_t cOff = 0;
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            const uint32_t nOps = cols->cigarLen[r];
+            const uint32_t* ops = cols->cigar.data() + cOff;
+            cOff += nOps;
+            for (uint32_t oi = 0; oi < nOps; ++oi) {
+                const uint32_t op = cigOp(ops[oi]);
+                const uint32_t n = cigLen(ops[oi]);
+                if (op == 0 || op == 7 || op == 8) {
+                    alignedBases += n;
+                } else if (op == 1 || op == 4) {
+                    insBases += n;
+                }
+            }
+        }
+    }
+    const bool splitIns =
+        insBases > 0 && (insBases * 100 >= (insBases + alignedBases));
     matchDiff.reserve(cols->seq.size());
     std::vector<uint8_t> refBuf;
     size_t sOff = 0;
@@ -3083,11 +3107,11 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
                     for (uint32_t k = 0; k < n; ++k) {
                         const uint8_t ch = seq[rd + k];
                         if (bamIsActg(ch)) {
-                            matchDiff.push_back(bamActgCode(ch));
+                            (splitIns ? insDiff : matchDiff).push_back(bamActgCode(ch));
                         } else {
                             seqExcPos_.push_back((uint32_t)(sOff + rd + k));
                             seqExcCh_.push_back(ch);
-                            matchDiff.push_back(0);
+                            (splitIns ? insDiff : matchDiff).push_back(0);
                         }
                     }
                 } else {
@@ -3128,7 +3152,9 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     if (!matchDiff.empty() && !rawDiff.empty()) {
         return finishSeq(encodeSeqSplitDiffColumn(matchDiff, rawDiff, streamMeta,
-                                                  seqMatchStreamCoder(), nullptr, true));
+                                                  seqMatchStreamCoder(),
+                                                  (splitIns && !insDiff.empty()) ? &insDiff : nullptr,
+                                                  true));
     }
     if (!matchDiff.empty() && !rawDiff.empty()) {
         /* Legacy layout: one record-order stream, exactly like the SAM path. */
@@ -3150,7 +3176,9 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<uint8_t>& squash,
     }
     if (!matchDiff.empty()) {
         return finishSeq(encodeSeqDiffColumn(matchDiff, streamMeta, true,
-                                             seqMatchStreamCoder(), nullptr, true));
+                                             seqMatchStreamCoder(),
+                                             (splitIns && !insDiff.empty()) ? &insDiff : nullptr,
+                                             true));
     }
     {
         const int32_t rc = encodeTypedColumn(SAM_SEQ, seqMatchStreamCoder(), rawDiff.data(),
