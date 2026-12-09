@@ -887,8 +887,16 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const int32_t earlyLayout =
         (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
+    uint32_t layoutSamples = 0;
+    uint32_t layoutNext = 0;
+    if (tagPre != nullptr) {
+        std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
+        layoutSamples = tagPre->tagLayoutSamples;
+        layoutNext = tagPre->tagLayoutNextBlock;
+    }
+    const uint32_t tagBlockId = (uint32_t)inBlockPtr->getBlockId();
     const bool decideLayout =
-        (earlyLayout < 0) || ((inBlockPtr->getBlockId() % 256) == 0);
+        (layoutSamples == 0) || (layoutSamples < 4 && tagBlockId >= layoutNext);
     const bool wantPerTag = decideLayout || earlyLayout == 1;
     const bool wantCombined = decideLayout || earlyLayout == 0;
     const bool buildCombinedData = wantCombined;
@@ -1367,7 +1375,19 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
     if (decideLayout) {
         useCombined = combBestDst > 0 && combBestDst + 8 < tagValsDstTotal;
         if (tagPre != nullptr) {
+            std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
             tagPre->tagLayout.store(useCombined ? 0 : 1, std::memory_order_relaxed);
+            ++tagPre->tagLayoutSamples;
+            if (tagPre->tagLayoutSamples == 1) {
+                tagPre->tagLayoutFirstBlock = tagBlockId;
+                tagPre->tagLayoutNextBlock = tagBlockId + 8;
+            } else if (tagPre->tagLayoutSamples == 2) {
+                tagPre->tagLayoutNextBlock = tagPre->tagLayoutFirstBlock + 32;
+            } else if (tagPre->tagLayoutSamples == 3) {
+                tagPre->tagLayoutNextBlock = tagPre->tagLayoutFirstBlock + 128;
+            } else {
+                tagPre->tagLayoutNextBlock = UINT32_MAX;
+            }
         }
     } else {
         useCombined = (earlyLayout == 0) && combBestDst > 0;
@@ -3333,15 +3353,72 @@ int32_t BamCodecActuator::compress()
         return -1;
     }
 
-    /* FLAG: uint16 stream. */
-    std::vector<uint8_t> flagStream;
-    flagStream.reserve(cols->flag.size() * 2);
-    for (size_t i = 0; i < cols->flag.size(); ++i) {
-        appendLe(flagStream, cols->flag[i], 2);
-    }
-    if (encodeColumn(SAM_FLAG, CoderType::BWT_CM, flagStream.data(), flagStream.size(), streamMeta,
-                     "FLAG", "u16") < 0) {
-        return -1;
+    /* FLAG: dictionary + bit-packed indices when smaller than the fixed u16 column. */
+    {
+        std::vector<int64_t> vals(cols->nRecords);
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            vals[i] = cols->flag[i];
+        }
+        auto trialBwt = [&](const std::vector<uint8_t>& b) -> uint32_t {
+            if (b.empty()) return UINT32_MAX;
+            std::vector<uint8_t> out(b.size() * 2 + 1024);
+            coder_err_sink sink;
+            coder_io io(out.data(), (int32_t)out.size(), &sink, "trial");
+            CoderFactory::applyLevel(&io, CoderType::BWT_CM, engineCompressLevel());
+            std::shared_ptr<coder> c = CoderFactory::makeEncoder(CoderType::BWT_CM, &io);
+            if (!c) return UINT32_MAX;
+            c->encode_line(b.data(), (uint32_t)b.size());
+            c->encode_flush();
+            return sink.ok() ? (uint32_t)io.data_len : UINT32_MAX;
+        };
+        std::vector<uint8_t> raw;
+        raw.reserve(cols->nRecords * 2);
+        for (uint32_t i = 0; i < cols->nRecords; ++i) appendLe(raw, cols->flag[i], 2);
+        std::vector<uint8_t> table;
+        std::vector<uint32_t> idx(cols->nRecords);
+        std::map<uint16_t, uint32_t> seen;
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            auto it = seen.find(cols->flag[i]);
+            if (it == seen.end()) {
+                uint32_t id = (uint32_t)(table.size() / 2);
+                seen.emplace(cols->flag[i], id);
+                appendLe(table, cols->flag[i], 2);
+                idx[i] = id;
+            } else {
+                idx[i] = it->second;
+            }
+        }
+        uint32_t width = 1;
+        const uint32_t nvals = (uint32_t)(table.size() / 2);
+        while ((1u << width) < nvals && width < 16) ++width;
+        std::vector<uint8_t> packed;
+        uint32_t acc = 0, bits = 0;
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            acc |= (idx[i] & ((1u << width) - 1)) << bits;
+            bits += width;
+            while (bits >= 8) { packed.push_back((uint8_t)(acc & 0xff)); acc >>= 8; bits -= 8; }
+        }
+        if (bits) packed.push_back((uint8_t)(acc & 0xff));
+        const uint32_t rawDst = trialBwt(raw);
+        const uint32_t dictDst = trialBwt(packed);
+        if (dictDst != UINT32_MAX && dictDst + 8 < rawDst) {
+            if (encodeColumn(SAM_FLAG, CoderType::BWT_CM, packed.data(), packed.size(), streamMeta,
+                             "FLAG", "dictpack") < 0) {
+                return -1;
+            }
+            Json::Value& fm = streamMeta[streamMeta.size() - 1];
+            fm["width"] = (Json::Value::UInt)width;
+            Json::Value tab(Json::arrayValue);
+            for (uint32_t i = 0; i < nvals; ++i) {
+                tab.append((Json::Value::UInt)(table[i * 2] | (table[i * 2 + 1] << 8)));
+            }
+            fm["table"] = tab;
+        } else {
+            if (encodeColumn(SAM_FLAG, CoderType::BWT_CM, raw.data(), raw.size(), streamMeta,
+                             "FLAG", "u16") < 0) {
+                return -1;
+            }
+        }
     }
 
     /* RNAME / RNEXT: reference ids, delta-varint (records are sorted). */
@@ -3366,10 +3443,63 @@ int32_t BamCodecActuator::compress()
         return -1;
     }
 
-    /* MAPQ: uint8 stream. */
-    if (encodeColumn(SAM_MAPQ, CoderType::BWT_CM, cols->mapq.data(), cols->mapq.size(), streamMeta,
-                     "MAPQ", "u8") < 0) {
-        return -1;
+    /* MAPQ: dictionary + bit-packed indices when smaller than the u8 column. */
+    {
+        auto trialBwt = [&](const std::vector<uint8_t>& b) -> uint32_t {
+            if (b.empty()) return UINT32_MAX;
+            std::vector<uint8_t> out(b.size() * 2 + 1024);
+            coder_err_sink sink;
+            coder_io io(out.data(), (int32_t)out.size(), &sink, "trial");
+            CoderFactory::applyLevel(&io, CoderType::BWT_CM, engineCompressLevel());
+            std::shared_ptr<coder> c = CoderFactory::makeEncoder(CoderType::BWT_CM, &io);
+            if (!c) return UINT32_MAX;
+            c->encode_line(b.data(), (uint32_t)b.size());
+            c->encode_flush();
+            return sink.ok() ? (uint32_t)io.data_len : UINT32_MAX;
+        };
+        std::vector<uint8_t> table;
+        std::vector<uint32_t> idx(cols->nRecords);
+        std::map<uint8_t, uint32_t> seen;
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            auto it = seen.find(cols->mapq[i]);
+            if (it == seen.end()) {
+                uint32_t id = (uint32_t)table.size();
+                seen.emplace(cols->mapq[i], id);
+                table.push_back(cols->mapq[i]);
+                idx[i] = id;
+            } else {
+                idx[i] = it->second;
+            }
+        }
+        uint32_t width = 1;
+        const uint32_t nvals = (uint32_t)table.size();
+        while ((1u << width) < nvals && width < 8) ++width;
+        std::vector<uint8_t> packed;
+        uint32_t acc = 0, bits = 0;
+        for (uint32_t i = 0; i < cols->nRecords; ++i) {
+            acc |= (idx[i] & ((1u << width) - 1)) << bits;
+            bits += width;
+            while (bits >= 8) { packed.push_back((uint8_t)(acc & 0xff)); acc >>= 8; bits -= 8; }
+        }
+        if (bits) packed.push_back((uint8_t)(acc & 0xff));
+        const uint32_t rawDst = trialBwt(cols->mapq);
+        const uint32_t dictDst = trialBwt(packed);
+        if (dictDst != UINT32_MAX && dictDst + 8 < rawDst) {
+            if (encodeColumn(SAM_MAPQ, CoderType::BWT_CM, packed.data(), packed.size(), streamMeta,
+                             "MAPQ", "dictpack") < 0) {
+                return -1;
+            }
+            Json::Value& mm = streamMeta[streamMeta.size() - 1];
+            mm["width"] = (Json::Value::UInt)width;
+            Json::Value tab(Json::arrayValue);
+            for (uint32_t i = 0; i < nvals; ++i) tab.append((Json::Value::UInt)table[i]);
+            mm["table"] = tab;
+        } else {
+            if (encodeColumn(SAM_MAPQ, CoderType::BWT_CM, cols->mapq.data(), cols->mapq.size(),
+                             streamMeta, "MAPQ", "u8") < 0) {
+                return -1;
+            }
+        }
     }
 
     if (encodeCigarColumn(streamMeta) < 0) {
@@ -4354,8 +4484,26 @@ int32_t BamCodecActuator::decompress()
                 qname[line].assign((const char*)raw.data() + seg, raw.size() - seg);
             }
         } else if (name == "FLAG") {
-            for (uint32_t r = 0; r < nRec; ++r) {
-                flag[r] = (uint16_t)(raw[r * 2] | (raw[r * 2 + 1] << 8));
+            if (sm["mode"].asString() == "dictpack") {
+                const uint32_t width = sm["width"].asUInt();
+                const Json::Value& tab = sm["table"];
+                const uint32_t mask = (width >= 16) ? 0xffffu : ((1u << width) - 1);
+                uint32_t acc = 0, bits = 0;
+                size_t bi = 0;
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    while (bits < width && bi < raw.size()) {
+                        acc |= (uint32_t)raw[bi++] << bits;
+                        bits += 8;
+                    }
+                    const uint32_t id = acc & mask;
+                    acc >>= width;
+                    bits -= width;
+                    flag[r] = (id < tab.size()) ? (uint16_t)tab[id].asUInt() : 0;
+                }
+            } else {
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    flag[r] = (uint16_t)(raw[r * 2] | (raw[r * 2 + 1] << 8));
+                }
             }
         } else if (name == "RNAME") {
             int64_t prev = 0;
@@ -4387,8 +4535,26 @@ int32_t BamCodecActuator::decompress()
                 pos[r] = (int32_t)(prev == 0 ? -1 : prev - 1);
             }
         } else if (name == "MAPQ") {
-            for (uint32_t r = 0; r < nRec; ++r) {
-                mapq[r] = raw[r];
+            if (sm["mode"].asString() == "dictpack") {
+                const uint32_t width = sm["width"].asUInt();
+                const Json::Value& tab = sm["table"];
+                const uint32_t mask = (width >= 8) ? 0xffu : ((1u << width) - 1);
+                uint32_t acc = 0, bits = 0;
+                size_t bi = 0;
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    while (bits < width && bi < raw.size()) {
+                        acc |= (uint32_t)raw[bi++] << bits;
+                        bits += 8;
+                    }
+                    const uint32_t id = acc & mask;
+                    acc >>= width;
+                    bits -= width;
+                    mapq[r] = (id < tab.size()) ? (uint8_t)tab[id].asUInt() : 0;
+                }
+            } else {
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    mapq[r] = raw[r];
+                }
             }
         } else if (name == "L_SEQ" && sm["mode"].asString() == "derived") {
             for (uint32_t r = 0; r < nRec; ++r) {

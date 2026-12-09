@@ -236,6 +236,10 @@ struct PreprocessInfo {
     /* Per-tag value layout chosen on the first tags block: one full trial per tag, then
        every later block encodes only the winner (SAM's file-level OPTION plan). */
     std::mutex tagPlanMutex;
+    /* Tag-layout re-decision schedule: first block, +8, +32, +128 (SAM-style). */
+    uint32_t tagLayoutSamples = 0;
+    uint32_t tagLayoutFirstBlock = 0;
+    uint32_t tagLayoutNextBlock = 0;
     std::map<std::string, uint8_t> tagPlan;   /* 0 typed, 1 text, 2 delta */
 
 
@@ -333,6 +337,9 @@ struct PreprocessInfo {
             std::lock_guard<std::mutex> lock(tagPlanMutex);
             tagPlan.clear();
         }
+        tagLayoutSamples = 0;
+        tagLayoutFirstBlock = 0;
+        tagLayoutNextBlock = 0;
         nposForm.store(-1, std::memory_order_relaxed);
         qnameUseAffix.store(-1, std::memory_order_relaxed);
         qualCoderOverride.store(-1, std::memory_order_relaxed);
