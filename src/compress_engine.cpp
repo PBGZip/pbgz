@@ -220,7 +220,13 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         return ret;
     }
     auto tryBinaryFallback = [&](const char* label) {
-        std::unique_ptr<RoughIOBlock> scratch = std::make_unique<RoughIOBlock>(getBlockSize());
+        /* The binary coder can emit close to (or slightly above) the input size; a
+           scratch block sized only by the configured block size overflows for the
+           larger BAM blocks and corrupts the heap. */
+        const size_t inLen = (size_t)inBlockPtr->getDataLen();
+        const size_t scratchCap =
+            std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+        std::unique_ptr<RoughIOBlock> scratch = std::make_unique<RoughIOBlock>(scratchCap);
         if (scratch == nullptr) {
             return;
         }

@@ -1770,14 +1770,14 @@ BlockReader* BlockFactory::createBlockReader(IOReader* ioReader, uint8_t compres
     } else if (isBamSample(detectBuf, detectLen)) {
         if (startsWithBamMagic(detectBuf, detectLen)) {
             /* Already a raw BAM byte stream (the io layer has inflated BGZF, e.g. .bam) */
-            BamBlockReader* bamReader = MemoryUtil::safeNewClass<BamBlockReader>(ioReader, detectBuf, detectLen, samReadsPerBlock, splitSamHeader);
+            BamBlockReader* bamReader = MemoryUtil::safeNewClass<BamBlockReader>(ioReader, detectBuf, detectLen, bamStructMode ? samReadsPerBlock * 2 : samReadsPerBlock, splitSamHeader);
             if (bamReader != nullptr && bamStructMode) {
                 bamReader->setStructMode(true);
             }
             reader = bamReader;
         } else {
             /* The inner layer is still BGZF (e.g. a plain .bam, or .bam.gz); inflate it to raw BAM first */
-            BamGzBlockReader* bamReader = MemoryUtil::safeNewClass<BamGzBlockReader>(ioReader, detectBuf, detectLen, samReadsPerBlock, splitSamHeader);
+            BamGzBlockReader* bamReader = MemoryUtil::safeNewClass<BamGzBlockReader>(ioReader, detectBuf, detectLen, bamStructMode ? samReadsPerBlock * 2 : samReadsPerBlock, splitSamHeader);
             if (bamReader != nullptr && bamStructMode) {
                 bamReader->setStructMode(true);
             }
