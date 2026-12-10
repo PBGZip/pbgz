@@ -4305,6 +4305,33 @@ int32_t SamCodecActuator::decompress() {
     // Parse meta information
     initMetaInfo();
 
+    /* -g1 diagnostics: dump every per-stream dstlen in this block's metadata so
+       old (SAM path) and new (BAM path) archives can be compared stream by stream. */
+    {
+        const long bid = (long)inBlockPtr->getBlockId();
+        std::function<void(const Json::Value&)> dumpStreams =
+            [&](const Json::Value& v) {
+                if (v.isObject()) {
+                    if (v.isMember("dstlen")) {
+                        const std::string nm = v.isMember("sname")
+                                                   ? v["sname"].asString()
+                                                   : (v.isMember("name") ? v["name"].asString()
+                                                                        : std::string("?"));
+                        LOG_DEBUG("SAMSTREAM block=%ld name=%s dst=%u", bid, nm.c_str(),
+                                  v["dstlen"].asUInt());
+                    }
+                    for (const std::string& k : v.getMemberNames()) {
+                        dumpStreams(v[k]);
+                    }
+                } else if (v.isArray()) {
+                    for (const auto& e : v) {
+                        dumpStreams(e);
+                    }
+                }
+            };
+        dumpStreams(meta);
+    }
+
     /* -m fast blocks carry structured "bam" meta; hand them to the column decoder. */
     if (meta.isMember("bam")) {
         BamCodecActuator bamActuator(inBlockPtr, outBlockPtr, pbgzEngine, pRefeGene);

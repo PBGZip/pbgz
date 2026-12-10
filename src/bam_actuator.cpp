@@ -3387,6 +3387,9 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
         appendColumnChecksum(columnChecksums_, "QUAL", cols->qual.data(), cols->qual.size(),
                              io->data_len);
         streamMeta.append(m);
+        LOG_DEBUG("QUALBLOCK block=%ld src=%zu dst=%u coder=%s", (long)inBlockPtr->getBlockId(),
+                  cols->qual.size(), (unsigned)io->data_len,
+                  io->meta["magic"].asString().c_str());
         recordBamFieldStats(pbgzEngine, SAM_QUAL, (uint32_t)cols->qual.size(),
                             (uint32_t)io->data_len);
         if (encodeQualMissing(streamMeta) < 0) {
