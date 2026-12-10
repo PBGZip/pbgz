@@ -208,7 +208,6 @@ public:
     }
 
     void setStructMode(bool on) { structMode = on; }
-    void setWideBlocksFlag(std::atomic<int32_t>* flag) { wideFlag = flag; }
 
     /*
      * With rawStreamMode on, the reader renders the first textBlockLimit blocks as SAM text, then streams later blocks as raw records for the worker to render.
@@ -238,8 +237,7 @@ protected:
     bool headerWritten;
     uint32_t readsPerBlock;            /* Maximum number of reads per data block */
     size_t blockMaxBases;              /* Base-count cap per data block (= readsPerBlock*500, CRAM rule) */
-    std::atomic<int32_t>* wideFlag = nullptr;  /* adaptive 2x block switch */
-    bool wideApplied = false;
+
     bool splitHeader;                  /* Whether the header forms its own block */
     bool lastBlockHasData;
     bool recordTruncated = false;      /* a record body ended before its declared length */
