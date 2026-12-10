@@ -52,6 +52,20 @@ public:
     int32_t compress() override;
     int32_t decompress() override;
 
+    /* True when the block holds a SEQ '*' record; the coder thread then also trials
+       the generic binary coder, exactly like SamCodecActuator::usedMissingSeq. */
+    bool usedMissingSeq() const {
+        if (cols == nullptr) {
+            return false;
+        }
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            if (cols->lSeq[r] == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 private:
     /* Encode one serialised column with the coder picked for fieldIdx and append its meta to streamMeta.
        statFieldIdx attributes auxiliary streams (CIGAR_N, L_SEQ, TAGS_N) to their logical field. */

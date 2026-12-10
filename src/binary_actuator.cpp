@@ -107,9 +107,17 @@ int32_t BinaryCodecActuator::decompress() {
         return -1;
     }
 
-    outBlockPtr->setDataLen(outBlockPtr->getDataLen() + decoderLen);
+    /* The binary block decodes to exactly decoderLen bytes; do not add to a stale
+       dataLen left in a reused output block. */
+    outBlockPtr->setDataLen(decoderLen);
     outBlockPtr->setBlockId(inBlockPtr->getBlockId());
     outBlockPtr->setBlockType(inBlockPtr->getBlockType());
+    /* A binary block from a structured BAM input holds raw BAM records; tell the
+       BAM writer to frame them directly instead of parsing them as SAM text. */
+    outBlockPtr->setBamPrebuilt(true);
+    /* A binary block from a structured BAM input holds raw BAM records; tell the
+       BAM writer to frame them directly instead of parsing them as SAM text. */
+    outBlockPtr->setBamPrebuilt(true);
     
     // Check checksum of source content (MD5 for old files, FarmHash128 for new ones)
     ChecksumType checksumType = ChecksumType::MD5;

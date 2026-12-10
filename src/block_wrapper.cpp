@@ -2520,6 +2520,14 @@ int32_t BamWriter::writeBlock(RoughIOBlock* blockPtr) {
         return bgzfWrite(buffer, (size_t)dataLen);
     }
 
+    /* A BINARY block from the BAM structured path carries raw BAM records (the
+       per-block binary fallback).  Frame them like a prebuilt block; they are not
+       SAM text. */
+    if (!passThrough && blockPtr->getBlockType() == BINARY) {
+        headerWritten = true;
+        return bgzfWrite(buffer, (size_t)dataLen);
+    }
+
     if (!passThrough && !headerWritten) {
         const BlockType type = blockPtr->getBlockType();
         if (BlockUtil::isSAMBlock(type) || BlockUtil::isBAMBlock(type)) {
