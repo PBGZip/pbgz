@@ -2959,10 +2959,15 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level, std::vector<uin
     if (winStart == INT64_MAX) {
         return false;
     }
-    const int64_t wb = winEnd - winStart;
-    if (wb <= 0 || wb > maxWindowBases) {
+    const int64_t wbTotal = winEnd - winStart;
+    if (wbTotal <= 0) {
         return false;
     }
+    /* A block whose reads span more than the window cap used to be rejected
+       entirely (raw SEQ).  Clamp to the left edge of the span instead: the reads
+       inside it get the consensus, the rest fall back to raw inside the same
+       block, so a wide block is no longer all-or-nothing. */
+    const int64_t wb = std::min<int64_t>(wbTotal, maxWindowBases);
 
     uint32_t voteStride = 1;
     if (level >= 8 && wb > (2LL << 20)) {

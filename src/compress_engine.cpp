@@ -35,6 +35,10 @@
 #include "pbgz_index.h"   /* SamIndex / BlockPosition, used by the index paths below */
 #include "sam_info.h"
 
+/* Diagnostic switch: when true the BAM path always uses the structured columns
+   (the binary fallback is skipped) so structured-only sizes can be measured. */
+static constexpr bool kBamStructuredOnly = false;
+
 #include <bzlib.h>
 
 int32_t CompressEngine::init() {
@@ -201,7 +205,7 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
-    if (bamActuator != nullptr &&
+    if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
         MemoryUtil::safeDeleteClass(bamActuator);
         inBlockPtr->setBlockType(BINARY);
@@ -320,6 +324,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     if (samActuator == nullptr) {
         BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
         if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr &&
+            !kBamStructuredOnly &&
             bamActuator->getCodecActuator()->usedMissingSeq() &&
             (preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1 ||
              bamRecheckBlock)) {
