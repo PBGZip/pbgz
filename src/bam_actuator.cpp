@@ -1006,6 +1006,13 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
             } else {
                 const std::string colKey((const char*)p, 3);
                 TagCol& col = tagCols[colKey];
+                if (tagPre != nullptr &&
+                    tagPre->tagTextSkip.load(std::memory_order_relaxed) == 1 &&
+                    cols->tags.size() > (256u << 10) &&
+                    (type == 'c' || type == 'C' || type == 's' || type == 'S' ||
+                     type == 'i' || type == 'I')) {
+                    col.textOk = false;
+                }
                 const size_t t0 = col.typed.size();
                 const size_t x0 = col.text.size();
                 switch (type) {
@@ -1380,6 +1387,16 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
         combUseTyped =
             (combTextDst == 0) || (combTypedDst > 0 && combTypedDst + 8 < combTextDst);
         combBestDst = combUseTyped ? combTypedDst : combTextDst;
+        if (tagPre != nullptr && combTextDst > 0 &&
+            tagPre->tagTextSkip.load(std::memory_order_relaxed) == -1) {
+            /* typed must win clearly; otherwise keep building text for the file. */
+            tagPre->tagTextSkip.store(
+                (combTypedDst > 0 && combTypedDst + combTypedDst / 20 < combTextDst) ? 1 : 0,
+                std::memory_order_relaxed);
+            LOG_DEBUG("TAGTEXT block=%ld typed=%u text=%u skip=%d",
+                      (long)inBlockPtr->getBlockId(), combTypedDst, combTextDst,
+                      (int)tagPre->tagTextSkip.load());
+        }
         LOG_DEBUG("TAGCOMB block=%ld recs=%u seqs=%zu types=%zu typed=%u text=%u useTyped=%d ok=%d tlen=%zu xlen=%zu",
                   (long)inBlockPtr->getBlockId(), cols->nRecords, seqs.size(), typeSeqs.size(),
                   combTypedDst, combTextDst, (int)combUseTyped, (int)combTextOk, combTyped.size(),

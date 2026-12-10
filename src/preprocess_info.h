@@ -235,6 +235,9 @@ struct PreprocessInfo {
     std::atomic<int32_t> bamWideBlocks;
     std::atomic<uint32_t> bamMaxReadLen;
     std::atomic<int32_t> bamRefUsable;
+    /* File-level OPTION text candidate: -1 undecided, 1 = skip integer text on large
+       tag blocks (typed clearly wins), 0 = keep the text candidate. */
+    std::atomic<int32_t> tagTextSkip;
 
     /* No-usable-reference SEQ: 1 = block consensus, 0 = plain 2-bit bases, -1 = undecided.
        The first block trials both and the file keeps the smaller. */
@@ -324,7 +327,7 @@ struct PreprocessInfo {
 
     /* Initializers follow the declaration order of the members. */
     PreprocessInfo() : fileType(TYPE_UNKNOW), state(PreprocessState::IDLE), sampleBytes(0), scannedBytes(0),
-                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), bamWideBlocks(0), bamMaxReadLen(0), bamRefUsable(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
+                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), bamWideBlocks(0), bamMaxReadLen(0), bamRefUsable(-1), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
                        qnameAffixSize(0), qnameQnameSize(0), qnameDedupSize(0), qnameTrialBytes(0), qnameTrialLines(0),
                        qnameConfirmBlocks(0), qnameInitialBlockId(UINT32_MAX), qnameConfirmed(true),
                        seqFastEligible(-1), seqChosenCoder(-1),
@@ -351,6 +354,7 @@ struct PreprocessInfo {
         bamWideBlocks.store(0, std::memory_order_relaxed);
         bamMaxReadLen.store(0, std::memory_order_relaxed);
         bamRefUsable.store(-1, std::memory_order_relaxed);
+        tagTextSkip.store(-1, std::memory_order_relaxed);
         seqSelfRefMode.store(-1, std::memory_order_relaxed);
         seqMatchTrialDone.store(0, std::memory_order_relaxed);
         {

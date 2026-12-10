@@ -1172,6 +1172,10 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
     }
     /* Adaptive block size: the file-level decision (short reads, binary mode, or a
        usable reference) may switch later blocks to 2x after the first block. */
+    if (wideFlag != nullptr && !wideApplied) {
+        LOG_DEBUG("BAMWIDE block=%d flag=%d addr=%p", blockId,
+                  (int)wideFlag->load(std::memory_order_relaxed), (void*)wideFlag);
+    }
     if (wideFlag != nullptr && !wideApplied &&
         wideFlag->load(std::memory_order_relaxed) == 1) {
         readsPerBlock *= 2;

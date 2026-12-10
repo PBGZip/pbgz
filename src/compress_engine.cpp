@@ -156,6 +156,7 @@ BlockReader* CompressEngine::createBlockReader() {
     }
     if (BamBlockReader* bamReader = dynamic_cast<BamBlockReader*>(blockReader)) {
         bamReader->setWideBlocksFlag(&preprocessInfo.bamWideBlocks);
+        LOG_DEBUG("BAMFLAG reader=%p flag=%p", (void*)bamReader, (void*)&preprocessInfo.bamWideBlocks);
     }
     return blockReader;
 }
@@ -297,6 +298,9 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                 } else {
                     preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
                 }
+                LOG_DEBUG("BAMMODE mode=%d wide=%d maxLen=%u ref=%d", (int)mode,
+                          (int)preprocessInfo.bamWideBlocks.load(),
+                          preprocessInfo.bamMaxReadLen.load(), (int)preprocessInfo.bamRefUsable.load());
             }
         }
     };
@@ -525,6 +529,9 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
                 if (maxReadLen > 0 && maxReadLen < 1000) {
                     preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
                 }
+                LOG_DEBUG("BAMMAX block=%ld maxReadLen=%u wide=%d addr=%p", (long)inBlockPtr->getBlockId(),
+                          maxReadLen, (int)preprocessInfo.bamWideBlocks.load(),
+                          (void*)&preprocessInfo.bamWideBlocks);
                 /* Match the SAM path's preprocess sample: at l8 a SAM block holds
                    100k reads (vs 10k at l5), so a 10k cap under-samples QUAL and
                    picks the wrong coder.  Render the whole block up to a safe cap. */
@@ -544,6 +551,26 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     const int32_t analyzeRet = CodecSelector::analyze(analysisBlock, inputTotalBytes, preprocessInfo,
                                                       parameter.compressLevel, parameter.mode,
                                                       getReference());
+
+    /* CodecSelector::analyze calls info.reset(), which clears the warm-up fields; apply
+       the adaptive block decision after it. */
+    if (inBlockPtr->getBamColumns() != nullptr) {
+        BamColumns* cols = inBlockPtr->getBamColumns().get();
+        if (cols != nullptr && cols->nRecords > 0) {
+            uint32_t maxReadLen = 0;
+            for (uint32_t r = 0; r < cols->nRecords; ++r) {
+                if (cols->lSeq[r] > maxReadLen) {
+                    maxReadLen = cols->lSeq[r];
+                }
+            }
+            preprocessInfo.bamMaxReadLen.store(maxReadLen, std::memory_order_relaxed);
+            if (maxReadLen > 0 && maxReadLen < 1000) {
+                preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
+            }
+            LOG_DEBUG("BAMMAX2 block=%ld maxReadLen=%u wide=%d", (long)inBlockPtr->getBlockId(),
+                      maxReadLen, (int)preprocessInfo.bamWideBlocks.load());
+        }
+    }
 
     /* Reference is passed down so SEQ is trialled on the payload it will be written as
        (see CodecSelector::selectSeqReferenceCoder). */
