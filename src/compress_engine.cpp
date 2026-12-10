@@ -154,6 +154,9 @@ BlockReader* CompressEngine::createBlockReader() {
         LOG_ERROR("Create block reader failed.");
         return nullptr;
     }
+    if (BamBlockReader* bamReader = dynamic_cast<BamBlockReader*>(blockReader)) {
+        bamReader->setWideBlocksFlag(&preprocessInfo.bamWideBlocks);
+    }
     return blockReader;
 }
 
@@ -194,6 +197,21 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         }
     }
 
+    /* File-level BAM fallback decision: once binary won the warm-up, skip the
+       structured column encode entirely (and vice versa). */
+    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    if (bamActuator != nullptr && preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1) {
+        MemoryUtil::safeDeleteClass(bamActuator);
+        inBlockPtr->setBlockType(BINARY);
+        BinaryCompressActuator* binaryActuator =
+            MemoryUtil::safeNewClass<BinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+        if (binaryActuator == nullptr) {
+            return nullptr;
+        }
+        binaryActuator->initial();
+        return binaryActuator;
+    }
+
     SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
     if (samActuator != nullptr) {
         SamCodecActuator* samCodecActuator = samActuator->getCodecActuator();
@@ -219,7 +237,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
         return ret;
     }
-    auto tryBinaryFallback = [&](const char* label) {
+    auto tryBinaryFallback = [&](const char* label, bool bam) {
         /* The binary coder can emit close to (or slightly above) the input size; a
            scratch block sized only by the configured block size overflows for the
            larger BAM blocks and corrupts the heap. */
@@ -260,14 +278,36 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                         (long)inBlockPtr->getBlockId(), label, colLen, binLen);
             }
         }
+        if (bam && preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1) {
+            preprocessInfo.bamColSum.fetch_add(colLen, std::memory_order_relaxed);
+            preprocessInfo.bamBinSum.fetch_add(binLen, std::memory_order_relaxed);
+            const uint32_t n = preprocessInfo.bamTrialBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n >= 4) {
+                const int32_t mode =
+                    (preprocessInfo.bamBinSum.load(std::memory_order_relaxed) <
+                     preprocessInfo.bamColSum.load(std::memory_order_relaxed))
+                        ? 1 : 0;
+                preprocessInfo.bamTrialMode.store(mode, std::memory_order_relaxed);
+                if (mode == 1) {
+                    preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
+                } else if (preprocessInfo.bamMaxReadLen.load(std::memory_order_relaxed) >= 1000 &&
+                           preprocessInfo.bamRefUsable.load(std::memory_order_relaxed) != 1) {
+                    /* Long reads, consensus columns: the wide block only costs time. */
+                    preprocessInfo.bamWideBlocks.store(0, std::memory_order_relaxed);
+                } else {
+                    preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
+                }
+            }
+        }
     };
 
     SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
     if (samActuator == nullptr) {
         BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
         if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr &&
-            bamActuator->getCodecActuator()->usedMissingSeq()) {
-            tryBinaryFallback("BAM");
+            bamActuator->getCodecActuator()->usedMissingSeq() &&
+            preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1) {
+            tryBinaryFallback("BAM", true);
         }
         return ret;
     }
@@ -275,7 +315,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         !samActuator->getCodecActuator()->usedMissingSeq()) {
         return ret;
     }
-    tryBinaryFallback("SAM");
+    tryBinaryFallback("SAM", false);
 }
 
 /*
@@ -475,6 +515,16 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
                 }
             }
             if (cols->nRecords > 0) {
+                uint32_t maxReadLen = 0;
+                for (uint32_t r = 0; r < cols->nRecords; ++r) {
+                    if (cols->lSeq[r] > maxReadLen) {
+                        maxReadLen = cols->lSeq[r];
+                    }
+                }
+                preprocessInfo.bamMaxReadLen.store(maxReadLen, std::memory_order_relaxed);
+                if (maxReadLen > 0 && maxReadLen < 1000) {
+                    preprocessInfo.bamWideBlocks.store(1, std::memory_order_relaxed);
+                }
                 /* Match the SAM path's preprocess sample: at l8 a SAM block holds
                    100k reads (vs 10k at l5), so a 10k cap under-samples QUAL and
                    picks the wrong coder.  Render the whole block up to a safe cap. */

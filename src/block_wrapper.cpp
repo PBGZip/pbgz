@@ -1170,6 +1170,16 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
         LOG_ERROR("IO reader or block pointer is null.");
         return -1;
     }
+    /* Adaptive block size: the file-level decision (short reads, binary mode, or a
+       usable reference) may switch later blocks to 2x after the first block. */
+    if (wideFlag != nullptr && !wideApplied &&
+        wideFlag->load(std::memory_order_relaxed) == 1) {
+        readsPerBlock *= 2;
+        blockMaxBases = (size_t)readsPerBlock * 500;
+        wideApplied = true;
+        LOG_DEBUG("BAM adaptive block: readsPerBlock=%u baseCap=%zu", readsPerBlock,
+                  blockMaxBases);
+    }
     blockPtr->setBlockId(blockId++);
     std::vector<size_t>& npos = blockPtr->getNpos();
     npos.clear();
@@ -1770,14 +1780,14 @@ BlockReader* BlockFactory::createBlockReader(IOReader* ioReader, uint8_t compres
     } else if (isBamSample(detectBuf, detectLen)) {
         if (startsWithBamMagic(detectBuf, detectLen)) {
             /* Already a raw BAM byte stream (the io layer has inflated BGZF, e.g. .bam) */
-            BamBlockReader* bamReader = MemoryUtil::safeNewClass<BamBlockReader>(ioReader, detectBuf, detectLen, bamStructMode ? samReadsPerBlock * 2 : samReadsPerBlock, splitSamHeader);
+            BamBlockReader* bamReader = MemoryUtil::safeNewClass<BamBlockReader>(ioReader, detectBuf, detectLen, samReadsPerBlock, splitSamHeader);
             if (bamReader != nullptr && bamStructMode) {
                 bamReader->setStructMode(true);
             }
             reader = bamReader;
         } else {
             /* The inner layer is still BGZF (e.g. a plain .bam, or .bam.gz); inflate it to raw BAM first */
-            BamGzBlockReader* bamReader = MemoryUtil::safeNewClass<BamGzBlockReader>(ioReader, detectBuf, detectLen, bamStructMode ? samReadsPerBlock * 2 : samReadsPerBlock, splitSamHeader);
+            BamGzBlockReader* bamReader = MemoryUtil::safeNewClass<BamGzBlockReader>(ioReader, detectBuf, detectLen, samReadsPerBlock, splitSamHeader);
             if (bamReader != nullptr && bamStructMode) {
                 bamReader->setStructMode(true);
             }

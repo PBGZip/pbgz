@@ -2066,6 +2066,11 @@ bool BamCodecActuator::seqReferenceUsable()
     if (!refeUsableChecked) {
         refeUsableChecked = true;
         refeUsableForSeq = referenceLinesUpWithHeader(pRefeGene);
+        if (pbgzEngine != nullptr) {
+            if (PreprocessInfo* pi = pbgzEngine->getPreprocessInfo()) {
+                pi->bamRefUsable.store(refeUsableForSeq ? 1 : 0, std::memory_order_relaxed);
+            }
+        }
         if (!refeUsableForSeq) {
             warnReferenceNotUsableForSeq();
         }
