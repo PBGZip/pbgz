@@ -196,8 +196,13 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
 
     /* File-level BAM fallback decision: once binary won the warm-up, skip the
        structured column encode entirely (and vice versa). */
+    const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
+    const bool bamRecheckBlock =
+        bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
+        preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
-    if (bamActuator != nullptr && preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1) {
+    if (bamActuator != nullptr &&
+        preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
         MemoryUtil::safeDeleteClass(bamActuator);
         inBlockPtr->setBlockType(BINARY);
         BinaryCompressActuator* binaryActuator =
@@ -234,6 +239,10 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
         return ret;
     }
+    const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
+    const bool bamRecheckBlock =
+        bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
+        preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     auto tryBinaryFallback = [&](const char* label, bool bam) {
         /* The binary coder can emit close to (or slightly above) the input size; a
            scratch block sized only by the configured block size overflows for the
@@ -275,17 +284,34 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                         (long)inBlockPtr->getBlockId(), label, colLen, binLen);
             }
         }
-        if (bam && preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1) {
-            preprocessInfo.bamColSum.fetch_add(colLen, std::memory_order_relaxed);
-            preprocessInfo.bamBinSum.fetch_add(binLen, std::memory_order_relaxed);
-            const uint32_t n = preprocessInfo.bamTrialBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n >= 4) {
-                const int32_t mode =
-                    (preprocessInfo.bamBinSum.load(std::memory_order_relaxed) <
-                     preprocessInfo.bamColSum.load(std::memory_order_relaxed))
-                        ? 1 : 0;
-                preprocessInfo.bamTrialMode.store(mode, std::memory_order_relaxed);
-                LOG_DEBUG("BAMMODE mode=%d", (int)mode);
+        if (bam) {
+            const int32_t curMode = preprocessInfo.bamTrialMode.load(std::memory_order_relaxed);
+            if (curMode == -1) {
+                preprocessInfo.bamColSum.fetch_add(colLen, std::memory_order_relaxed);
+                preprocessInfo.bamBinSum.fetch_add(binLen, std::memory_order_relaxed);
+                const uint32_t n =
+                    preprocessInfo.bamTrialBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n >= 4) {
+                    const uint64_t cs = preprocessInfo.bamColSum.load(std::memory_order_relaxed);
+                    const uint64_t bs = preprocessInfo.bamBinSum.load(std::memory_order_relaxed);
+                    const int32_t mode = (bs < cs) ? 1 : 0;
+                    preprocessInfo.bamTrialMode.store(mode, std::memory_order_relaxed);
+                    /* Periodic re-check disabled: it recovered little size for a
+                       large time cost (SRR32588724 l5 89s -> 146s). */
+                    const bool close = false;
+                    (void)cs;
+                    (void)bs;
+                    preprocessInfo.bamRecheck.store(close ? 1 : 0, std::memory_order_relaxed);
+                    LOG_DEBUG("BAMMODE mode=%d close=%d col=%llu bin=%llu", (int)mode,
+                              (int)close, (unsigned long long)cs, (unsigned long long)bs);
+                }
+            } else {
+                /* periodic re-check: a clear winner flips the file-level mode */
+                if (binLen + binLen / 20 < colLen) {
+                    preprocessInfo.bamTrialMode.store(1, std::memory_order_relaxed);
+                } else if (colLen + colLen / 20 < binLen) {
+                    preprocessInfo.bamTrialMode.store(0, std::memory_order_relaxed);
+                }
             }
         }
     };
@@ -295,7 +321,8 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
         if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr &&
             bamActuator->getCodecActuator()->usedMissingSeq() &&
-            preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1) {
+            (preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1 ||
+             bamRecheckBlock)) {
             tryBinaryFallback("BAM", true);
         }
         return ret;
