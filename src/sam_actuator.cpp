@@ -904,6 +904,9 @@ int32_t SamCodecActuator::compressSamByFields() {
             pbgzprof::add(pbgzprof::FIELD_BASE + (int)fieldIdx, profUs);
         }
         
+        LOG_DEBUG("SAMFIELD block=%ld field=%u src=%u dst=%u datalen=%lld", 
+                  (long)inBlockPtr->getBlockId(), fieldIdx, fieldSrcLen, fieldDstLen,
+                  (long long)outBlockPtr->getDataLen());
         recordFieldStats(pbgzEngine, fieldIdx, fieldSrcLen, fieldDstLen);
 
         streamMeta.append(fieldMeta);
