@@ -135,6 +135,85 @@ int32_t analyzeQnameLine(const uint8_t* pBuffer, uint32_t bufferLen,
     analysis.positions.push_back(currentLinePos);
     return 0;
 }
+uint32_t qnameSplitSymbolCount(const uint8_t* data, uint32_t len)
+{
+    uint32_t c = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (kIdSplitDefault.find((char)data[i]) != std::string::npos) {
+            ++c;
+        }
+    }
+    return c;
+}
+
+bool analyzeQnameColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
+                        const std::vector<LineTabs>& fieldTabs, int64_t headEndLine,
+                        IdSplitAnalysis& analysis)
+{
+    if (buffer == nullptr || npos.empty()) {
+        return false;
+    }
+    struct LineRef {
+        uint32_t start;
+        uint32_t len;
+    };
+    std::vector<LineRef> lines;
+    for (size_t lineIdx = (size_t)headEndLine; lineIdx < npos.size(); ++lineIdx) {
+        const size_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
+        const size_t lineEnd = npos[lineIdx];
+        if (lineStart >= lineEnd || buffer[lineStart] == '@') {
+            continue;
+        }
+        const size_t contentId = lineIdx - (size_t)headEndLine;
+        if (contentId >= fieldTabs.size() || fieldTabs[contentId].empty()) {
+            continue;
+        }
+        const uint32_t qnameLen = (uint32_t)fieldTabs[contentId][0] + 1;
+        if ((size_t)qnameLen > lineEnd - lineStart) {
+            continue;
+        }
+        lines.push_back({(uint32_t)lineStart, qnameLen});
+    }
+    if (lines.empty()) {
+        return false;
+    }
+
+    /* Reference shape: the line carrying the fewest split characters.  A plain name format
+       is a separator-subsequence of a richer one, so this keeps mixed-format blocks
+       splittable instead of rejecting them on the first line's extra separators. */
+    size_t best = 0;
+    uint32_t bestCount = UINT32_MAX;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        uint32_t c = 0;
+        for (uint32_t k = 0; k < lines[i].len; ++k) {
+            if (kIdSplitDefault.find((char)buffer[lines[i].start + k]) != std::string::npos) {
+                ++c;
+            }
+        }
+        if (c < bestCount) {
+            bestCount = c;
+            best = i;
+        }
+    }
+    if (bestCount == 0) {
+        return false;
+    }
+
+    IdSplitAnalysis ref;
+    analyzeQnameFirstLine(buffer + lines[best].start, lines[best].len, ref);
+    if (ref.symbols.empty()) {
+        return false;
+    }
+    analysis = IdSplitAnalysis{};
+    analysis.symbols = ref.symbols;
+    analysis.minLen.assign(ref.symbols.size(), UINT32_MAX);
+    analysis.maxLen.assign(ref.symbols.size(), 0);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        analyzeQnameLine(buffer + lines[i].start, lines[i].len, analysis);
+    }
+    return !analysis.unavailable && analysis.posLength != UINT32_MAX;
+}
+
 /* One split symbol's segment texts (with trailing separator) and bare payloads, from the block. */
 struct IdSplitSegments {
     std::vector<std::string> texts;

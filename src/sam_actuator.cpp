@@ -3343,23 +3343,21 @@ static int atcgIndexOf(uint8_t ch)
 
 bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& out)
 {
-    /* Bounds on building a consensus: window size cap (counters/squash memory) and a coverage floor.
-       At level 8+ a block holds ~10x the reads at every read length, so its local window is wider
-       than the 2 Mb that levels 1-7 see. Keep the raised cap for all l8 blocks: gating it on long
-       reads made short-read l8 blocks silently fall back to raw bases (e.g. ctvt: 62% consensus
-       blocks at l8 vs 93% at l5, and a SEQ stream *larger* than l5's). */
-    const int64_t maxWindowBases =
-        (engineCompressLevel() >= 8) ? (32LL << 20) : (2LL << 20);
-    static const int64_t kMinCoverageShift = 3;       /* at least 1/8 of the window covered */
+    /* Shared with the BAM path: a wide block may carry several disjoint dense windows,
+       so the l8 100k-read blocks do not lose the consensus their l5 halves had. */
+    SeqConsensusOptions opt;
+    opt.maxWindowBases = (engineCompressLevel() >= 8) ? (32LL << 20) : (2LL << 20);
+    opt.denseWindowBases = 16LL << 10;
+    opt.maxWindows = 64;
+    opt.minCoverageShift = 3;
+    opt.level = engineCompressLevel();
+    SeqConsensusBuilder builder(opt);
 
     std::vector<size_t>& npos = inBlockPtr->getNpos();
     const uint32_t lineNum = (uint32_t)npos.size();
     uint8_t* buffer = inBlockPtr->getBuffer();
 
-    /* Pass 1: the window, over every record that could be walked against a reference at all. */
-    int64_t winStart = INT64_MAX;
-    int64_t winEnd = 0;
-    int64_t alignedBases = 0;
+    /* Phase A: each mapped record's reference span. */
     for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
         const uint32_t lineStart = (lineIdx == 0) ? 0 : (uint32_t)npos[lineIdx - 1] + 1;
         uint8_t* line = buffer + lineStart;
@@ -3382,45 +3380,22 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
         if (posIt == mappedPos.end()) {
             continue;
         }
-        const int64_t refStart = chrStart + (int64_t)posIt->second - 1;
         const auto crlIt = cigarReadLen.find(lineIdx);
         const uint32_t refConsumed = (crlIt != cigarReadLen.end()) ? crlIt->second : 0;
-        if (refStart < 0 || refConsumed == 0) {
+        if (refConsumed == 0) {
             continue;
         }
-        alignedBases += refConsumed;
-        if (refStart < winStart) {
-            winStart = refStart;
+        const int64_t refStart = chrStart + (int64_t)posIt->second - 1;
+        if (refStart < 0) {
+            continue;
         }
-        if (refStart + (int64_t)refConsumed > winEnd) {
-            winEnd = refStart + (int64_t)refConsumed;
-        }
+        builder.addRun(refStart, refConsumed);
     }
-    if (winStart == INT64_MAX) {
-        return false;
-    }
-    const int64_t windowBases = winEnd - winStart;
-    if (windowBases <= 0 || windowBases > maxWindowBases) {
+    if (!builder.selectWindows()) {
         return false;
     }
 
-    /* A vote needs only a few reads per base; above that, sampling every k-th mapped read
-       keeps the same majority while bounding the counter pass. The raised l8 windows are
-       sampled; every other block keeps every read. */
-    uint32_t voteStride = 1;
-    if (engineCompressLevel() >= 8 && windowBases > (2LL << 20)) {
-        const int64_t voteBudget = 8 * windowBases;
-        if (alignedBases > voteBudget) {
-            voteStride = (uint32_t)std::max<int64_t>(1, alignedBases / voteBudget);
-        }
-    }
-
-    /* Pass 2: one saturating counter per base. */
-    std::vector<uint8_t> count[4];
-    for (int k = 0; k < 4; ++k) {
-        count[k].assign((size_t)windowBases, 0);
-    }
-    uint32_t mappedIdx = 0;
+    /* Phase B: vote the aligned bases into the selected windows. */
     for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
         const uint32_t lineStart = (lineIdx == 0) ? 0 : (uint32_t)npos[lineIdx - 1] + 1;
         const uint32_t lineEnd = (uint32_t)npos[lineIdx] - lineStart;
@@ -3435,16 +3410,15 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
         if (chrId == 0xFFFF || chrId == 0xFFFE || (flag & 0x04) || posIt == mappedPos.end()) {
             continue;
         }
-        if ((mappedIdx++ % voteStride) != 0) {
-            continue;
-        }
         const int64_t chrStart = SamInfo::getInstance().getPositionByIndex(chrId);
         if (chrStart == -1) {
             continue;
         }
-        const int64_t refStart = chrStart + (int64_t)posIt->second - 1;
         const auto crlIt = cigarReadLen.find(lineIdx);
         if (crlIt == cigarReadLen.end() || crlIt->second == 0) {
+            continue;
+        }
+        if (!builder.beginRecordVote()) {
             continue;
         }
         const SamFieldRange seq = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
@@ -3453,22 +3427,21 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
         if (seqLength == 0 || contentIdx >= cigarOpList.size() || cigarOpList[contentIdx].empty()) {
             continue;
         }
-        /* The same CIGAR walk as the coding side, so the vote lands on the bases the walk will compare. */
         const std::vector<CigarOp>& ops = cigarOpList[contentIdx];
+        int64_t refPos = chrStart + (int64_t)posIt->second - 1;
         uint32_t readPos = 0;
-        int64_t refPos = refStart - winStart;
         for (size_t oi = 0; oi < ops.size() && readPos < seqLength; ++oi) {
             const CigarOp& op = ops[oi];
             if (op.op == 'M' || op.op == '=' || op.op == 'X') {
-                for (uint32_t i = 0; i < op.len && readPos < seqLength; ++i, ++readPos, ++refPos) {
-                    const int k = atcgIndexOf(seqStart[readPos]);
-                    if (k >= 0 && refPos >= 0 && refPos < windowBases) {
-                        uint8_t& c = count[k][(size_t)refPos];
-                        if (c < 255) {
-                            ++c;
-                        }
-                    }
+                uint32_t n = op.len;
+                if (readPos + n > seqLength) {
+                    n = seqLength - readPos;
                 }
+                for (uint32_t i = 0; i < n; ++i) {
+                    builder.addBase(refPos + (int64_t)i, seqStart[readPos + i]);
+                }
+                readPos += n;
+                refPos += n;
             } else if (op.op == 'I' || op.op == 'S') {
                 readPos += op.len;
             } else if (op.op == 'D' || op.op == 'N') {
@@ -3476,35 +3449,11 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
             }
         }
     }
-
-    /* Majority rule; an uncovered position stays at code 0. */
-    const uint64_t squashLen = (uint64_t)(windowBases >> 2) + !!(windowBases & 0x3) + 1;
-    std::vector<uint8_t> squash((size_t)squashLen, 0);
-    int64_t covered = 0;
-    for (int64_t i = 0; i < windowBases; ++i) {
-        int best = 4;
-        uint8_t bestCount = 0;
-        for (int k = 0; k < 4; ++k) {
-            if (count[k][(size_t)i] > bestCount) {
-                bestCount = count[k][(size_t)i];
-                best = k;
-            }
-        }
-        if (best >= 4) {
-            continue;
-        }
-        ++covered;
-        const uint64_t bit = (uint64_t)i;
-        squash[(size_t)(bit >> 2)] |= (uint8_t)(best << (6 - 2 * (bit & 0x3)));
-    }
-    if ((covered << kMinCoverageShift) < windowBases) {
+    if (!builder.finish()) {
         return false;
     }
-
-    out.windowStart = winStart;
-    out.windowBases = windowBases;
-    out.squash.swap(squash);
-    return true;
+    out.windows = builder.windows();
+    return !out.windows.empty();
 }
 
 int32_t SamCodecActuator::compressBaseSelfRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta)
@@ -3516,9 +3465,9 @@ int32_t SamCodecActuator::compressBaseSelfRef(uint32_t fieldIdx, uint32_t& field
         return compressBaseWithoutRef(fieldIdx, fieldSrcLen, fieldMeta);
     }
     pbgzprof::addSince(pbgzprof::SEQ_MATCH_CONSENSUS, consT0);
-    LOG_INFO("SEQ block %lld coded against a consensus built from its own reads: window %lld + %lld bases",
-             (long long)inBlockPtr->getBlockId(), (long long)cons.windowStart,
-             (long long)cons.windowBases);
+    LOG_INFO("SEQ block %lld coded against %zu own-consensus window(s): first %lld + %lld bases",
+             (long long)inBlockPtr->getBlockId(), cons.windows.size(),
+             (long long)cons.windows[0].windowStart, (long long)cons.windows[0].windowBases);
     seqSelfRef = &cons;
     const int32_t ret = compressBaseWithRef(fieldIdx, fieldSrcLen, fieldMeta);
     seqSelfRef = nullptr;
@@ -3649,13 +3598,21 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
         const std::vector<CigarOp>& ops =
             (contentIdx < cigarOpList.size()) ? cigarOpList[contentIdx] : emptyCigarOps;
 
-        /* Which reference this record is walked against: the block consensus when in play, otherwise the file's. */
+        /* Which reference this record is walked against: one of the block consensus
+           windows when in play, otherwise the file's reference. */
+        const SeqConsensusWindow* cw = nullptr;
+        if (seqSelfRef != nullptr && !seqSelfRef->windows.empty()) {
+            int64_t relPos = 0;
+            const int wi = seqConsensusWindowForRecord(seqSelfRef->windows, chrId, flag, startPos,
+                                                       refConsumed, relPos);
+            cw = &seqSelfRef->windows[wi >= 0 ? (size_t)wi : 0];
+        }
         const SeqRecordPayload payload =
-            (seqSelfRef != nullptr)
+            (cw != nullptr)
                 ? buildSeqSquashRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart,
-                                              seqLength, seqSelfRef->squash.data(),
-                                              seqSelfRef->windowStart, seqSelfRef->windowBases,
-                                              baseMappedBuffer.get(), ref2bitBuf.get())
+                                              seqLength, cw->squash.data(), cw->windowStart,
+                                              cw->windowBases, baseMappedBuffer.get(),
+                                              ref2bitBuf.get())
                 : buildSeqRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart, seqLength,
                                         fileRef, baseMappedBuffer.get(), ref2bitBuf.get());
         const uint32_t outLen = payload.length;
@@ -3846,30 +3803,40 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
         return -1;
     }
 
-    /* The block's own consensus, appended last: its squash plus the window it covers. */
-    if (seqSelfRef != nullptr) {
-        std::shared_ptr<coder_io> selfIo = makeCoderIo(outBlockPtr->getCurrent(),
-                                                       outBlockPtr->getRemain(), "SEQ selfref");
-        std::shared_ptr<coder> selfCoder =
-            CoderFactory::makeProfileEncoder(SAM_SEQ, compressMode(), selfIo.get(),
-                                             CoderType::BWT_CM, false, engineCompressLevel());
-        selfCoder->encode_line(seqSelfRef->squash.data(), (uint32_t)seqSelfRef->squash.size());
-        selfCoder->encode_flush();
-        if (selfIo->err != coder_io::IO_OK) {
-            LOG_ERROR("Encode SEQ self reference overflow: output buffer too small");
-            return -1;
+    /* The block's own consensus windows, appended last: one squash stream per window. */
+    if (seqSelfRef != nullptr && !seqSelfRef->windows.empty()) {
+        Json::Value starts(Json::arrayValue);
+        Json::Value bases(Json::arrayValue);
+        for (const SeqConsensusWindow& w : seqSelfRef->windows) {
+            std::shared_ptr<coder_io> selfIo = makeCoderIo(outBlockPtr->getCurrent(),
+                                                           outBlockPtr->getRemain(), "SEQ selfref");
+            std::shared_ptr<coder> selfCoder =
+                CoderFactory::makeProfileEncoder(SAM_SEQ, compressMode(), selfIo.get(),
+                                                 CoderType::BWT_CM, false, engineCompressLevel());
+            selfCoder->encode_line(w.squash.data(), (uint32_t)w.squash.size());
+            selfCoder->encode_flush();
+            if (selfIo->err != coder_io::IO_OK) {
+                LOG_ERROR("Encode SEQ self reference overflow: output buffer too small");
+                return -1;
+            }
+            Json::Value selfMeta;
+            selfMeta["srclen"] = (Json::Value::UInt)w.squash.size();
+            selfMeta["dstlen"] = selfIo->data_len;
+            selfMeta["coder"] = selfIo->meta;
+            selfMeta["sname"] = "selfref";
+            metaStreams.append(selfMeta);
+            outBlockPtr->setDataLen(outBlockPtr->getDataLen() + selfIo->data_len);
+            totalDstLen += selfIo->data_len;
+            starts.append((Json::Value::Int64)w.windowStart);
+            bases.append((Json::Value::Int64)w.windowBases);
         }
-        Json::Value selfMeta;
-        selfMeta["srclen"] = (Json::Value::UInt)seqSelfRef->squash.size();
-        selfMeta["dstlen"] = selfIo->data_len;
-        selfMeta["coder"] = selfIo->meta;
-        selfMeta["sname"] = "selfref";
-        metaStreams.append(selfMeta);
-        outBlockPtr->setDataLen(outBlockPtr->getDataLen() + selfIo->data_len);
-        totalDstLen += selfIo->data_len;
         fieldMeta["selfref"] = (Json::Value::UInt)1;
-        fieldMeta["selfref_wstart"] = (Json::Value::Int64)seqSelfRef->windowStart;
-        fieldMeta["selfref_wbases"] = (Json::Value::Int64)seqSelfRef->windowBases;
+        fieldMeta["selfref_n"] = (Json::Value::UInt)seqSelfRef->windows.size();
+        fieldMeta["selfref_wstarts"] = starts;
+        fieldMeta["selfref_wbases_arr"] = bases;
+        /* First window also in the old scalar fields, for a single-window reader. */
+        fieldMeta["selfref_wstart"] = starts[0];
+        fieldMeta["selfref_wbases"] = bases[0];
     }
 
     // Set metadata
@@ -5004,7 +4971,7 @@ int32_t SamCodecActuator::initSeqFieldDecoders(Json::Value& baseMeta, uint32_t i
     LOG_DEBUG("maxBaseLen = %d, minBaseLen = %d, seqLayout = %d", maxBaseLength, minBaseLength,
               seqLayout);
     /* A block-consensus column uses the same layout as the reference one but needs no external reference. */
-    baseSelfRefActive = false;
+    baseSelfRefWindows.clear();
     /* The multi-stream layout is identified by the meta itself (a "selfref" consensus, or a reference
        layout that may be a file reference or, when "noref", no reference at all). */
     const bool usesStreams = baseMeta.isMember("selfref") || baseMeta.isMember("streams");
@@ -5094,17 +5061,26 @@ int32_t SamCodecActuator::initSeqFieldDecoders(Json::Value& baseMeta, uint32_t i
             }
         }
 
-        /* The block's own consensus, when used: its squash is the last sub-stream and the meta gives its window. */
+        /* The block's own consensus, when used: one squash sub-stream per window. */
         if (baseMeta.isMember("selfref")) {
-            id++;
-            if (id >= (uint32_t)baseMetaStreams.size() ||
-                predecodeSeqSelfRefStream(baseMetaStreams, id) != 0) {
-                LOG_ERROR("SEQ self reference stream is missing or unreadable");
-                return -1;
+            const int n = baseMeta.isMember("selfref_n") ? baseMeta["selfref_n"].asInt() : 1;
+            const Json::Value& starts = baseMeta["selfref_wstarts"];
+            const Json::Value& bases = baseMeta["selfref_wbases_arr"];
+            for (int k = 0; k < n; ++k) {
+                id++;
+                if (id >= (uint32_t)baseMetaStreams.size() ||
+                    predecodeSeqSelfRefStream(baseMetaStreams, id) != 0) {
+                    LOG_ERROR("SEQ self reference stream is missing or unreadable");
+                    return -1;
+                }
+                SeqConsensusWindow& w = baseSelfRefWindows.back();
+                w.windowStart = (starts.isArray() && (Json::ArrayIndex)k < starts.size())
+                                    ? starts[(Json::ArrayIndex)k].asInt64()
+                                    : baseMeta["selfref_wstart"].asInt64();
+                w.windowBases = (bases.isArray() && (Json::ArrayIndex)k < bases.size())
+                                    ? bases[(Json::ArrayIndex)k].asInt64()
+                                    : baseMeta["selfref_wbases"].asInt64();
             }
-            baseSelfRefWindowStart = baseMeta["selfref_wstart"].asInt64();
-            baseSelfRefWindowBases = baseMeta["selfref_wbases"].asInt64();
-            baseSelfRefActive = true;
         }
     }
     return 0;
@@ -6186,12 +6162,14 @@ int32_t SamCodecActuator::predecodeSeqSelfRefStream(const Json::Value& streams, 
                   streams[streamId]["coder"]["magic"].asString().c_str());
         return -1;
     }
-    baseSelfRefSquash.assign(srclen, 0);
-    if (decoder->decode_line(baseSelfRefSquash.data(), srclen, UINT8_MAX, false) <= 0) {
+    SeqConsensusWindow w;
+    w.squash.assign(srclen, 0);
+    if (decoder->decode_line(w.squash.data(), srclen, UINT8_MAX, false) <= 0) {
         LOG_ERROR("Decode SEQ self reference failed");
         return -1;
     }
     readOffset += dstlen;
+    baseSelfRefWindows.push_back(std::move(w));
     return 0;
 }
 
@@ -7317,7 +7295,7 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
     /* ensureCapacity must not be called here: the caller captured basePtr for QUAL, and a realloc would dangle it. */
     /* Three layouts: the whole-column stream ("coder"), the multi-stream reference/consensus layout
        ("streams"), and the same multi-stream layout with no reference at all ("streams" + "noref"). */
-    const bool isSelfReference = baseSelfRefActive && fieldMeta.isMember("selfref");
+    const bool isSelfReference = !baseSelfRefWindows.empty() && fieldMeta.isMember("selfref");
     const bool isStreamsLayout = fieldMeta.isMember("streams");
     const bool isNoRefBlock = isStreamsLayout && !isSelfReference &&
                               fieldMeta.isMember("noref") && fieldMeta["noref"].asUInt() != 0;
@@ -7421,17 +7399,18 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                 /* CIGAR-segment reference rebuild, mirroring compression: M/=/X from the reference, I/S direct 2-bit, D/N advance the reference. */
                 bool findMappedPos = false;
                 int64_t refeMappedPos = 0;
+                int selfRefWi = -1;
                 if (isSelfReference) {
-                    /* The consensus covers only the block's window, so the position is rebased on it (see seqRecordUsesSquashWindow). */
+                    /* Pick this record's consensus window and rebase the position on it. */
                     const uint16_t chrIdx = mappedChr.find(lineNo) == mappedChr.end() ? 0xFFFF : mappedChr[lineNo];
                     const auto crlIt = cigarReadLen.find(lineNo);
                     const uint32_t refConsumed = (crlIt != cigarReadLen.end()) ? crlIt->second : 0;
                     const auto posIt = mappedPos.find(lineNo);
                     const uint64_t pos = (posIt != mappedPos.end()) ? (uint64_t)posIt->second : 0;
                     const uint16_t mapFlag = mappedFlag.find(lineNo) == mappedFlag.end() ? 4 : mappedFlag[lineNo];
-                    findMappedPos = seqRecordUsesSquashWindow(chrIdx, mapFlag, pos, refConsumed,
-                                                              baseSelfRefWindowStart,
-                                                              baseSelfRefWindowBases, refeMappedPos);
+                    selfRefWi = seqConsensusWindowForRecord(baseSelfRefWindows, chrIdx, mapFlag, pos,
+                                                            refConsumed, refeMappedPos);
+                    findMappedPos = selfRefWi >= 0;
                 } else {
                 do {
                     uint16_t chrIdx = mappedChr.find(lineNo) == mappedChr.end() ? 0xFFFF : mappedChr[lineNo];
@@ -7520,7 +7499,7 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                         const SeqWalkEnd end = seqWalkCigar(cigarOpList[lineNo], actualBaseLen, refeMappedPos,
                             [&](uint32_t readPos, int64_t pos, uint32_t len) {
                                 if (isSelfReference) {
-                                    seqSquashStretch(baseSelfRefSquash.data(), refeStrecchBuffer, len,
+                                    seqSquashStretch(baseSelfRefWindows[(size_t)selfRefWi].squash.data(), refeStrecchBuffer, len,
                                                      (uint64_t)pos);
                                     for (uint32_t i = 0; i < len; ++i) {
                                         out[readPos + i] =
@@ -7568,7 +7547,7 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                             [&](uint32_t readPos, int64_t pos, uint32_t len) {
                                 if (isSelfReference) {
                                     /* The consensus is read the same way as the file's reference. */
-                                    seqSquashStretch(baseSelfRefSquash.data(), refeStrecchBuffer, len,
+                                    seqSquashStretch(baseSelfRefWindows[(size_t)selfRefWi].squash.data(), refeStrecchBuffer, len,
                                                      (uint64_t)pos);
                                     for (uint32_t i = 0; i < len; ++i) {
                                         out[readPos + i] =

@@ -37,6 +37,7 @@
 #include "coder_factory.h"
 /* The reference-coded SEQ payload and CIGAR walk, shared with the codec pre-selection (see sam_seq_payload.h). */
 #include "sam_seq_payload.h"
+#include "seq_consensus.h"
 #include "seq_stream_util.h"   /* SeqRleSplit, used by the SEQ payload helpers below */
 /* The QNAME column's layouts and analysis, shared with the codec pre-selection. */
 #include "sam_qname_column.h"
@@ -469,9 +470,7 @@ private:
 
     /* A reference the block builds from its own alignments, for when no usable file reference exists (see buildBlockConsensus). */
     struct BlockConsensus {
-        int64_t windowStart = 0;
-        int64_t windowBases = 0;
-        std::vector<uint8_t> squash;
+        std::vector<SeqConsensusWindow> windows;
     };
 
     bool buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& out);
@@ -569,10 +568,7 @@ private:
 
     /* The same consensus on the decoding side, read back out of the block (see
        predecodeSeqSelfRefStream) before any record is decoded. */
-    std::vector<uint8_t> baseSelfRefSquash;
-    int64_t baseSelfRefWindowStart = 0;
-    int64_t baseSelfRefWindowBases = 0;
-    bool baseSelfRefActive = false;
+    std::vector<SeqConsensusWindow> baseSelfRefWindows;
 
     /* What the ID analysis found in this block's QNAME column (see sam_qname_column.h). */
     IdSplitAnalysis idAnalysis;

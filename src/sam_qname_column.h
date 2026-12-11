@@ -84,6 +84,19 @@ struct QnameColumnInput {
     const std::vector<LineTabs>* fieldTabs = nullptr;
 };
 
+/* Number of split characters in one QNAME field (used to tell a mixed-format block
+   from a homogeneous one). */
+uint32_t qnameSplitSymbolCount(const uint8_t* data, uint32_t len);
+
+/* Analyse a whole QNAME column for the split layout.  The reference separator shape is
+   taken from the line with the fewest split characters: when a block interleaves a rich
+   name format (extra spaces/underscores) with a plain one, the plain format's separators
+   are a subsequence of the rich one's, so choosing the plain line keeps the block
+   splittable instead of falling back on the first line's shape. */
+bool analyzeQnameColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
+                        const std::vector<LineTabs>& fieldTabs, int64_t headEndLine,
+                        IdSplitAnalysis& analysis);
+
 /* Encode the whole column with the affix-segmentation layout: one sub-stream per separator.
    `trialLines` stops after that many content lines (0 means the whole block). Returns the
    encoded size, negative on failure. */

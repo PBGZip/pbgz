@@ -32,6 +32,7 @@
 #include "bam_columns.h"
 #include "codec_actuator.h"
 #include "reference.h"
+#include "seq_consensus.h"
 
 /* Build a SAM-text sample from one structured BAM block, for CodecSelector's
    trial pass.  Returns the sample length written, or -1 on failure. */
@@ -76,6 +77,8 @@ private:
     /* QNAME must be fed line by line, or the prefix/suffix-matching coder degrades to a context model. */
     int32_t encodeQnameColumn(const uint8_t* qnameStream, size_t qnameStreamSize,
                               uint32_t nRecords, Json::Value& streamMeta);
+    int32_t encodeQnameChunk(const uint8_t* qnameStream, size_t qnameStreamSize,
+                             uint32_t nRecords, uint32_t qbase, Json::Value& streamMeta);
 
     /* Whole-column coding with a plain bwt_cm block, for columns whose preselected coder has a fragile whole-block decoder. */
     int32_t encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* data, size_t size,
@@ -150,13 +153,12 @@ private:
     CoderType chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
                                   bool fastCandidate, bool& noPack);
 
-    /* Build a block consensus from the reads themselves (no usable reference). */
-    bool buildBamConsensus(std::vector<uint8_t>& squash, int64_t& windowStart,
-                           int64_t& windowBases);
+    /* Build the block's self-consensus windows from the reads themselves. */
+    bool buildBamConsensus(std::vector<SeqConsensusWindow>& windows);
 
-    /* SEQ coded against a block consensus, including the consensus stream. */
-    int32_t encodeSeqConsensus(const std::vector<uint8_t>& squash, int64_t windowStart,
-                               int64_t windowBases, Json::Value& streamMeta);
+    /* SEQ coded against the block consensus windows, including their squash streams. */
+    int32_t encodeSeqConsensus(const std::vector<SeqConsensusWindow>& windows,
+                               Json::Value& streamMeta);
 
     uint32_t pickedFor(uint32_t fieldIdx, CoderType fallback) const;
 
@@ -181,8 +183,8 @@ private:
 };
 
 /* Build a block-local consensus (used by the BAM encoder and its reader-side probe). */
-bool bamBuildConsensus(const BamColumns& cols, uint8_t level, std::vector<uint8_t>& squash,
-                       int64_t& windowStart, int64_t& windowBases);
+bool bamBuildConsensus(const BamColumns& cols, uint8_t level,
+                       std::vector<SeqConsensusWindow>& windows);
 
 /* Probe the SEQ match coder once on a structured BAM block's reference-coded payload
    (called from the reader thread before any worker compresses the file). */

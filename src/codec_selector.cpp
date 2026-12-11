@@ -1537,7 +1537,6 @@ static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
         ++headEndLine;
     }
 
-    bool sawFirstRecord = false;
     for (size_t lineIdx = headEndLine; lineIdx < npos.size(); ++lineIdx) {
         const size_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
         const size_t lineEnd = npos[lineIdx];
@@ -1554,21 +1553,9 @@ static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
         if (tabs.empty()) {
             return false;
         }
-        const uint32_t qnameLen = (uint32_t)tabs[0] + 1;
-        if (!sawFirstRecord) {
-            analyzeQnameFirstLine(buffer + lineStart, qnameLen, analysis);
-            sawFirstRecord = true;
-        } else {
-            analyzeQnameLine(buffer + lineStart, qnameLen, analysis);
-        }
         fieldTabs.push_back(std::move(tabs));
     }
-
-    if (!sawFirstRecord) {
-        return false;
-    }
-    return sawFirstRecord && !analysis.symbols.empty() && !analysis.unavailable &&
-           analysis.posLength != UINT32_MAX;
+    return analyzeQnameColumn(buffer, npos, fieldTabs, (int64_t)headEndLine, analysis);
 }
 
 bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)

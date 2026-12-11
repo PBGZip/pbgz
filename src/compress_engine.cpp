@@ -205,7 +205,8 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
-    if (bamActuator != nullptr && !kBamStructuredOnly &&
+    const bool bamPerBlock = (getenv("PBGZ_BAM_PERBLOCK") != nullptr);
+    if (bamActuator != nullptr && !kBamStructuredOnly && !bamPerBlock &&
         preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
         MemoryUtil::safeDeleteClass(bamActuator);
         inBlockPtr->setBlockType(BINARY);
@@ -247,6 +248,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     const bool bamRecheckBlock =
         bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
+    const bool bamPerBlock = (getenv("PBGZ_BAM_PERBLOCK") != nullptr);
     auto tryBinaryFallback = [&](const char* label, bool bam) {
         /* The binary coder can emit close to (or slightly above) the input size; a
            scratch block sized only by the configured block size overflows for the
@@ -326,7 +328,8 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr &&
             !kBamStructuredOnly &&
             bamActuator->getCodecActuator()->usedMissingSeq() &&
-            (preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1 ||
+            (bamPerBlock ||
+             preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1 ||
              bamRecheckBlock)) {
             tryBinaryFallback("BAM", true);
         }
