@@ -23,9 +23,12 @@
 
 #include <algorithm>   /* std::sort */
 #include <atomic>
+#include <cstring>
 #include <cstdio>      /* rename/remove */
 #include <sys/stat.h>  /* stat/chmod */
+#include <fcntl.h>     /* open */
 #include <unistd.h>    /* getpid */
+#include "profile_stats.h"
 #include <utility>
 
 #include "spinlock/spinlock-pthread.h"
@@ -76,6 +79,13 @@ int32_t Reference::referencCheck() {
     }
 
     return pbgz::PBGZ_ERR_OK;
+}
+
+Reference::SquashCacheState::~SquashCacheState() {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
 }
 
 Reference::~Reference() {
@@ -142,22 +152,43 @@ bool Reference::loadFromNiFile(const std::string& niFile) {
         return reject("is being written or was truncated while reading");
     }
 
-    if (0 != memcmp(image, PBGZ_FILE_MAGIC.c_str(), magicLen) ||
-        0 != memcmp(image + magicLen + 3, "ni", 2)) {
+    if (0 != memcmp(image, PBGZ_FILE_MAGIC.c_str(), magicLen)) {
         return reject("is not a pbgz index");
     }
 
+    int64_t squashOff = 0;
     int64_t dataLen = 0;
-    memcpy(&dataLen, image + magicLen + 3 + 2, sizeof(dataLen));
-    if (dataLen <= 0 || dataLen >= fileSize - headerLen) {
-        return reject("declares a payload length that does not fit the file");
+    int64_t metaOff = 0;
+    int64_t metaLen = 0;
+    if (0 == memcmp(image + magicLen + 3, "ni2", 3)) {
+        const int64_t h = magicLen + 3 + 3 + 16;
+        int64_t idxLen = 0;
+        memcpy(&idxLen, image + magicLen + 3 + 3, sizeof(idxLen));
+        memcpy(&dataLen, image + magicLen + 3 + 3 + 8, sizeof(dataLen));
+        if (fileSize <= h || idxLen < 0 || dataLen <= 0 ||
+            h + idxLen + dataLen >= fileSize) {
+            return reject("declares an NI v2 layout that does not fit the file");
+        }
+        squashOff = h + idxLen;
+        metaOff = squashOff + dataLen;
+        metaLen = fileSize - metaOff;
+    } else if (0 == memcmp(image + magicLen + 3, "ni", 2)) {
+        const int64_t h = magicLen + 3 + 2 + (int64_t)sizeof(int64_t);
+        memcpy(&dataLen, image + magicLen + 3 + 2, sizeof(dataLen));
+        if (dataLen <= 0 || dataLen >= fileSize - h) {
+            return reject("declares a payload length that does not fit the file");
+        }
+        squashOff = h;
+        metaOff = h + dataLen;
+        metaLen = fileSize - metaOff;
+    } else {
+        return reject("is not a pbgz index");
     }
-    const int64_t metaLen = fileSize - headerLen - dataLen;
 
     Json::Value niMeta;
     try {
         coder_json cmCoder;
-        cmCoder.decoder(image + headerLen + dataLen, metaLen, niMeta);
+        cmCoder.decoder(image + metaOff, metaLen, niMeta);
     } catch (const std::exception& e) {
         return reject(std::string("carries unreadable metadata: ") + e.what());
     }
@@ -183,12 +214,12 @@ bool Reference::loadFromNiFile(const std::string& niFile) {
         return reject("carries no payload checksum");
     }
     const std::string actualHash =
-        checksumHex(niChecksumType, image + headerLen, (size_t)dataLen);
+        checksumHex(niChecksumType, image + squashOff, (size_t)dataLen);
     if (expectHash != actualHash) {
         return reject("failed its own checksum, it was modified or written concurrently");
     }
 
-    memmove(image, image + headerLen, dataLen);
+    memmove(image, image + squashOff, dataLen);
     refGeneSquash = image;
     refGeneSquashlen = dataLen;
     const ChecksumType refeChecksumType = checksumTypeFromName(
@@ -241,6 +272,127 @@ bool Reference::loadFromNiFile(const std::string& niFile) {
 
     fprintf(stderr, "Using index %s for reference %s (verified in memory).\n",
             niFile.c_str(), refGeneFile.c_str());
+    return true;
+}
+
+/* NI-backed demand load: read only the header, the tail metadata (and the v2 index),
+   then serve squash bytes with seek+read through a small block cache.  This is the
+   squash analogue of CRAM's load_ref_portion(): the reference is never mapped or
+   fully read, and the whole-payload checksum is skipped (the archive carries its own). */
+bool Reference::loadFromNiFileDemand(const std::string& niFile) {
+    int fd = open(niFile.c_str(), O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "warning: cannot open index %s; falling back to %s.\n",
+                niFile.c_str(), refGeneFile.c_str());
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    const int64_t fileSize = (int64_t)st.st_size;
+    const int64_t magicLen = (int64_t)PBGZ_FILE_MAGIC.length();
+    uint8_t head[64] = {0};
+    const int64_t want = std::min<int64_t>(fileSize, (int64_t)sizeof(head));
+    if (pread(fd, head, (size_t)want, 0) != want ||
+        memcmp(head, PBGZ_FILE_MAGIC.c_str(), magicLen) != 0) {
+        close(fd);
+        return false;
+    }
+    const bool ni2 = (want >= magicLen + 6 && memcmp(head + magicLen + 3, "ni2", 3) == 0);
+    const bool ni1 = (want >= magicLen + 5 && memcmp(head + magicLen + 3, "ni", 2) == 0);
+    if (!ni2 && !ni1) {
+        close(fd);
+        return false;
+    }
+
+    int64_t squashOff = 0, squashLen = 0, metaOff = 0, metaLen = 0;
+    if (ni2) {
+        int64_t idxLen = 0;
+        memcpy(&idxLen, head + magicLen + 3 + 3, sizeof(idxLen));
+        memcpy(&squashLen, head + magicLen + 3 + 3 + 8, sizeof(squashLen));
+        const int64_t headerLen = magicLen + 3 + 3 + 16;
+        if (idxLen < 0 || squashLen <= 0 || headerLen + idxLen + squashLen > fileSize) {
+            close(fd);
+            return false;
+        }
+        squashOff = headerLen + idxLen;
+        metaOff = squashOff + squashLen;
+        metaLen = fileSize - metaOff;
+    } else {
+        int64_t dataLen = 0;
+        memcpy(&dataLen, head + magicLen + 3 + 2, sizeof(dataLen));
+        const int64_t headerLen = magicLen + 3 + 2 + 8;
+        if (dataLen <= 0 || headerLen + dataLen > fileSize) {
+            close(fd);
+            return false;
+        }
+        squashOff = headerLen;
+        squashLen = dataLen;
+        metaOff = headerLen + dataLen;
+        metaLen = fileSize - metaOff;
+    }
+    if (metaLen <= 0) {
+        close(fd);
+        return false;
+    }
+    std::vector<uint8_t> meta((size_t)metaLen);
+    if (pread(fd, meta.data(), (size_t)metaLen, metaOff) != metaLen) {
+        close(fd);
+        return false;
+    }
+    Json::Value niMeta;
+    try {
+        coder_json cmCoder;
+        cmCoder.decoder(meta.data(), metaLen, niMeta);
+    } catch (const std::exception&) {
+        close(fd);
+        return false;
+    }
+
+    const std::string wantName = PathUtil::getFileName(refGeneFile);
+    const std::string haveName = niMeta["refe_name"].asString();
+    if (niReferenceIdentity(haveName) != niReferenceIdentity(wantName)) {
+        close(fd);
+        return false;
+    }
+
+    refGeneSquash = nullptr;
+    refGeneSquashlen = squashLen;
+    {
+        auto st = std::make_shared<SquashCacheState>();
+        st->fd = fd;
+        st->squashOffset = squashOff;
+        st->squashLen = squashLen;
+        squashCacheState = st;
+    }
+
+    const ChecksumType refeChecksumType = checksumTypeFromName(
+        niMeta.isMember("refe_hashmethod") ? niMeta["refe_hashmethod"].asString()
+                                           : std::string());
+    fastaChecksumType = refeChecksumType;
+    const char* fastaHashKey = (refeChecksumType == ChecksumType::FarmHash128)
+                                   ? "refe_orgfile_hash" : "refe_orgfile_md5";
+    fastaChecksum = niMeta.isMember(fastaHashKey) ? niMeta[fastaHashKey].asString()
+                                                  : std::string();
+    fastaLength = niMeta["refe_len"].asInt64();
+    refSequences.clear();
+    if (niMeta.isMember("refe_seqs") && niMeta["refe_seqs"].isArray()) {
+        const Json::Value& seqs = niMeta["refe_seqs"];
+        refSequences.reserve(seqs.size());
+        for (Json::ArrayIndex i = 0; i < seqs.size(); ++i) {
+            const Json::Value& e = seqs[i];
+            if (!e.isArray() || e.size() != 3) {
+                continue;
+            }
+            refSequences.emplace_back(e[0].asString(), e[1].asUInt64(), e[2].asUInt64());
+        }
+    }
+    loadedFromNi = true;
+    fprintf(stderr, "Using index %s for reference %s (demand read, %lld MB squash, %lld MB blocks).\n",
+            niFile.c_str(), refGeneFile.c_str(), (long long)(squashLen >> 20),
+            (long long)((squashCacheState ? squashCacheState->blockBytes : 0) >> 20));
     return true;
 }
 
@@ -406,7 +558,6 @@ bool Reference::rewriteNiFileWithContigNames(const std::string& niFile,
         return false;
     }
     writer.writeIO(refGeneSquash, refGeneSquashlen);
-    writer.writeIOAt((size_t)offset, (uint8_t*)(&refGeneSquashlen), sizeof(refGeneSquashlen));
     if (!writeNiFileMetadata(writer, niChecksumType, niDataHash,
                              fastaChecksumType, fastaChecksum, fastaLength)) {
         writer.closeIO();
@@ -596,14 +747,32 @@ void Reference::calculateReferenceChecksum(const std::string& refGeneFile, Check
 }
 
 bool Reference::writeNiFileHeader(DefaultFileWriter& niWriter, int64_t& offset) {
+    /* NI v2: a fai-like index of the *squash* at the head.  The squash has no line
+       wrapping, so the last two fai columns are 0 and the offset is in squash bytes
+       (base_offset / 4); the contig may start mid-byte, which the reader derives from
+       the cumulative lengths. */
+    std::string index;
+    for (const SequenceSpan& s : refSequences) {
+        index += s.name;
+        index += '\t';
+        index += std::to_string(s.length);
+        index += '\t';
+        index += std::to_string(s.offset >> 2);
+        index += "\t0\t0\n";
+    }
+    const int64_t indexLen = (int64_t)index.size();
+    const int64_t squashLen = refGeneSquashlen;
     niWriter.writeIO(PBGZ_FILE_MAGIC.c_str(), PBGZ_FILE_MAGIC.length());
     niWriter.writeIO(PbgzManager::getInstance().getVersionAsArray().data(), 3);
-    niWriter.writeIO((uint8_t *)"ni", 2);
-    offset = PBGZ_FILE_MAGIC.length() + 3 + 2;
-    niWriter.writeIO((uint8_t *)(&offset), sizeof(offset));
+    niWriter.writeIO((uint8_t*)"ni2", 3);
+    niWriter.writeIO((uint8_t*)(&indexLen), sizeof(indexLen));
+    niWriter.writeIO((uint8_t*)(&squashLen), sizeof(squashLen));
+    if (indexLen > 0) {
+        niWriter.writeIO((uint8_t*)index.data(), index.size());
+    }
+    offset = PBGZ_FILE_MAGIC.length() + 3 + 3 + sizeof(int64_t) + sizeof(int64_t) + indexLen;
     return true;
 }
-
 
 // Create an IOReader based on file type and hardware support
 std::unique_ptr<IOReader> Reference::createIOReader(const std::string& fileName) {
@@ -648,7 +817,6 @@ bool Reference::writeNiFile(const std::string& niFile) {
     }
 
     niWriter.writeIO(refGeneSquash, refGeneSquashlen);
-    niWriter.writeIOAt(offset, (uint8_t *)(&refGeneSquashlen), sizeof(refGeneSquashlen));
 
     const std::string niDataHash = checksumHex(
         ChecksumType::FarmHash128, refGeneSquash, (size_t)refGeneSquashlen);
@@ -726,7 +894,7 @@ bool Reference::makeNiFile(const std::string& niFile) {
 /* Identify by file header, not suffix. */
 bool Reference::isNiFile(const std::string& file) {
     const size_t magicLen = PBGZ_FILE_MAGIC.length();
-    const size_t headLen = magicLen + 3 + 2; /* magic + version + "ni" */
+    const size_t headLen = magicLen + 3 + 3; /* magic + version + "ni"/"ni2" */
     uint8_t head[64];
     if (headLen > sizeof(head)) {
         return false;
@@ -742,7 +910,8 @@ bool Reference::isNiFile(const std::string& file) {
         return false;
     }
     return 0 == memcmp(head, PBGZ_FILE_MAGIC.c_str(), magicLen) &&
-           0 == memcmp(head + magicLen + 3, "ni", 2);
+           (0 == memcmp(head + magicLen + 3, "ni", 2) ||
+            0 == memcmp(head + magicLen + 3, "ni2", 3));
 }
 
 bool Reference::makeIndex() {
@@ -781,7 +950,11 @@ bool Reference::makeIndex() {
 bool Reference::loadSquashAndMatched() {
     const int64_t supportMax = ((int64_t)2 << 30) * baseGroupStep;
     /* Fall back to the FASTA if the index cannot be trusted. */
-    bool squashReady = !niIndexFile.empty() && loadFromNiFile(niIndexFile);
+    bool squashReady = false;
+    if (!niIndexFile.empty()) {
+        squashReady = demandMode ? loadFromNiFileDemand(niIndexFile)
+                                 : loadFromNiFile(niIndexFile);
+    }
     if (!squashReady) {
         squashReady = initSquashFromFasta();
     }
@@ -797,9 +970,11 @@ bool Reference::loadSquashAndMatched() {
                 supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
     }
 
-    refGeneSquashMatchedlen = refGeneSquashlen; /* One byte per squash byte: matched flag. */
-    /* safeAlloc zeroes the buffer, i.e. nothing matched yet. */
-    refGeneSquashMatched = MemoryUtil::safeAlloc<std::atomic<uint8_t>>(refGeneSquashMatchedlen);
+    if (!demandMode) {
+        refGeneSquashMatchedlen = refGeneSquashlen; /* One byte per squash byte: matched flag. */
+        /* safeAlloc zeroes the buffer, i.e. nothing matched yet. */
+        refGeneSquashMatched = MemoryUtil::safeAlloc<std::atomic<uint8_t>>(refGeneSquashMatchedlen);
+    }
     return true;
 }
 
@@ -1193,8 +1368,8 @@ const uint32_t* Reference::queryPosition(const uint32_t &hash, uint32_t &length)
 }
 
 void Reference::updateMatchedGene(uint64_t actgPos, uint32_t matchLength) {
-    if (matchLength == 0) {
-        return;
+    if (matchLength == 0 || refGeneSquashMatched == nullptr) {
+        return;   /* demand mode (-n): nothing is packed, so no matched bitmap is kept */
     }
     const uint64_t sposStart = actgPos >> 2;
     const uint64_t sposEnd = (actgPos + matchLength - 1) >> 2;
@@ -1232,6 +1407,9 @@ const std::string& Reference::getFastaChecksum() {
 
 /* Clear unmatched reference to zero */
 void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
+    if (refGeneSquashMatched == nullptr) {
+        return;
+    }
     uint64_t e = startSquashPos + len;
     for (uint64_t n = startSquashPos; n < e; n++) {
         *(refGeneSquash + n) = refGeneSquashMatched[n].load(std::memory_order_relaxed)
@@ -1240,73 +1418,190 @@ void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
 }
 
 /* Get ACTG bases of specified length at specified position */
-void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
-    uint64_t squashPos = actgPos >> 2;
-    uint8_t* p = refGeneSquash + squashPos;
-    uint8_t ch = *p;
+bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
+{
+    PBGZ_PROF_SCOPE(pbgzprof::REF_DEMAND);
+    if (!squashCacheState || squashCacheState->fd < 0 || out == nullptr || byteOff < 0 ||
+        len == 0 || byteOff + (int64_t)len > squashCacheState->squashLen) {
+        return false;
+    }
+    SquashCacheState& st = *squashCacheState;
+    /* Per-thread last block: a thread reads its records in coordinate order, so almost
+       every call hits this and takes no lock. */
+    struct TlsBlock {
+        int fd = -1;
+        uint64_t bi = UINT64_MAX;
+        std::vector<uint8_t> data;
+    };
+    static thread_local TlsBlock tls;
+    size_t done = 0;
+    while (done < len) {
+        const int64_t abs = byteOff + (int64_t)done;
+        const uint64_t bi = (uint64_t)(abs / st.blockBytes);
+        const size_t inBlock = (size_t)(abs % st.blockBytes);
+        const size_t take = std::min<size_t>(len - done, (size_t)st.blockBytes - inBlock);
+        if (tls.fd != st.fd || tls.bi != bi) {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            auto it = st.blocks.find(bi);
+            if (it == st.blocks.end()) {
+                const int64_t blockStart = (int64_t)bi * st.blockBytes;
+                const int64_t remain = st.squashLen - blockStart;
+                if (remain <= 0) {
+                    return false;
+                }
+                const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
+                SquashBlock blk;
+                blk.data.resize(blen);
+                if (pread(st.fd, blk.data.data(), blen, st.squashOffset + blockStart) !=
+                    (ssize_t)blen) {
+                    return false;
+                }
+                blk.stamp = ++st.clock;
+                if (st.blocks.size() >= st.capacity) {
+                    auto victim = st.blocks.begin();
+                    for (auto x = st.blocks.begin(); x != st.blocks.end(); ++x) {
+                        if (x->second.stamp < victim->second.stamp) {
+                            victim = x;
+                        }
+                    }
+                    st.blocks.erase(victim);
+                }
+                it = st.blocks.emplace(bi, std::move(blk)).first;
+            } else {
+                it->second.stamp = ++st.clock;
+            }
+            tls.data = it->second.data;
+            tls.fd = st.fd;
+            tls.bi = bi;
+        }
+        std::memcpy(out + done, tls.data.data() + inBlock, take);
+        done += take;
+    }
+    return true;
+}
 
-    uint32_t offset  = 0;
+void Reference::squashStretchActg(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff)
+{
+    uint32_t offset = 0;
+    uint8_t ch = *p;
     const char actg4[4] = {'A', 'C', 'T', 'G'};
-    /* Left unaligned part */
-    switch (actgPos & 0x3)
-    {
-    case 0:
-        break;
+    switch (bitOff) {
+    case 0: break;
     case 1:
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
     case 2:
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
     case 3:
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
-    default:
-        break;
+    default: break;
     }
-    if (offset == outLen) {
+    if (offset >= outLen) {
         return;
     }
-
-    /* Aligned part */
     uint32_t lenNeed = (outLen - offset) >> 2;
-    for (uint32_t n = 0; n < lenNeed; n++) {
-        *((uint32_t *)(out + offset)) = actgStretch[*p];
+    for (uint32_t n = 0; n < lenNeed; ++n) {
+        *((uint32_t*)(out + offset)) = actgStretch[*p];
         offset += 4;
         p++;
     }
-    if (offset == outLen) {
+    if (offset >= outLen) {
         return;
     }
-
-    /* Right unaligned part */
     lenNeed = outLen - offset;
     ch = *p;
-    switch (lenNeed & 0x3)
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        break;
+    switch (lenNeed & 0x3) {
+    case 1: out[offset++] = actg4[(ch >> 6) & 0x3]; break;
     case 2:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 6) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
         break;
     case 3:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[(ch >> 6) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
         break;
-    default:
-        break;
+    default: break;
     }
+}
+
+void Reference::squashStretch2Bits(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff)
+{
+    uint32_t offset = 0;
+    uint8_t ch = *p;
+    switch (bitOff) {
+    case 0: break;
+    case 1:
+        out[offset++] = (ch >> 4) & 0x3;
+        out[offset++] = (ch >> 2) & 0x3;
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    case 2:
+        out[offset++] = (ch >> 2) & 0x3;
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    case 3:
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    default: break;
+    }
+    if (offset >= outLen) {
+        return;
+    }
+    uint32_t lenNeed = (outLen - offset) >> 2;
+    for (uint32_t n = 0; n < lenNeed; ++n) {
+        *((uint32_t*)(out + offset)) = actgStretch2bits[*p];
+        offset += 4;
+        p++;
+    }
+    if (offset >= outLen) {
+        return;
+    }
+    lenNeed = outLen - offset;
+    ch = *p;
+    switch (lenNeed & 0x3) {
+    case 1: out[offset++] = (ch >> 6) & 0x3; break;
+    case 2:
+        out[offset++] = (ch >> 6) & 0x3;
+        out[offset++] = (ch >> 4) & 0x3;
+        break;
+    case 3:
+        out[offset++] = (ch >> 6) & 0x3;
+        out[offset++] = (ch >> 4) & 0x3;
+        out[offset++] = (ch >> 2) & 0x3;
+        break;
+    default: break;
+    }
+}
+
+void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
+    if (outLen == 0) {
+        return;
+    }
+    if (demandMode && refGeneSquash == nullptr) {
+        const int64_t byteOff = (int64_t)(actgPos >> 2);
+        const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
+        static thread_local std::vector<uint8_t> tmp;
+        tmp.resize((size_t)(lastByte - byteOff + 1));
+        if (!readSquashBytes(byteOff, tmp.size(), tmp.data())) {
+            std::memset(out, 0, outLen);
+            return;
+        }
+        squashStretchActg(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
+        return;
+    }
+    squashStretchActg(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }
 
 /* Convert to ACTG based on the last 2 bits of each byte */
@@ -1333,71 +1628,20 @@ void Reference::getActgFrom2Bits(const uint8_t *src2Bits, uint32_t src2BitsLen, 
 
 /* Get 2-bit squash bases for the given range. */
 void Reference::getStretch2Bits1Char(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
-    uint32_t offset = 0;
-    uint64_t squashPos = actgPos >> 2;
-
-    uint8_t *p = refGeneSquash + squashPos;
-    uint8_t ch = *p;
-
-    /* Left unaligned part */
-    switch (actgPos & 0x3)
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = (ch >> 4) & 0x3;
-        *(out + offset++) = (ch >> 2) & 0x3;
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    case 2:
-        *(out + offset++) = (ch >> 2) & 0x3;
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    case 3:
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    default:
-        break;
-    }
-    /* The unaligned part may write up to 3 bytes even when outLen is smaller. */
-    if (offset >= outLen) {
+    if (outLen == 0) {
         return;
     }
-
-    /* Aligned part */
-    uint32_t lenNeed = (outLen - offset) >> 2;
-    for (uint32_t n = 0; n < lenNeed; n++) {
-        *((uint32_t *)(out + offset)) = actgStretch2bits[*p];
-        offset += 4;
-        p++;
-    }
-    if (offset >= outLen) {
+    if (demandMode && refGeneSquash == nullptr) {
+        const int64_t byteOff = (int64_t)(actgPos >> 2);
+        const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
+        static thread_local std::vector<uint8_t> tmp;
+        tmp.resize((size_t)(lastByte - byteOff + 1));
+        if (!readSquashBytes(byteOff, tmp.size(), tmp.data())) {
+            std::memset(out, 0, outLen);
+            return;
+        }
+        squashStretch2Bits(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
         return;
     }
-
-    /* Right unaligned part */
-    lenNeed = outLen - offset;
-    ch = *p;
-    switch (lenNeed & 0x3)
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        break;
-    case 2:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        *(out + offset++) = (ch >> 4) & 0x3;
-        break;
-    case 3:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        *(out + offset++) = (ch >> 4) & 0x3;
-        *(out + offset++) = (ch >> 2) & 0x3;
-        break;
-    default:
-        break;
-    }
+    squashStretch2Bits(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }

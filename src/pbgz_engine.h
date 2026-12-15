@@ -92,6 +92,10 @@ protected:
 
     virtual int64_t readBlocks(BlockReader* blockReader);
 
+    /* Called on the coder thread once a block has finished or failed (including the
+       actuator-creation failure path).  Used to order file-level decisions by block id. */
+    virtual void coderBlockDone(int64_t /*blockId*/) {}
+
     /* Callback after a block is read and before it is enqueued; no-op by default. */
     virtual void pretrainBlockProc(RoughIOBlock* /*blockPtr*/) {}
 

@@ -24,7 +24,10 @@ struct SeqConsensusOptions {
     int64_t maxWindowBases = 32LL << 20;   /* one window may cover this much */
     int64_t denseWindowBases = 16LL << 10; /* dense-window size once the span exceeds it */
     uint32_t maxWindows = 64;              /* upper bound per block */
-    int minCoverageShift = 3;              /* accept a window when covered >= bases / 2^shift */
+    int minCoverageShift = 3;
+    /* Try the whole span first and fall back to dense windows only when it fails
+       coverage; homogeneous blocks keep their larger context. */
+    bool preferWholeSpan = true;              /* accept a window when covered >= bases / 2^shift */
     uint8_t level = 5;
 };
 

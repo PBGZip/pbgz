@@ -30,7 +30,7 @@
 #include <json/json.h>
 
 #include "bam_columns.h"
-#include "codec_actuator.h"
+#include "alignment_actuator.h"
 #include "reference.h"
 #include "seq_consensus.h"
 
@@ -44,7 +44,7 @@ int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample,
 int32_t buildBamQnameSample(const uint8_t* recordStream, size_t len,
                             RoughIOBlock& sample, uint32_t maxRecords);
 
-class BamCodecActuator : public CodecActuator {
+class BamCodecActuator : public AlignmentCodecActuator {
 public:
     BamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr,
                      Reference* pRef = nullptr);
@@ -53,21 +53,33 @@ public:
     int32_t compress() override;
     int32_t decompress() override;
 
+    /* Number of records whose SEQ is '*' (l_seq == 0). */
+    uint32_t missingSeqCount() const {
+        if (cols == nullptr) {
+            return 0;
+        }
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            if (cols->lSeq[r] == 0) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    uint32_t recordCount() const {
+        return (cols != nullptr) ? cols->nRecords : 0;
+    }
+
     /* True when the block holds a SEQ '*' record; the coder thread then also trials
        the generic binary coder, exactly like SamCodecActuator::usedMissingSeq. */
     bool usedMissingSeq() const {
-        if (cols == nullptr) {
-            return false;
-        }
-        for (uint32_t r = 0; r < cols->nRecords; ++r) {
-            if (cols->lSeq[r] == 0) {
-                return true;
-            }
-        }
-        return false;
+        return missingSeqCount() > 0;
     }
 
 private:
+    friend class BamTagEncoder;
+
     /* Encode one serialised column with the coder picked for fieldIdx and append its meta to streamMeta.
        statFieldIdx attributes auxiliary streams (CIGAR_N, L_SEQ, TAGS_N) to their logical field. */
     int32_t encodeColumn(uint32_t fieldIdx, CoderType fallback, const uint8_t* data, size_t size,
@@ -91,6 +103,13 @@ private:
     /* Aux tags: archive strips the tag sequence into a per-block table and
        codes the values typed (the SAM opt_strip_t layout); fast is raw. */
     int32_t encodeTagsColumn(Json::Value& streamMeta);
+
+    /* One compression field per helper: QNAME/FLAG/RNAME+RNEXT/MAPQ, then the block meta. */
+    int32_t encodeQnameField(Json::Value& streamMeta);
+    int32_t encodeFlagColumn(Json::Value& streamMeta);
+    int32_t encodeRnameNextColumns(Json::Value& streamMeta);
+    int32_t encodeMapqColumn(Json::Value& streamMeta);
+    int32_t finalizeBamBlockMeta(const Json::Value& streamMeta);
 
     /* Archive QNAME: coder_qname fed one name per line. */
     int32_t encodeQnameArchive(const uint8_t* qnameStream, size_t qnameStreamSize,
@@ -143,15 +162,21 @@ private:
     /* N / non-ACGT bases removed from the coded base stream: positions (varint deltas)
        and characters.  Matches the SAM path's exception lists. */
     int32_t encodeSeqExceptions(Json::Value& streamMeta);
+
+    /* encodeSeqColumnRef helpers: finish + exceptions, reference-eligibility scan, the
+       no-reference layout choice/encoder, the reference-diff builder, and record-order merge. */
+    int32_t finishSeqColumn(int32_t rc, Json::Value& streamMeta);
+    bool blockCanUseReference(bool noRef, int64_t refMaxBase) const;
+    int32_t selectNoRefLayout(const std::vector<uint8_t>& codes, CoderType rawCoder);
+    int32_t encodeSeqNoRefRaw(Json::Value& meta);
+    void buildSeqReferenceDiff(bool noRef, int64_t refMaxBase, bool xorPayload, bool codeRaw,
+                               bool splitIns, std::vector<uint8_t>& diff,
+                               std::vector<uint8_t>& diffRaw, std::vector<uint8_t>& insBuf,
+                               std::vector<uint8_t>& refRecord);
+    void mergeSeqDiffInOrder(std::vector<uint8_t>& diff, std::vector<uint8_t>& diffRaw,
+                             const std::vector<uint8_t>& refRecord);
     std::vector<uint32_t> seqExcPos_;
     std::vector<uint8_t> seqExcCh_;
-
-    /* The SEQ match-payload coder picked for this file (SAM's seqMatchCoderFor). */
-    CoderType seqMatchStreamCoder();
-
-    /* Per-block probe over the first few blocks, shared with the SAM actuator's logic. */
-    CoderType chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
-                                  bool fastCandidate, bool& noPack);
 
     /* Build the block's self-consensus windows from the reads themselves. */
     bool buildBamConsensus(std::vector<SeqConsensusWindow>& windows);
@@ -159,18 +184,16 @@ private:
     /* SEQ coded against the block consensus windows, including their squash streams. */
     int32_t encodeSeqConsensus(const std::vector<SeqConsensusWindow>& windows,
                                Json::Value& streamMeta);
-
-    uint32_t pickedFor(uint32_t fieldIdx, CoderType fallback) const;
-
-    /* Whether the loaded FASTA is laid out the way the @SQ list addresses it; cached per actuator. */
-    bool seqReferenceUsable();
+    int32_t finishSeqConsensus(int32_t rc, Json::Value& streamMeta,
+                               Json::ArrayIndex seqStreamStart);
+    int32_t encodeConsensusWindows(const std::vector<SeqConsensusWindow>& windows,
+                                   Json::Value& streamMeta);
+    void countSeqConsensusBases(uint64_t& insBases, uint64_t& alignedBases) const;
+    void buildSeqConsensusDiff(const std::vector<SeqConsensusWindow>& windows, bool splitIns,
+                               std::vector<uint8_t>& matchDiff, std::vector<uint8_t>& rawDiff,
+                               std::vector<uint8_t>& insDiff);
 
     BamColumns* cols;
-    Reference* pRefeGene;
-
-    /* seqReferenceUsable's cached verdict; false until it has been taken. */
-    bool refeUsableChecked = false;
-    bool refeUsableForSeq = false;
 
     /* Per-column payload hashes, concatenated in stream order for the block's
        single aggregate checksum.  The individual hashes are not written to the

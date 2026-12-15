@@ -198,3 +198,4 @@ using FastqDecompressActuator = DecompressActuator<FastqCodecActuator>;
 using SamCompressActuator = CompressActuator<SamCodecActuator>;
 using BamCompressActuator = CompressActuator<BamCodecActuator>;
 using SamDecompressActuator = DecompressActuator<SamCodecActuator>;
+using BamDecompressActuator = DecompressActuator<BamCodecActuator>;

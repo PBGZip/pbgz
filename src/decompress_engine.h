@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -84,7 +85,7 @@ protected:
 
     int64_t readBlocks(BlockReader* blockReader) override;
 
-    /* -b: route decoded SAM blocks through a dedicated SAM->BAM conversion stage. */
+    /* Output conversion stages: SAM->BAM under -b, BAM->SAM for native BAM blocks. */
     virtual int32_t startOutputStage() override;
 
     virtual void drainOutputStage() override;
@@ -112,6 +113,15 @@ private:
     /* SAM->BAM conversion worker: consumes decoded text blocks, emits BAM byte blocks. */
     void bamConvertWorker();
 
+    /* BAM->SAM conversion worker: consumes native BAM record blocks, emits SAM text. */
+    void bamToSamWorker();
+
+    /* Start the BAM->SAM stage on first use (only BAM archives need it). */
+    int32_t ensureBamToSamStage();
+
+    /* Archive source format, from the file header (or the first block as fallback). */
+    bool archiveIsBamArchive();
+
     bool initRefGene(PbgzBlockReader* blockReader);
 
     bool initRefeIndex();
@@ -132,6 +142,12 @@ private:
     /* -b conversion stage: decoded SAM text -> BAM, off the writer thread. */
     std::unique_ptr<BlockingQueueType> bamConvertPool;
     std::vector<std::thread> bamConvertThreads;
+    /* BAM archive -> SAM output conversion stage (created on demand). */
+    std::unique_ptr<BlockingQueueType> bamToSamPool;
+    std::vector<std::thread> bamToSamThreads;
+    std::mutex convertStageMutex;
+    std::atomic<bool> bamToSamStageUp{false};
+    std::atomic<bool> archiveIsBamFallback{false};
     /* File-level POS delta prior, parsed once from the dynamic file meta (hex-encoded
        512-byte weight table); read-only after engine init. */
     AuxPayloadPtr posPriorBlob;

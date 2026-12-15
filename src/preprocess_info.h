@@ -25,8 +25,10 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -293,6 +295,24 @@ struct PreprocessInfo {
     uint32_t qnameInitialBlockId = UINT32_MAX;
     bool qnameConfirmed = true;
 
+    /* No-reference SEQ column layout, decided once per file on the first block that has
+       data: 0 = ASCII (N inline), 1 = 2-bit codes + exception positions, -1 = undecided.
+       The per-block trial cost two extra whole-block coder_fc passes (3x the SAM path's
+       SEQ cost on N-rich blocks) for a ~0.6% size difference.
+       seqNoRefMutex/seqNoRefCv order blocks by id so the lowest-id block that needs the
+       layout decides it; without that worker scheduling could change the file layout. */
+    std::atomic<int32_t> seqNoRefLayout{-1};
+    std::mutex seqNoRefMutex;
+    std::condition_variable seqNoRefCv;
+    std::set<uint32_t> seqNoRefDoneBlocks;
+
+    void markSeqNoRefBlockDone(uint32_t blockId)
+    {
+        std::lock_guard<std::mutex> lock(seqNoRefMutex);
+        seqNoRefDoneBlocks.insert(blockId);
+        seqNoRefCv.notify_all();
+    }
+
     /* Whether the short-read, reference-free SEQ fast path (unpacked order-1 rANS) is
        within 3% of coder_fc on this file: 1 = yes, 0 = no, -1 = not probed yet. */
     std::atomic<int32_t> seqFastEligible;
@@ -377,6 +397,11 @@ struct PreprocessInfo {
         qnameConfirmBlocks = 0;
         qnameInitialBlockId = UINT32_MAX;
         qnameConfirmed = true;
+        {
+            std::lock_guard<std::mutex> lock(seqNoRefMutex);
+            seqNoRefDoneBlocks.clear();
+            seqNoRefLayout.store(-1, std::memory_order_relaxed);
+        }
         seqFastEligible.store(-1, std::memory_order_relaxed);
         seqChosenCoder.store(-1, std::memory_order_relaxed);
         seqProbeFcSize = seqProbeCtxSize = seqProbeAkSize = 0;

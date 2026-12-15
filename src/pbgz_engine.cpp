@@ -363,6 +363,7 @@ int64_t PbgzEngine::readOneBlock(BlockReader* blockReader, BlockType& fileType) 
     }
 
     /* Per-block accumulation (e.g. cross-block pre-training) runs before enqueueing. */
+    PBGZ_PROF_SCOPE(pbgzprof::READ_DISPATCH);
     {
         PBGZ_PROF_SCOPE(pbgzprof::READ_PRETRAIN);
         pretrainBlockProc(blockPtr);
@@ -571,6 +572,7 @@ int32_t PbgzEngine::startWorkTask() {
             }
             if (outBlockPtr == nullptr) {
                 LOG_ERROR("Get free output block failed.");
+                coderBlockDone(inBlockPtr->getBlockId());
                 freeInputPool->push(inBlockPtr);
                 break;
             }
@@ -588,6 +590,7 @@ int32_t PbgzEngine::startWorkTask() {
                 taskFailed.store(true);
                 /* Capture the id before returning the block; push() lets the reader rewrite it. */
                 const int64_t failedBlockId = inBlockPtr->getBlockId();
+                coderBlockDone(failedBlockId);
                 freeInputPool->push(inBlockPtr);
                 outBlockPtr->reset();
                 outBlockPtr->setBlockId(failedBlockId);
@@ -619,6 +622,7 @@ int32_t PbgzEngine::startWorkTask() {
                                                                             : "input stream exhausted");
                 ret = -1;
             }
+            coderBlockDone(inBlockPtr->getBlockId());
             if (ret != 0) {
                 LOG_ERROR("Coder task failed for block(%d)", inBlockPtr->getBlockId());
                 fprintf(stderr, "Warning: block(%ld) process failed.\n", inBlockPtr->getBlockId());

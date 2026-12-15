@@ -118,6 +118,8 @@ protected:
     virtual int32_t actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPtr,
                                  RoughIOBlock* outBlockPtr) override;
 
+    virtual void coderBlockDone(int64_t blockId) override;
+
 
     /* Build the QUAL_PRIOR auxiliary block and record its header offset. The writer
        thread performs the actual write via emitSyncAuxBlock. */

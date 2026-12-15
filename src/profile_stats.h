@@ -89,6 +89,15 @@ enum Cat {
     SEQ_MATCH_BUILD,          /* per-read 2-bit payload build + exception scan */
     SEQ_MATCH_SPLIT,          /* splitSeqMatchStream RLE/whole decision */
     SEQ_MATCH_ENCODE,         /* writeSeqMatchStreams incl. the match coder encode */
+    SEQ_NOREF_TRIAL = 60,     /* no-reference block: ascii-vs-codes coder trial */
+    SEQ_NOREF_ENCODE,         /* no-reference block: the chosen stream encode */
+    QNAME_ANALYZE,            /* QNAME column shape analysis (shared SAM/BAM) */
+    REF_DEMAND,               /* demand-mode reference squash reads (seek+read) */
+    READ_DISPATCH = 68,       /* reader: pretrain + checksum + enqueue (incl. queue back-pressure) */
+    QNAME_BUILD = 93,         /* BAM QNAME: rebuild the SAM-shaped buffer + per-line tabs */
+    QNAME_ENCODE = 94,        /* BAM QNAME: the layout encoder itself */
+    TAG_PARSE = 95,           /* BAM OPTION: per-record aux parse + key maps */
+    TAG_ENCODE = 96,          /* BAM OPTION: per-tag/combined layout builds + coder trials */
 
     FIELD_BASE = 64,
     FIELD_HDR = 90,
@@ -227,6 +236,15 @@ inline const char* catName(int cat)
         case SEQ_MATCH_BUILD:     return "SEQ_match_build";
         case SEQ_MATCH_SPLIT:     return "SEQ_match_split";
         case SEQ_MATCH_ENCODE:    return "SEQ_match_encode";
+        case SEQ_NOREF_TRIAL:     return "SEQ_noref_trial(ascii vs codes)";
+        case SEQ_NOREF_ENCODE:    return "SEQ_noref_encode";
+        case QNAME_ANALYZE:       return "QNAME_analyze(shape)";
+        case REF_DEMAND:          return "REF_demand_read(seek+read)";
+        case READ_DISPATCH:       return "READ_dispatch(pretrain+md5+enqueue)";
+        case QNAME_BUILD:         return "QNAME_build(buffer+tabs)";
+        case QNAME_ENCODE:        return "QNAME_encode(layout)";
+        case TAG_PARSE:           return "TAG_parse(per-record aux)";
+        case TAG_ENCODE:          return "TAG_encode(layouts+trials)";
         case READ_TRIAL_QUAL_EXTRACT: return "TRIAL_qual_extract";
         case READ_TRIAL_QUAL_SELECT:  return "TRIAL_qual_select";
         /* Order must match FCV2_PRESETS in coder_fcv2.h. */

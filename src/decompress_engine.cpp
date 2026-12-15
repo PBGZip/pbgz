@@ -22,6 +22,7 @@
  */
 
 #include <set>
+#include <cstring>
 
 #include "decompress_engine.h"
 #include "pbgz_index.h"   /* SamIndex, used by the index paths below */
@@ -285,6 +286,8 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         }
     }
     const bool needIndex = !(srcType == SAM || srcType == BAM);
+    /* Decoding never packs the reference: BAM/SAM can read the squash on demand. */
+    pRefGene->setDemandMode(!needIndex);
     const bool ok = needIndex ? pRefGene->makeIndex() : pRefGene->makeSquashIndex();
     if (!ok) {
         LOG_ERROR("initialize reference failed");
@@ -338,16 +341,75 @@ int64_t DecompressEngine::readBlocks(BlockReader* blockReader)  {
     }
 }
 
+bool DecompressEngine::archiveIsBamArchive() {
+    const Json::Value& base = baseFileMeta.getMetaData();
+    if (base.isMember("srcFileType")) {
+        const uint32_t v = base["srcFileType"].asUInt();
+        if (v == (uint32_t)BAM) {
+            return true;
+        }
+        if (v == (uint32_t)SAM) {
+            return false;
+        }
+    }
+    const Json::Value& dyn = dynamicFileMeta.getMetaData();
+    if (dyn.isMember("srcFileType")) {
+        const uint32_t v = dyn["srcFileType"].asUInt();
+        if (v == (uint32_t)BAM) {
+            return true;
+        }
+        if (v == (uint32_t)SAM) {
+            return false;
+        }
+    }
+    return archiveIsBamFallback.load(std::memory_order_relaxed);
+}
+
 /*
- * -b conversion stage. The writer thread used to parse every SAM text line and build BAM
- * records itself; with a small -t the conversion budget collapsed to one, so that thread
- * sat at 100% while the coder workers blocked on the output pool. Here the conversion runs
- * on its own thread (mirroring the BAM-read render stage), and the writer only frames the
- * finished records into BGZF.
+ * Output routing.  A native BAM block (BamDecompressActuator or a BAM-archive
+ * binary fallback) is already record bytes: with -b it goes straight to the
+ * BGZF writer; with SAM output it goes through the independent BAM->SAM stage.
+ * SAM text blocks keep their original path (direct when writing SAM, through
+ * the independent SAM->BAM stage when writing BAM).
  */
 void DecompressEngine::dispatchOutputBlock(RoughIOBlock* blockPtr) {
-    if (bamConvertPool != nullptr) {
-        bamConvertPool->push(blockPtr);
+    if (blockPtr == nullptr) {
+        return;
+    }
+    if (blockPtr->getBlockType() == BINARY && blockPtr->getDataLen() > 0 &&
+        !blockPtr->isBamPrebuilt() && blockPtr->getBlockId() != 0 &&
+        archiveIsBamArchive()) {
+        /* BAM structured block that fell back to the generic binary coder:
+           its payload is the raw BAM record stream of that block. */
+        blockPtr->setBamPrebuilt(true);
+    }
+
+    if (parameter.isDecToBam) {
+        if (blockPtr->isBamPrebuilt()) {
+            const uint8_t* buf = blockPtr->getBuffer();
+            const bool isHeader = blockPtr->getDataLen() >= 4 &&
+                                  memcmp(buf, "BAM\1", 4) == 0;
+            if (!isHeader) {
+                outputDataPool->push(blockPtr);
+                return;
+            }
+        }
+        if (bamConvertPool == nullptr) {
+            outputDataPool->push(blockPtr);
+        } else {
+            bamConvertPool->push(blockPtr);
+        }
+        return;
+    }
+
+    if (blockPtr->isBamPrebuilt() && blockPtr->getDataLen() > 0) {
+        if (ensureBamToSamStage() != 0) {
+            LOG_ERROR("Failed to start BAM->SAM conversion stage.");
+            taskFailed.store(true);
+            outputDataPool->push(blockPtr);
+            return;
+        }
+        bamToSamPool->push(blockPtr);
     } else {
         outputDataPool->push(blockPtr);
     }
@@ -368,17 +430,42 @@ int32_t DecompressEngine::startOutputStage() {
     return 0;
 }
 
+int32_t DecompressEngine::ensureBamToSamStage() {
+    if (bamToSamStageUp.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(convertStageMutex);
+    if (bamToSamPool != nullptr) {
+        bamToSamStageUp.store(true, std::memory_order_release);
+        return 0;
+    }
+    bamToSamPool = std::make_unique<BlockingQueueType>();
+    bamToSamPool->setCapility((parameter.threadNum << 1) + 2);
+    bamToSamThreads.emplace_back(&DecompressEngine::bamToSamWorker, this);
+    bamToSamStageUp.store(true, std::memory_order_release);
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] BAM->SAM conversion stage up (1 thread)\n");
+    }
+    return 0;
+}
+
 void DecompressEngine::drainOutputStage() {
-    if (bamConvertPool == nullptr || bamConvertThreads.empty()) {
-        return;
-    }
-    bamConvertPool->push(nullptr);
-    for (auto& t : bamConvertThreads) {
-        if (t.joinable()) {
-            t.join();
+    auto drain = [](std::unique_ptr<BlockingQueueType>& pool, std::vector<std::thread>& threads) {
+        if (pool == nullptr || threads.empty()) {
+            return;
         }
-    }
-    bamConvertThreads.clear();
+        pool->push(nullptr);
+        for (auto& t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        threads.clear();
+        pool.reset();
+    };
+    drain(bamConvertPool, bamConvertThreads);
+    drain(bamToSamPool, bamToSamThreads);
+    bamToSamStageUp.store(false, std::memory_order_release);
 }
 
 void DecompressEngine::bamConvertWorker() {
@@ -439,6 +526,22 @@ void DecompressEngine::bamConvertWorker() {
         }
     }
     flushPending();
+}
+
+void DecompressEngine::bamToSamWorker() {
+    pthread_setname_np(pthread_self(), "bam2sam");
+    BamToSamConverter converter;
+    while (true) {
+        RoughIOBlock* block = bamToSamPool->get();
+        if (block == nullptr) {
+            break;
+        }
+        if (converter.convert(block) != 0) {
+            LOG_ERROR("BAM->SAM conversion failed for block(%ld)", (long)block->getBlockId());
+            taskFailed.store(true);
+        }
+        outputDataPool->push(block);
+    }
 }
 
 int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
@@ -711,17 +814,55 @@ Actuator* DecompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBloc
     }
 
     Actuator* pActuator = nullptr;
-    if (BlockUtil::isFastqBlock(inBlockPtr->getBlockType())) {
+    const BlockType type = inBlockPtr->getBlockType();
+    if (inBlockPtr->getBlockId() == 0) {
+        archiveIsBamFallback.store(type == BAM, std::memory_order_relaxed);
+    }
+    if (BlockUtil::isFastqBlock(type)) {
         pActuator = MemoryUtil::safeNewClass<FastqDecompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
-    } else if (BlockUtil::isSAMBlock(inBlockPtr->getBlockType()) || BlockUtil::isBAMBlock(inBlockPtr->getBlockType())) {
-        pActuator = MemoryUtil::safeNewClass<SamDecompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
-    } else if (inBlockPtr->getBlockType() == BINARY) {
+    } else if (BlockUtil::isSAMBlock(type) || BlockUtil::isBAMBlock(type)) {
+        /* Route strictly by the block's own codec meta: BAM-codec blocks go to
+           BamDecompressActuator, everything else (SAM records and SAM headers) goes to
+           SamDecompressActuator.  The decoded meta is handed over so it is decoded once. */
+        Json::Value blockMeta;
+        {
+            coder_json metaCoder;
+            metaCoder.decoder(inBlockPtr->getMetaBuffer(), (int32_t)inBlockPtr->getMetaLen(),
+                              blockMeta);
+        }
+        if (blockMeta.isMember("bam")) {
+            auto* bam = MemoryUtil::safeNewClass<BamDecompressActuator>(
+                inBlockPtr, outBlockPtr, this, pRefGene);
+            if (bam == nullptr) {
+                return nullptr;
+            }
+            if (bam->initial() != 0) {
+                LOG_ERROR("actuator initial failed");
+                MemoryUtil::safeDeleteClass(bam);
+                return nullptr;
+            }
+            bam->getCodecActuator()->setMeta(std::move(blockMeta));
+            return bam;
+        }
+        auto* sam = MemoryUtil::safeNewClass<SamDecompressActuator>(
+            inBlockPtr, outBlockPtr, this, pRefGene);
+        if (sam == nullptr) {
+            return nullptr;
+        }
+        if (sam->initial() != 0) {
+            LOG_ERROR("actuator initial failed");
+            MemoryUtil::safeDeleteClass(sam);
+            return nullptr;
+        }
+        sam->getCodecActuator()->setMeta(std::move(blockMeta));
+        return sam;
+    } else if (type == BINARY) {
         pActuator = MemoryUtil::safeNewClass<BinaryDecompressActuator>(inBlockPtr, outBlockPtr, this);
     }
 
     if (pActuator == nullptr) {
         /* Don't release blocks here; cleanup is handled uniformly by startWorkTask. */
-        LOG_ERROR("Not support block type: %d, blockId=%ld", inBlockPtr->getBlockType(), inBlockPtr->getBlockId());
+        LOG_ERROR("Not support block type: %d, blockId=%ld", (int)type, inBlockPtr->getBlockId());
         return nullptr;
     }
 

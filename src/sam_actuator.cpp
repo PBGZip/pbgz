@@ -31,7 +31,6 @@
 #include "profile_stats.h"
 #include "sam_field_layout.h"
 #include "sam_field_rules.h"
-#include "bam_actuator.h"
 #include "block_wrapper.h"
 #include "coder/coder_io.h"
 #include "coder/coder_fc.h"
@@ -158,8 +157,7 @@ namespace {
     }
 }
 
-SamCodecActuator::SamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine, Reference* pReferene): CodecActuator(inPtr, outPtr, engine) {
-    pRefeGene = pReferene;
+SamCodecActuator::SamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine, Reference* pReferene): AlignmentCodecActuator(inPtr, outPtr, engine, pReferene) {
     headEndLine = 0;
     idAnalysis.posLength = 0;
     headerSrcLen = 0;
@@ -925,16 +923,6 @@ int32_t SamCodecActuator::compressSamByFields() {
     return 0;
 }
 
-CoderType SamCodecActuator::pickedCoderFor(uint32_t fieldIdx, CoderType fallback) const
-{
-    const PreprocessInfo* preInfo =
-        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
-    if (preInfo != nullptr) {
-        return preInfo->coderFor(fieldIdx, fallback);
-    }
-    return fallback;
-}
-
 /* Where one field of one content line sits: line start, tab positions, 1-based field index, and the two lengths. */
 struct SamFieldRange {
     uint8_t* start = nullptr;
@@ -955,37 +943,6 @@ static SamFieldRange samFieldRange(uint8_t* line, const LineTabs& tabs,
     range.tab = line + currTabPos;
     return range;
 }
-PreprocessInfo* SamCodecActuator::preprocessInfoMut() const
-{
-    return (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfoMut() : nullptr;
-}
-
-/* The coder for the SEQ match stream, decided once per file by the codec pre-selection; coder_bwt_cm is the fallback. */
-CoderType SamCodecActuator::seqMatchCoderFor()
-{
-    const CoderType modeFallback =
-        CoderFactory::fieldCoderForMode(SAM_SEQ, compressMode(), CoderType::BWT_CM);
-    PreprocessInfo* preInfo = preprocessInfoMut();
-    if (preInfo != nullptr) {
-        const int32_t pinned = preInfo->seqMatchCoder.load(std::memory_order_relaxed);
-        if (pinned >= 0) {
-            const CoderType pinnedType = (CoderType)pinned;
-            return CoderFactory::eligibleProfile(pinnedType, compressMode())
-                       ? pinnedType : modeFallback;
-        }
-        /* No reference payload was trialled (a file with no reference): the pre-selection's verdict
-           for the SEQ column itself - coder_fc by default, coder_fc/coder_bwt_cm at -l9 - applies. */
-        const FieldCodecSelection* sel = preInfo->getField(SAM_SEQ);
-        if (sel != nullptr && sel->status == FieldStatus::SELECTED &&
-            CoderFactory::eligibleProfile(sel->selectedCoder, compressMode())) {
-            return sel->selectedCoder;
-        }
-    }
-
-    /* No verdict covers this file; the mode's fast vector or coder_bwt_cm. */
-    return modeFallback;
-}
-
 /* Encode PNEXT's exception stream: (contentIdx, delta) pairs of records that cannot be rebuilt from their mate. */
 uint32_t SamCodecActuator::writePnextExceptions(const std::vector<std::pair<uint32_t, int64_t>>& exc,
                                                   Json::Value& fieldMeta, Json::Value& metaStreams,
@@ -2009,98 +1966,33 @@ int32_t buildSamOptionPlan(uint8_t* buffer, uint32_t dataLen, const std::vector<
     return planned;
 }
 
-int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
-
-    /* Gate the per-tag layout on a usable reference and the two regenerable tags *before* the
-       per-record parse. That parse allocates a string per tag per record; a file with many tags
-       but no MD/NM (e.g. con_sorted.sam) would otherwise pay it and then fall back to the whole
-       column anyway. */
-    if (pRefeGene == nullptr || !referenceUsableForSeq()) {
-        return -1;
-    }
-    {
-        const uint8_t* data = inBlockPtr->getBuffer();
-        const size_t len = (size_t)inBlockPtr->getDataLen();
-        if (!blockHasTagSegment(data, len, "MD:Z:") ||
-            !blockHasTagSegment(data, len, "NM:i:")) {
-            return -1;
+bool SamCodecActuator::encodeOptionTagBlob(const std::vector<uint8_t>& blob,
+                                           std::vector<uint8_t>& bytes,
+                                           Json::Value& coderMeta, uint32_t& dst)
+{
+        const int64_t saved = outBlockPtr->getDataLen();
+        std::shared_ptr<coder_io> io =
+            makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "OPTION tag");
+        std::shared_ptr<coder> c =
+            CoderFactory::makeProfileEncoder(SAM_FIELD_COUNT, compressMode(), io.get(),
+                                             CoderType::BWT_CM, false, /* compressLevel */ 0);
+        /* A byte-stream coder, so feeding the whole blob is correct. */
+        c->encode_line(blob.data(), (uint32_t)blob.size());
+        c->encode_flush();
+        const bool ok = (io->err == coder_io::IO_OK);
+        dst = ok ? (uint32_t)io->data_len : 0;
+        if (ok) {
+            const uint8_t* base = outBlockPtr->getBuffer() + saved;
+            bytes.assign(base, base + dst);
+            coderMeta = io->meta;
         }
-    }
+        outBlockPtr->setDataLen(saved);
+        return ok;
+}
 
-    /* Parse OPTION line by line: see collectOptionTags. */
-    OptionParseState opt;
-    if (collectOptionTags(opt) != 0) {
-        return -1;
-    }
-    fieldSrcLen = opt.srcLen;
-
-    const uint32_t nTag = (uint32_t)opt.tagDict.size();
-
-    /* The block scan above is only a hint; confirm the parsed dictionary really carries MD:Z and
-       NM:i, since the layout's win comes from regenerating them. */
-    int mdId = -1, nmId = -1;
-    for (uint32_t t = 0; t < nTag; ++t) {
-        if (opt.tagDict[t].first == "MD" && opt.tagDict[t].second == "Z") mdId = (int)t;
-        if (opt.tagDict[t].first == "NM" &&
-            (opt.tagDict[t].second == "i" || opt.tagDict[t].second == "I")) nmId = (int)t;
-    }
-    if (mdId < 0 || nmId < 0) {
-        return -1;
-    }
-
-    /* File-level layout plan (see buildSamOptionPlan): built before this block was dispatched,
-       so waiting here costs nothing in normal runs.  Without a plan every tag is trialled. */
-    std::unordered_map<std::string, std::string> layoutPlan;
-    if (pbgzEngine != nullptr) {
-        SamOptionPlan& plan = pbgzEngine->getSamOptionPlan();
-        std::unique_lock<std::mutex> lock(plan.mutex);
-        if (plan.started) {
-            plan.cv.wait(lock, [&plan] { return plan.ready; });
-            layoutPlan = plan.layout;
-        }
-    }
-
-    Json::Value streams(Json::arrayValue);
-    uint32_t totalDst = 0;
-
-    Json::Value tags(Json::arrayValue);
-    for (uint32_t t = 0; t < nTag; ++t) {
-        Json::Value e(Json::arrayValue);
-        e.append(opt.tagDict[t].first);
-        e.append(opt.tagDict[t].second);
-        tags.append(e);
-    }
-
-    /* MD:Z and NM:i are recomputed from the reference + CIGAR + SEQ (as CRAM does), so only the
-       records whose stored value differs from the recomputed one have to carry it. Each derived
-       column is a byte per value (0 = derive, 1 = stored) followed by the exception values. */
-    std::vector<std::vector<uint8_t>> derivedFlags(nTag);
-    std::vector<std::string> derivedExcs(nTag);
-    std::vector<bool> derivedReady(nTag, false);
-    bool usedDerivedEncoding = false;
-    deriveOptionTags(inBlockPtr->getBuffer(), inBlockPtr->getNpos(), (uint32_t)headEndLine,
-                     contentPos, pRefeGene, opt, mdId, nmId, derivedFlags, derivedExcs,
-                     derivedReady);
-
-    /* If most MD/NM values could not be regenerated (an aligner whose MD/NM differ from calmd),
-       the per-tag layout loses its advantage; fall back to the plain column now, before writing
-       anything. */
-    {
-        size_t total = 0, derived = 0;
-        for (uint32_t t = 0; t < nTag; ++t) {
-            if (!derivedReady[t]) continue;
-            total += derivedFlags[t].size();
-            for (uint8_t f : derivedFlags[t]) {
-                if (f == 0) ++derived;
-            }
-        }
-        if (total > 0 && derived * 2 < total) {
-            return -1;
-        }
-    }
-
-    /* Each column is encoded line by line with delimiters and compressed with bwt_cm's line-wise mode. */
-
+int32_t SamCodecActuator::encodeOptionIdStream(const OptionParseState& opt,
+                                               Json::Value& streams, uint32_t& totalDst)
+{
     /* id column: one line per record, ids comma-separated, line terminated by '\n'. */
     {
         std::vector<uint8_t> idStream;
@@ -2138,41 +2030,21 @@ int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value
         totalDst += io->data_len;
     }
 
-    /* Each tag gets its own column. Integer tags (AS/NM/XS/...) are tried as decimal text,
-       raw varint and delta+zigzag varint, and the smallest encoding wins; string tags (MD/XA/
-       SA/...) stay line-oriented. This is the CRAM layout - per-tag series with a per-tag
-       method choice - instead of one mixed value stream. */
-    auto encodeColumn = [&](const std::vector<uint8_t>& blob, std::vector<uint8_t>& bytes,
-                            Json::Value& coderMeta, uint32_t& dst) -> bool {
-        const int64_t saved = outBlockPtr->getDataLen();
-        std::shared_ptr<coder_io> io =
-            makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "OPTION tag");
-        std::shared_ptr<coder> c =
-            CoderFactory::makeProfileEncoder(SAM_FIELD_COUNT, compressMode(), io.get(),
-                                             CoderType::BWT_CM, false, /* compressLevel */ 0);
-        /* A byte-stream coder, so feeding the whole blob is correct. */
-        c->encode_line(blob.data(), (uint32_t)blob.size());
-        c->encode_flush();
-        const bool ok = (io->err == coder_io::IO_OK);
-        dst = ok ? (uint32_t)io->data_len : 0;
-        if (ok) {
-            const uint8_t* base = outBlockPtr->getBuffer() + saved;
-            bytes.assign(base, base + dst);
-            coderMeta = io->meta;
-        }
-        outBlockPtr->setDataLen(saved);
-        return ok;
-    };
+    return 0;
+}
 
-    /* Each tag's layouts are compared by compressing them in full.  The coder emits a
-       whole BWT block only on flush, so a partial encode cannot give a smaller size and
-       any estimate here could change the chosen layout (and the archive size). */
-    for (uint32_t t = 0; t < nTag; ++t) {
+int32_t SamCodecActuator::encodeOptionTagColumn(
+    uint32_t t, const OptionParseState& opt,
+    const std::unordered_map<std::string, std::string>& layoutPlan,
+    const std::vector<uint8_t>& derivedFlags,
+    const std::string& derivedExcs, bool derivedReady,
+    bool& usedDerivedEncoding, Json::Value& streams, uint32_t& totalDst)
+{
         const std::vector<std::string>& vals = opt.tagVals[t];
 
         std::vector<std::pair<const char*, std::vector<uint8_t>>> candidates;
-        buildOptionCandidates(vals, samTagIsInteger(opt.tagDict[t].second), derivedReady[t],
-                              derivedFlags[t], derivedExcs[t], candidates);
+        buildOptionCandidates(vals, samTagIsInteger(opt.tagDict[t].second), derivedReady,
+                              derivedFlags, derivedExcs, candidates);
 
         const char* bestEnc = "text";
         uint32_t bestDst = UINT32_MAX, bestSrc = 0;
@@ -2225,7 +2097,7 @@ int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value
             std::vector<uint8_t> bytes;
             Json::Value coder;
             uint32_t dst = 0;
-            if (!encodeColumn(cand.second, bytes, coder, dst)) {
+            if (!encodeOptionTagBlob(cand.second, bytes, coder, dst)) {
                 continue;
             }
             if (dst < bestDst) {
@@ -2263,6 +2135,92 @@ int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value
         LOG_DEBUG("OPTION tag %s:%s enc=%s raw=%u dst=%u",
                   opt.tagDict[t].first.c_str(), opt.tagDict[t].second.c_str(), bestEnc,
                   (unsigned)bestSrc, (unsigned)bestDst);
+    return 0;
+}
+
+int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
+    if (pRefeGene == nullptr || !referenceUsableForSeq()) {
+        return -1;
+    }
+    {
+        const uint8_t* data = inBlockPtr->getBuffer();
+        const size_t len = (size_t)inBlockPtr->getDataLen();
+        if (!blockHasTagSegment(data, len, "MD:Z:") ||
+            !blockHasTagSegment(data, len, "NM:i:")) {
+            return -1;
+        }
+    }
+
+    OptionParseState opt;
+    if (collectOptionTags(opt) != 0) {
+        return -1;
+    }
+    fieldSrcLen = opt.srcLen;
+    const uint32_t nTag = (uint32_t)opt.tagDict.size();
+
+    int mdId = -1, nmId = -1;
+    for (uint32_t t = 0; t < nTag; ++t) {
+        if (opt.tagDict[t].first == "MD" && opt.tagDict[t].second == "Z") mdId = (int)t;
+        if (opt.tagDict[t].first == "NM" &&
+            (opt.tagDict[t].second == "i" || opt.tagDict[t].second == "I")) nmId = (int)t;
+    }
+    if (mdId < 0 || nmId < 0) {
+        return -1;
+    }
+
+    std::unordered_map<std::string, std::string> layoutPlan;
+    if (pbgzEngine != nullptr) {
+        SamOptionPlan& plan = pbgzEngine->getSamOptionPlan();
+        std::unique_lock<std::mutex> lock(plan.mutex);
+        if (plan.started) {
+            plan.cv.wait(lock, [&plan] { return plan.ready; });
+            layoutPlan = plan.layout;
+        }
+    }
+
+    Json::Value streams(Json::arrayValue);
+    uint32_t totalDst = 0;
+    Json::Value tags(Json::arrayValue);
+    for (uint32_t t = 0; t < nTag; ++t) {
+        Json::Value e(Json::arrayValue);
+        e.append(opt.tagDict[t].first);
+        e.append(opt.tagDict[t].second);
+        tags.append(e);
+    }
+
+    std::vector<std::vector<uint8_t>> derivedFlags(nTag);
+    std::vector<std::string> derivedExcs(nTag);
+    std::vector<bool> derivedReady(nTag, false);
+    bool usedDerivedEncoding = false;
+    deriveOptionTags(inBlockPtr->getBuffer(), inBlockPtr->getNpos(), (uint32_t)headEndLine,
+                     contentPos, pRefeGene, opt, mdId, nmId, derivedFlags, derivedExcs,
+                     derivedReady);
+    /* If most MD/NM values could not be regenerated (an aligner whose MD/NM differ from calmd),
+       the per-tag layout loses its advantage; fall back to the plain column now, before writing
+       anything. */
+    {
+        size_t total = 0, derived = 0;
+        for (uint32_t t = 0; t < nTag; ++t) {
+            if (!derivedReady[t]) continue;
+            total += derivedFlags[t].size();
+            for (uint8_t f : derivedFlags[t]) {
+                if (f == 0) ++derived;
+            }
+        }
+        if (total > 0 && derived * 2 < total) {
+            return -1;
+        }
+    }
+
+    if (encodeOptionIdStream(opt, streams, totalDst) != 0) {
+        return -1;
+    }
+    for (uint32_t t = 0; t < nTag; ++t) {
+        if (encodeOptionTagColumn(t, opt, layoutPlan, derivedFlags[t], derivedExcs[t],
+                                  derivedReady[t], usedDerivedEncoding, streams,
+                                  totalDst) != 0) {
+            return -1;
+        }
     }
 
     fieldMeta["mode"] = "tag_split";
@@ -2275,7 +2233,6 @@ int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value
     LOG_INFO("SAM OPTION tag-split compression completed: %u bytes -> %u bytes, %u tags, ratio = %.2f%%",
         fieldSrcLen, totalDst, nTag, (double)(totalDst * 100) / (double)(fieldSrcLen ? fieldSrcLen : 1));
     if (usedDerivedEncoding && pbgzEngine != nullptr) {
-        /* The decoder regenerates MD/NM from the reference; keep the external reference required. */
         pbgzEngine->markReferenceUsed();
     }
     return (int32_t)totalDst;
@@ -2284,41 +2241,69 @@ int32_t SamCodecActuator::compressOptionField(uint32_t& fieldSrcLen, Json::Value
 /* The OPTION column with tag name/type left out of the stream: a per-block table of tag
    sequences in the meta, plus one index and one line of values per record. Returns false
    (writes nothing) when the data does not suit it. */
-bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrcLen,
-                                           Json::Value& fieldMeta, uint32_t& dstLen)
-{
-    /* A block's tag set is small and constant; the plain layout is for the rest. */
-    const size_t kMaxSequences = 4096;
+class SamOptionStripEncoder {
+public:
+    explicit SamOptionStripEncoder(SamCodecActuator& owner)
+        : owner_(owner), inBlockPtr(owner.inBlockPtr), outBlockPtr(owner.outBlockPtr),
+          contentPos(owner.contentPos), headEndLine(owner.headEndLine) {}
 
+    bool run(uint32_t fieldIdx_, uint32_t& fieldSrcLen, Json::Value& fieldMeta, uint32_t& dstLen) {
+        fieldIdx = fieldIdx_;
+        typedOk = true;
+        if (!parseRecords()) {
+            return false;
+        }
+        Json::Value streams(Json::arrayValue);
+        uint32_t totalDst = 0;
+        bool useTyped = false;
+        if (!encodeStreams(streams, totalDst, useTyped)) {
+            return false;
+        }
+    Json::Value seqJson(Json::arrayValue);
+    for (const std::vector<SeqEntry>& seq : sequences) {
+        Json::Value segJson(Json::arrayValue);
+        for (const SeqEntry& e : seq) {
+            Json::Value one(Json::arrayValue);
+            one.append(e.verbatim ? 1 : 0);
+            one.append(e.name);
+            one.append(e.type);
+            segJson.append(one);
+        }
+        seqJson.append(segJson);
+    }
+
+    fieldMeta["mode"] = useTyped ? "opt_strip_t" : "opt_strip";
+    fieldMeta["seqs"] = seqJson;
+    fieldMeta["streams"] = streams;
+    fieldMeta["srclen"] = srcLen;
+    fieldMeta["dstlen"] = totalDst;
+    fieldMeta["field"] = fieldIdx;
+    fieldSrcLen = srcLen;
+    dstLen = totalDst;
+
+    LOG_INFO("SAM OPTION tag-strip compression: %u bytes -> %u bytes (%zu sequences, %zu records, %s values), ratio = %.2f%%",
+             srcLen, totalDst, sequences.size(), (size_t)(lineNum - headEndLine),
+             useTyped ? "typed" : "text",
+             (double)(totalDst * 100) / (double)(srcLen ? srcLen : 1));
+        return true;
+    }
+
+private:
+    static constexpr size_t kMaxSequences = 4096;
     struct SeqEntry {
-        std::string name;      /* empty when verbatim */
+        std::string name;
         std::string type;
         bool verbatim = false;
     };
-    /* One line's segments as offsets into the block buffer, so a record costs no allocation. */
     struct SegView {
         uint32_t nameOff = 0, nameLen = 0;
         uint32_t typeOff = 0, typeLen = 0;
         uint32_t valueOff = 0, valueLen = 0;
-        uint32_t segOff = 0, segLen = 0;   /* the whole segment, for a verbatim entry */
+        uint32_t segOff = 0, segLen = 0;
         bool verbatim = false;
     };
 
-    std::vector<size_t>& npos = inBlockPtr->getNpos();
-    const uint32_t lineNum = npos.size();
-    uint8_t* buffer = inBlockPtr->getBuffer();
-
-    std::vector<std::vector<SeqEntry>> sequences;
-    std::vector<uint8_t> indexText;
-    std::vector<uint8_t> valueText;
-    /* The same values in a typed, delimiter-free form: varint for i/I, one byte for A,
-       length+bytes for strings. Trialled against valueText per block. */
-    std::vector<uint8_t> valueTyped;
-    bool typedOk = true;
-    std::vector<SegView> segs;
-    uint32_t srcLen = 0;
-
-    auto parseSignedValue = [](const uint8_t* p, uint32_t n, int64_t& out) -> bool {
+    static bool parseSignedValue(const uint8_t* p, uint32_t n, int64_t& out) {
         if (n == 0 || n > 20) return false;
         uint64_t v = 0;
         uint32_t i = 0;
@@ -2330,8 +2315,8 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
         }
         out = neg ? -(int64_t)v : (int64_t)v;
         return true;
-    };
-    auto parseUnsignedValue = [](const uint8_t* p, uint32_t n, uint64_t& out) -> bool {
+    }
+    static bool parseUnsignedValue(const uint8_t* p, uint32_t n, uint64_t& out) {
         if (n == 0 || n > 20) return false;
         uint64_t v = 0;
         for (uint32_t i = 0; i < n; ++i) {
@@ -2340,45 +2325,9 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
         }
         out = v;
         return true;
-    };
+    }
 
-    for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
-        const uint32_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
-        const uint32_t lineEnd = npos[lineIdx] - lineStart;
-        uint8_t* line = buffer + lineStart;
-        if (*line == '@') {
-            continue;
-        }
-        const uint32_t contentIdx = lineIdx - headEndLine;
-
-        /* The same field view compressRegularField feeds: the record's fields 12.. as one column, or a bare newline. */
-        const uint8_t* text = nullptr;
-        uint32_t len = 0;
-        bool hasField = true;
-        if ((uint32_t)fieldIdx > contentPos[contentIdx].size()) {
-            static const uint8_t kNewline = '\n';
-            text = &kNewline;
-            len = 1;
-            hasField = false;
-        } else {
-            const SamFieldRange field = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
-            text = field.start;
-            len = field.lengthWithTab();
-            if (len == 0) {
-                hasField = false;
-                static const uint8_t kNewline = '\n';
-                text = &kNewline;
-                len = 1;
-            }
-        }
-        srcLen += len;
-
-        /* Blocks split at line ends, so the column ends with the record's newline (left implicit here). */
-        if (len == 0 || text[len - 1] != '\n') {
-            return false;
-        }
-        --len;
-
+    void buildSegments(const uint8_t* text, uint32_t len, bool hasField) {
         /* Split the line into tab-separated segments; a present but empty last column is one empty verbatim segment. */
         segs.clear();
         if (len == 0 && hasField) {
@@ -2419,6 +2368,9 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
             }
         }
 
+    }
+
+    int32_t findOrAddSequence(const uint8_t* text) {
         /* Find this line's sequence by comparing segments. */
         int32_t seqIdx = -1;
         for (size_t s = 0; s < sequences.size() && seqIdx < 0; ++s) {
@@ -2467,10 +2419,16 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
             seqIdx = (int32_t)(sequences.size() - 1);
         }
 
+        return seqIdx;
+    }
+
+    void appendIndex(int32_t seqIdx) {
         char idxBuf[16];
         const int idxLen = snprintf(idxBuf, sizeof(idxBuf), "%d\n", (int)seqIdx);
         indexText.insert(indexText.end(), idxBuf, idxBuf + idxLen);
+    }
 
+    void appendValues(const uint8_t* text) {
         /* The values in sequence order, tab-separated, ending with the newline. */
         for (const SegView& v : segs) {
             if (v.verbatim) {
@@ -2521,20 +2479,69 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
         }
     }
 
-    /* Commit: sidx, then whichever value stream is smaller (text or typed). */
-    const uint32_t savedDst = outBlockPtr->getDataLen();
-    Json::Value streams(Json::arrayValue);
-    uint32_t totalDst = 0;
+    bool parseRecords() {
+        std::vector<size_t>& npos = inBlockPtr->getNpos();
+        lineNum = (uint32_t)npos.size();
+        uint8_t* buffer = inBlockPtr->getBuffer();
+    for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
+        const uint32_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
+        const uint32_t lineEnd = npos[lineIdx] - lineStart;
+        uint8_t* line = buffer + lineStart;
+        if (*line == '@') {
+            continue;
+        }
+        const uint32_t contentIdx = lineIdx - headEndLine;
 
-    auto encodeBlob = [&](const std::vector<uint8_t>& blob, const char* name,
-                          std::vector<uint8_t>& outBytes, Json::Value& outCoder) -> uint32_t {
+        /* The same field view compressRegularField feeds: the record's fields 12.. as one column, or a bare newline. */
+        const uint8_t* text = nullptr;
+        uint32_t len = 0;
+        bool hasField = true;
+        if ((uint32_t)fieldIdx > contentPos[contentIdx].size()) {
+            static const uint8_t kNewline = '\n';
+            text = &kNewline;
+            len = 1;
+            hasField = false;
+        } else {
+            const SamFieldRange field = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
+            text = field.start;
+            len = field.lengthWithTab();
+            if (len == 0) {
+                hasField = false;
+                static const uint8_t kNewline = '\n';
+                text = &kNewline;
+                len = 1;
+            }
+        }
+        srcLen += len;
+
+        /* Blocks split at line ends, so the column ends with the record's newline (left implicit here). */
+        if (len == 0 || text[len - 1] != '\n') {
+            return false;
+        }
+        --len;
+
+        {
+            buildSegments(text, len, hasField);
+            const int32_t seqIdx = findOrAddSequence(text);
+            if (seqIdx < 0) {
+                return false;
+            }
+            appendIndex(seqIdx);
+            appendValues(text);
+        }
+    }
+    return true;
+}
+
+    int32_t encodeBlob(const std::vector<uint8_t>& blob, const char* name,
+                       std::vector<uint8_t>& outBytes, Json::Value& outCoder) {
         if (blob.empty()) {
             return 0;
         }
         const int64_t saved = outBlockPtr->getDataLen();
-        std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(),
+        std::shared_ptr<coder_io> io = owner_.makeCoderIo(outBlockPtr->getCurrent(),
                                                    outBlockPtr->getRemain(), name);
-        std::shared_ptr<coder> c = makeFieldEncoder(fieldIdx,
+        std::shared_ptr<coder> c = owner_.makeFieldEncoder(fieldIdx,
                                                     samFieldDefaultCoder(fieldIdx, CoderType::BWT_CM),
                                                     io.get(), true);
         if (c == nullptr) {
@@ -2551,12 +2558,11 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
         outCoder = io->meta;
         outBlockPtr->setDataLen(saved);
         return (uint32_t)io->data_len;
-    };
 
-    /* A whole-blob encoder of an explicit type: the line-mode default cannot be coder_fc, but a
-       typed value blob is decoded whole, so the type the pre-selection picked stays usable. */
-    auto encodeBlobAs = [&](const std::vector<uint8_t>& blob, const char* name, CoderType type,
-                            std::vector<uint8_t>& outBytes, Json::Value& outCoder) -> uint32_t {
+    }
+
+    int32_t encodeBlobAs(const std::vector<uint8_t>& blob, const char* name, CoderType type,
+                         std::vector<uint8_t>& outBytes, Json::Value& outCoder) {
         if (blob.empty()) {
             return 0;
         }
@@ -2565,9 +2571,9 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
             return 0;
         }
         const int64_t saved = outBlockPtr->getDataLen();
-        std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(),
+        std::shared_ptr<coder_io> io = owner_.makeCoderIo(outBlockPtr->getCurrent(),
                                                    outBlockPtr->getRemain(), name);
-        std::shared_ptr<coder> c = makeEncoderOfType(type, io.get(), false, type);
+        std::shared_ptr<coder> c = owner_.makeEncoderOfType(type, io.get(), false, type);
         if (c == nullptr) {
             return 0;
         }
@@ -2582,8 +2588,11 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
         outCoder = io->meta;
         outBlockPtr->setDataLen(saved);
         return (uint32_t)io->data_len;
-    };
 
+    }
+
+    bool encodeStreams(Json::Value& streams, uint32_t& totalDst, bool& useTyped) {
+        const uint32_t savedDst = outBlockPtr->getDataLen();
     std::vector<uint8_t> sidxBytes, textBytes, typedBytes;
     Json::Value sidxCoder, textCoder, typedCoder;
     const uint32_t sidxDst = encodeBlob(indexText, "sidx", sidxBytes, sidxCoder);
@@ -2601,7 +2610,7 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
     }
     /* The typed mode name is two bytes longer per block and the extra meta has to be paid for;
        require a real margin so a block with no meaningful win stays on the text layout. */
-    const bool useTyped = typedOk && typedDst > 0 && (textDst == 0 || typedDst + 8 < textDst);
+    useTyped = typedOk && typedDst > 0 && (textDst == 0 || typedDst + 8 < textDst);
     if ((!indexText.empty() && sidxDst == 0) || (!valueText.empty() && textDst == 0)) {
         outBlockPtr->setDataLen(savedDst);
         return false;
@@ -2636,33 +2645,31 @@ bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrc
     streams.append(valsMeta);
     totalDst += bestDst;
 
-    Json::Value seqJson(Json::arrayValue);
-    for (const std::vector<SeqEntry>& seq : sequences) {
-        Json::Value segJson(Json::arrayValue);
-        for (const SeqEntry& e : seq) {
-            Json::Value one(Json::arrayValue);
-            one.append(e.verbatim ? 1 : 0);
-            one.append(e.name);
-            one.append(e.type);
-            segJson.append(one);
-        }
-        seqJson.append(segJson);
+
+        return true;
     }
 
-    fieldMeta["mode"] = useTyped ? "opt_strip_t" : "opt_strip";
-    fieldMeta["seqs"] = seqJson;
-    fieldMeta["streams"] = streams;
-    fieldMeta["srclen"] = srcLen;
-    fieldMeta["dstlen"] = totalDst;
-    fieldMeta["field"] = fieldIdx;
-    fieldSrcLen = srcLen;
-    dstLen = totalDst;
+    SamCodecActuator& owner_;
+    RoughIOBlock* inBlockPtr;
+    RoughIOBlock* outBlockPtr;
+    std::vector<LineTabs>& contentPos;
+    int64_t headEndLine;
+    uint32_t fieldIdx = 0;
+    std::vector<std::vector<SeqEntry>> sequences;
+    std::vector<uint8_t> indexText;
+    std::vector<uint8_t> valueText;
+    std::vector<uint8_t> valueTyped;
+    bool typedOk = true;
+    std::vector<SegView> segs;
+    uint32_t srcLen = 0;
+    uint32_t lineNum = 0;
+};
 
-    LOG_INFO("SAM OPTION tag-strip compression: %u bytes -> %u bytes (%zu sequences, %zu records, %s values), ratio = %.2f%%",
-             srcLen, totalDst, sequences.size(), (size_t)(lineNum - headEndLine),
-             useTyped ? "typed" : "text",
-             (double)(totalDst * 100) / (double)(srcLen ? srcLen : 1));
-    return true;
+bool SamCodecActuator::compressOptionStrip(uint32_t fieldIdx, uint32_t& fieldSrcLen,
+                                           Json::Value& fieldMeta, uint32_t& dstLen)
+{
+    SamOptionStripEncoder encoder(*this);
+    return encoder.run(fieldIdx, fieldSrcLen, fieldMeta, dstLen);
 }
 
 int32_t SamCodecActuator::compressCigar(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
@@ -3041,107 +3048,6 @@ int32_t SamCodecActuator::writeSeqBaseLengthStream(Json::Value& metaSubs, Json::
    would cost seconds on files that end up keeping coder_fc. */
 static const uint32_t kSeqFastProbeBytes = 4u << 20;   /* 4 MiB */
 
-/* Shared with the BAM actuator (see seq_coder_probe.h). */
-static bool trialSeqCoder(CoderType type, const uint8_t* buf, uint32_t len, uint8_t level,
-                          bool noPack, uint32_t& outSize, uint64_t& outUs)
-{
-    return seqTrialCoder(type, buf, len, level, noPack, outSize, outUs);
-}
-
-static CoderType decideSeqCoder(int64_t fcSize, int64_t ctxSize, int64_t akSize,
-                                uint64_t fileBytes)
-{
-    return seqDecideCoder(fcSize, ctxSize, akSize, fileBytes);
-}
-
-CoderType SamCodecActuator::chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
-                                                bool fastCandidate, uint64_t blockId, bool& noPack)
-{
-    PreprocessInfo* pre = preprocessInfoMut();
-    if (pre == nullptr) {
-        /* Unit paths and any caller without a file-level PreprocessInfo: do the same triage
-           once on this block instead of silently inheriting the pre-selection. */
-        uint32_t fc = 0, ctx = 0, ak = 0;
-        uint64_t fcu = 0, ctxu = 0, aku = 0;
-        const bool okFc = trialSeqCoder(CoderType::FC, buf, len, level, false, fc, fcu);
-        const bool okCtx = trialSeqCoder(CoderType::ARITH_CTX, buf, len, level, false, ctx, ctxu);
-        const bool okAk = trialSeqCoder(CoderType::ARITH_K, buf, len, level, fastCandidate, ak, aku);
-        if (!okAk) {
-            noPack = fastCandidate;
-            return seqMatchCoderFor();
-        }
-        if (!okFc) { fc = ak; }
-        if (!okCtx) { ctx = ak; }
-        const CoderType c = decideSeqCoder(fc, ctx, ak, 0);
-        noPack = fastCandidate && c == CoderType::ARITH_K;
-        return c;
-    }
-    std::lock_guard<std::mutex> lock(pre->seqProbeMutex);
-    int32_t chosen = pre->seqChosenCoder.load(std::memory_order_relaxed);
-    const bool first = (pre->seqProbeSamples == 0);
-    const bool sample = first || (!pre->seqProbeDone &&
-                                  (uint32_t)blockId >= pre->seqProbeNextBlock);
-    if (!sample) {
-        if (chosen < 0) {
-            return seqMatchCoderFor();
-        }
-        noPack = fastCandidate && chosen == (int32_t)CoderType::ARITH_K;
-        return (CoderType)chosen;
-    }
-
-    uint32_t fc = 0, ctx = 0, ak = 0;
-    uint64_t fcu = 0, ctxu = 0, aku = 0;
-    const bool okFc = trialSeqCoder(CoderType::FC, buf, len, level, false, fc, fcu);
-    const bool okCtx = trialSeqCoder(CoderType::ARITH_CTX, buf, len, level, false, ctx, ctxu);
-    const bool okAk = trialSeqCoder(CoderType::ARITH_K, buf, len, level, fastCandidate, ak, aku);
-    if (!okAk) {
-        /* Without the speed tier there is no useful comparison; keep the pre-selection. */
-        chosen = (int32_t)seqMatchCoderFor();
-        pre->seqChosenCoder.store(chosen, std::memory_order_relaxed);
-        pre->seqProbeDone = true;
-        pre->seqProbeSamples = 1;
-        noPack = fastCandidate && chosen == (int32_t)CoderType::ARITH_K;
-        return (CoderType)chosen;
-    }
-    /* A candidate that cannot carry this sample simply does not win it. */
-    if (!okFc) { fc = ak; fcu = aku; }
-    if (!okCtx) { ctx = ak; ctxu = aku; }
-
-    pre->seqProbeFcSize += fc;
-    pre->seqProbeCtxSize += ctx;
-    pre->seqProbeAkSize += ak;
-    pre->seqProbeFcUs += fcu;
-    pre->seqProbeCtxUs += ctxu;
-    pre->seqProbeAkUs += aku;
-    ++pre->seqProbeSamples;
-
-    if (first) {
-        chosen = (int32_t)decideSeqCoder(pre->seqProbeFcSize, pre->seqProbeCtxSize,
-                                        pre->seqProbeAkSize, pre->inputTotalBytes);
-        pre->seqChosenCoder.store(chosen, std::memory_order_relaxed);
-        pre->seqProbeFirstBlock = (uint32_t)blockId;
-        pre->seqProbeNextBlock = (uint32_t)blockId + 8;   /* 0 -> 8 */
-    } else {
-        chosen = (int32_t)decideSeqCoder(pre->seqProbeFcSize, pre->seqProbeCtxSize,
-                                        pre->seqProbeAkSize, pre->inputTotalBytes);
-        pre->seqChosenCoder.store(chosen, std::memory_order_relaxed);
-        if (pre->seqProbeSamples >= 4) {
-            pre->seqProbeDone = true;
-        } else if (pre->seqProbeSamples == 2) {
-            pre->seqProbeNextBlock = pre->seqProbeFirstBlock + 32;  /* 8 -> 32 */
-        } else if (pre->seqProbeSamples == 3) {
-            pre->seqProbeNextBlock = pre->seqProbeFirstBlock + 128; /* 32 -> 128 */
-        }
-    }
-    noPack = fastCandidate && chosen == (int32_t)CoderType::ARITH_K;
-    LOG_INFO("SEQ coder probe: block=%llu samples=%u fc=%lld/%lluus ctx=%lld/%lluus ak=%lld/%lluus -> %s",
-             (unsigned long long)blockId, pre->seqProbeSamples, (long long)pre->seqProbeFcSize,
-             (unsigned long long)pre->seqProbeFcUs, (long long)pre->seqProbeCtxSize,
-             (unsigned long long)pre->seqProbeCtxUs, (long long)pre->seqProbeAkSize,
-             (unsigned long long)pre->seqProbeAkUs, coderTypeToMagic((CoderType)chosen));
-    return (CoderType)chosen;
-}
-
 int32_t SamCodecActuator::writeSeqMatchStreams(const SeqRleSplit& rle, const uint8_t* matchBuffer,
                                                uint32_t matchLen, uint32_t srcLen, coder_io* matchIo,
                                                Json::Value& metaSubs, Json::Value& metaStreams,
@@ -3155,7 +3061,7 @@ int32_t SamCodecActuator::writeSeqMatchStreams(const SeqRleSplit& rle, const uin
            (N/n) in this block: when it is non-zero the stream is not all-ACGT, so coder_arith_k cannot pack it and would only rANS its raw bytes, and coder_fc is kept.
            At the extreme-ratio level (-l9) coder_arith_k is never taken: the pre-selection's verdict (coder_fc/coder_bwt_cm) is used as it stands. */
         const bool fastMode = (compressMode() == PBGZ_MODE_FAST);
-        CoderType payType = (forcedCoder != CoderType::COUNT) ? forcedCoder : seqMatchCoderFor();
+        CoderType payType = (forcedCoder != CoderType::COUNT) ? forcedCoder : seqMatchStreamCoder();
         const bool shortReads = (maxBaseLength > 0 && maxBaseLength <= 512);
         const bool fastCandidate = shortReads && seqPayloadAllAcgt && !seqAnyMappedRecord &&
                                    !seqAnyUsedReference && seqSelfRef == nullptr;
@@ -3314,21 +3220,6 @@ int32_t SamCodecActuator::writeSeqRawSplitStreams(const uint8_t* mat, uint32_t m
     return 0;
 }
 
-bool SamCodecActuator::referenceUsableForSeq()
-{
-    if (pRefeGene == nullptr) {
-        return false;
-    }
-    if (!refeUsableChecked) {
-        refeUsableChecked = true;
-        refeUsableForSeq = referenceLinesUpWithHeader(pRefeGene);
-        if (!refeUsableForSeq) {
-            warnReferenceNotUsableForSeq();
-        }
-    }
-    return refeUsableForSeq;
-}
-
 /* The 2-bit code a SEQ character stands for, or -1 (order matches actgSquash / atcg4). */
 static int atcgIndexOf(uint8_t ch)
 {
@@ -3341,7 +3232,8 @@ static int atcgIndexOf(uint8_t ch)
     }
 }
 
-bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& out)
+bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool preferWholeSpan,
+                                                    BlockConsensus& out)
 {
     /* Shared with the BAM path: a wide block may carry several disjoint dense windows,
        so the l8 100k-read blocks do not lose the consensus their l5 halves had. */
@@ -3351,6 +3243,7 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
     opt.maxWindows = 64;
     opt.minCoverageShift = 3;
     opt.level = engineCompressLevel();
+    opt.preferWholeSpan = preferWholeSpan;
     SeqConsensusBuilder builder(opt);
 
     std::vector<size_t>& npos = inBlockPtr->getNpos();
@@ -3456,6 +3349,13 @@ bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& ou
     return !out.windows.empty();
 }
 
+bool SamCodecActuator::buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& out) {
+    if (buildBlockConsensusAttempt(fieldIdx, true, out)) {
+        return true;
+    }
+    return buildBlockConsensusAttempt(fieldIdx, false, out);
+}
+
 int32_t SamCodecActuator::compressBaseSelfRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta)
 {
     BlockConsensus cons;
@@ -3474,214 +3374,19 @@ int32_t SamCodecActuator::compressBaseSelfRef(uint32_t fieldIdx, uint32_t& field
     return ret;
 }
 
-int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
-    /* The reference this block codes against: the file's reference, a block-built consensus
-       (seqSelfRef), or none at all (compressBaseWithoutRef) - with none every record stores its own
-       bases, and the "streams" layout still applies unchanged. */
-    Reference* fileRef = seqNoReference ? nullptr : pRefeGene;
-    seqStarNeedsLength = false;
-    /* Every payload byte this block emits is ASCII ACGT (raw-base records are sanitized
-       and their non-ACGT characters travel in the exception streams). */
-    seqPayloadAllAcgt = true;
-    seqAnyUsedReference = false;
-    seqAnyMappedRecord = false;
-    seqUsedFastCoder = false;
-
-    std::vector<size_t>& npos = inBlockPtr->getNpos();
-    uint32_t lineNum = npos.size();
-    uint8_t* buffer = inBlockPtr->getBuffer();
-
-    /* SEQ characters the 2-bit path cannot carry, one accumulator per character (see SeqExceptionClass); positions are delta-coded. */
-    std::vector<SeqExceptionClass> excClasses(256);
-    std::vector<uint8_t> excPresent;
-    /* 'N' positions split by payload kind: under the raw layout the payload already holds the
-       byte, so its positions are only needed when the fast coder sanitizes the payload. */
-    std::vector<uint32_t> nPosRaw;
-    std::vector<uint32_t> nPosNonRaw;
-    nPosRaw.reserve((size_t)baseNCount + 16);
-    nPosNonRaw.reserve((size_t)baseNCount + 16);
-    excClasses[(uint8_t)'N'].keepForms = true;
-    excClasses[(uint8_t)'N'].abs.reserve((size_t)baseNCount + 16);
-    excClasses[(uint8_t)'N'].varint.reserve((size_t)baseNCount + 16);
-
-    // Initialize mapping buffers similar to FastqActuator
-    const uint32_t baseMaxLength = inBlockPtr->getMaxLineLen() + 4;
-    const uint32_t lsquash = (baseMaxLength >> 2) + !!(baseMaxLength & 0x3);
-
-    uint32_t baseMappedLength = (baseMaxLength << 1);
-
-    std::unique_ptr<uint8_t[]> basePairBuffer = std::make_unique<uint8_t[]>(baseMaxLength);
-    baseSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(lsquash);
-    std::unique_ptr<uint8_t[]> baseMappedBuffer = std::make_unique<uint8_t[]>(baseMappedLength);
-    /* The N positions are collected into nposVarint below, which needs no upfront
-       allocation of the (up to 4x larger) absolute-offset array. */
-    /* Scratch for the reference 2-bit sequence in the CIGAR M/=/X rebuild; getStretch2Bits1Char can overshoot by 3 bytes. */
-    std::unique_ptr<uint8_t[]> ref2bitBuf = std::make_unique<uint8_t[]>(baseMaxLength + 8);
-    /* Empty op list for reads with a `*` CIGAR (no operations). */
-    static const std::vector<CigarOp> emptyCigarOps;
-
-    // Create metadata structure
-    Json::Value metaSubs;
-    Json::Value metaStreams;
-    uint32_t totalSrcLen = 0;
-    uint32_t totalDstLen = 0;
-
-    // Second pass: compress with reference
-    std::shared_ptr<coder_io> matchIo = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "SEQ match");
-    /* The SEQ match stream (per-base 2-bit: M/=/X XOR the reference, I/S raw). Accumulated whole-block, then encoded once. */
-    std::unique_ptr<uint8_t[]> matchBuffer = std::make_unique<uint8_t[]>(inBlockPtr->getDataLen() + 1);
-    uint32_t matchLen = 0;
-    /* The layout-2 halves: reference-coded payloads, and the records' own characters. They are
-       only written when the block used the reference for something and both halves are present. */
-    std::vector<uint8_t> splitMatchBuf;
-    std::vector<uint8_t> splitRawBuf;
-    /* The split layout: aligned M/=/X bytes in matBuf, inserted/soft-clipped (and raw) in insBuf.
-       The verdict is file-level (PreprocessInfo::seqSplitMode), so a block only pays for the
-       layout the file selected. */
-    PreprocessInfo* splitInfo = preprocessInfoMut();
-    const bool splitLayout = (splitInfo != nullptr) &&
-                             (splitInfo->seqSplitMode.load(std::memory_order_relaxed) == 1);
-    std::vector<uint8_t> matBuf;
-    std::vector<uint8_t> insBuf;
-    if (splitLayout) {
-        matBuf.reserve((size_t)inBlockPtr->getDataLen() / 2 + 1024);
-        insBuf.reserve((size_t)inBlockPtr->getDataLen() / 2 + 1024);
-    }
-    int64_t srcLen = 0;
-    uint32_t totalBaseLength = 0;
-
-    const auto seqBuildT0 = pbgzprof::nowOrZero();
-    for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
-        uint32_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
-        uint32_t lineEnd = npos[lineIdx] - lineStart;
-
-        uint8_t* line = buffer + lineStart;
-        // Skip header lines (starting with @)
-        if (*line == '@') {
-            continue;
-        }
-
-        uint32_t contentIdx = lineIdx - headEndLine;
-        const SamFieldRange seq = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
-        uint8_t* seqStart = seq.start;
-        uint32_t seqLength = seq.lengthWithoutTab();
-
-        if (seqLength == 0)  {
-            continue;
-        }
-
-        if (baseLengthBuffer && baseLengthBuffer[contentIdx] == 0) {
-            baseLengthBuffer[contentIdx] = seqLength;
-            unmapedReadLength.push_back(std::make_pair(contentIdx, seqLength));
-        }
-
-        if (baseLengthBuffer && baseLengthBuffer[contentIdx] != seqLength) {
-            LOG_WARNING("Warnning: sequece length(%u) not match cigar(%u)", seqLength, baseLengthBuffer[contentIdx]);
-            /* Only a missing SEQ ('*') gets here; the decoder cannot derive its length from
-               the CIGAR, so it travels in the baselen stream like an unmapped read. */
-            unmapedReadLength.push_back(std::make_pair(contentIdx, seqLength));
-            seqStarNeedsLength = true;
-            baseLengthBuffer[contentIdx] = seqLength;
-        }
-
-        // Get mapping information from SAM fields
-        uint16_t chrId = mappedChr.find(lineIdx) == mappedChr.end() ? 0xFFFF : mappedChr[lineIdx];
-        uint64_t startPos = mappedPos.find(lineIdx) == mappedPos.end() ? 0 : mappedPos[lineIdx];
-        // Extract FLAG field to determine strand
-        uint16_t flag = mappedFlag.find(lineIdx) == mappedFlag.end() ? 4 : mappedFlag[lineIdx];
-
-        /* CIGAR-segment reference rebuild: M/=/X are 2-bit XOR against the reference, I/S stored directly, D/N only advance. */
-        static const std::vector<CigarOp> emptyCigarOps;
-        /* The reference span this record's CIGAR consumes, from the parse the caller did. */
-        const auto crlIt = cigarReadLen.find(lineIdx);
-        const uint32_t refConsumed = (crlIt != cigarReadLen.end()) ? crlIt->second : 0;
-        const std::vector<CigarOp>& ops =
-            (contentIdx < cigarOpList.size()) ? cigarOpList[contentIdx] : emptyCigarOps;
-
-        /* Which reference this record is walked against: one of the block consensus
-           windows when in play, otherwise the file's reference. */
-        const SeqConsensusWindow* cw = nullptr;
-        if (seqSelfRef != nullptr && !seqSelfRef->windows.empty()) {
-            int64_t relPos = 0;
-            const int wi = seqConsensusWindowForRecord(seqSelfRef->windows, chrId, flag, startPos,
-                                                       refConsumed, relPos);
-            cw = &seqSelfRef->windows[wi >= 0 ? (size_t)wi : 0];
-        }
-        const SeqRecordPayload payload =
-            (cw != nullptr)
-                ? buildSeqSquashRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart,
-                                              seqLength, cw->squash.data(), cw->windowStart,
-                                              cw->windowBases, baseMappedBuffer.get(),
-                                              ref2bitBuf.get())
-                : buildSeqRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart, seqLength,
-                                        fileRef, baseMappedBuffer.get(), ref2bitBuf.get());
-        const uint32_t outLen = payload.length;
-        const bool rawBases = payload.rawBases;
-        if (outLen > 0 && !rawBases) {
-            /* 2-bit codes (reference XOR / actgEncode fallback), not ASCII bases. */
-            seqPayloadAllAcgt = false;
-        }
-        if (payload.usedReference) {
-            seqAnyUsedReference = true;
-        }
-        if (!(flag & 0x04)) {
-            seqAnyMappedRecord = true;
-        }
-        /* A consensus is not a file reference and carries no match statistics to update. */
-        if (payload.usedReference && seqSelfRef == nullptr && fileRef != nullptr) {
-            if (pbgzEngine != nullptr) {
-                pbgzEngine->markReferenceUsed();
-            }
-            fileRef->updateMatchedGene((uint64_t)payload.refPos,
-                (crlIt != cigarReadLen.end()) ? crlIt->second : seqLength);
-        }
-        /* Characters the payload cannot carry are recorded, one list per character (see SeqExceptionClass). */
-        for (uint32_t n = 0; n < seqLength; n++) {
-            const uint8_t ch = seqStart[n];
-            if (ch == (uint8_t)'N') {
-                /* A raw payload carries 'N' as-is; a 2-bit payload does not. */
-                (rawBases ? nPosRaw : nPosNonRaw).push_back(totalBaseLength + n);
-            } else if (!(ch == 'A' || ch == 'C' || ch == 'G' || ch == 'T')) {
-                addSeqException(excClasses, excPresent, ch, totalBaseLength + n);
-            }
-        }
-        totalBaseLength += seqLength;
-
-        // Encode the mapped data
-        if (outLen > 0) {
-            /* Accumulate instead of encoding line-by-line: the coder is picked by
-               the total length after the loop (coder_fc is block-only). */
-            /* The legacy buffer is always built: a split-enabled file still has blocks with no
-               I/S bytes (or no aligned bytes), and those fall back to the legacy layout. */
-            if (!appendSeqMatch(matchBuffer.get(), matchLen, inBlockPtr->getDataLen(),
-                                payload.bytes, payload.length)) {
-                LOG_ERROR("SEQ match buffer overflow in block %llu: %u + %u > %u",
-                          inBlockPtr->getBlockId(), matchLen, seqLength, inBlockPtr->getDataLen());
-                return -1;
-            }
-            if (!splitLayout && !payload.rawBases) {
-                splitMatchBuf.insert(splitMatchBuf.end(), payload.bytes,
-                                     payload.bytes + payload.length);
-            }
-            if (!splitLayout && payload.rawBases) {
-                splitRawBuf.insert(splitRawBuf.end(), payload.bytes,
-                                   payload.bytes + payload.length);
-            }
-            if (splitLayout) {
-                partitionSeqPayload(ops, payload.bytes, payload.length, payload.usedReference,
-                                    matBuf, insBuf);
-            }
-            srcLen += seqLength;
-        }
-    }
-    pbgzprof::addSince(pbgzprof::SEQ_MATCH_BUILD, seqBuildT0);
-
+int32_t SamCodecActuator::encodeSeqMatchBlock(
+    Json::Value& fieldMeta, Json::Value& metaSubs, Json::Value& metaStreams,
+    uint32_t& totalSrcLen, uint32_t& totalDstLen, int64_t srcLen, bool splitLayout,
+    const std::vector<uint8_t>& splitMatchBuf, const std::vector<uint8_t>& splitRawBuf,
+    const std::vector<uint8_t>& matBuf, const std::vector<uint8_t>& insBuf,
+    uint8_t* matchBuffer, uint32_t matchLen, coder_io* matchIo)
+{
     const auto seqEncT0 = pbgzprof::nowOrZero();
     if (splitLayout && !matBuf.empty() && !insBuf.empty()) {
         /* Both halves present: write the aligned M/=/X stream as "m" (with the usual RLE) and the
            inserted/soft-clipped stream as "ins". */
         if (writeSeqSplitStreams(matBuf.data(), (uint32_t)matBuf.size(), insBuf.data(),
-                                 (uint32_t)insBuf.size(), srcLen, matchIo.get(), metaSubs,
+                                 (uint32_t)insBuf.size(), srcLen, matchIo, metaSubs,
                                  metaStreams, totalDstLen) != 0) {
             return -1;
         }
@@ -3690,7 +3395,7 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
     } else {
         /* RLE preprocessing: split the match stream into "m" (varint zero-run lengths) and "mval" (non-zero values), applied only when at least 98% zeros. */
         const auto seqSplitT0 = pbgzprof::nowOrZero();
-        SeqRleSplit rle = splitSeqMatchStream(matchBuffer.get(), matchLen);
+        SeqRleSplit rle = splitSeqMatchStream(matchBuffer, matchLen);
         pbgzprof::addSince(pbgzprof::SEQ_MATCH_SPLIT, seqSplitT0);
 
         /* The legacy stream mixes 2-bit mismatch codes with the ASCII bases of records that could
@@ -3705,7 +3410,7 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
             (baseNCount != 0 || engineCompressLevel() >= 9);
         const uint32_t splitDstBefore = outBlockPtr->getDataLen();
         const Json::Value::ArrayIndex splitStreamsBefore = metaStreams.size();
-        if (writeSeqMatchStreams(rle, matchBuffer.get(), matchLen, srcLen, matchIo.get(), metaSubs,
+        if (writeSeqMatchStreams(rle, matchBuffer, matchLen, srcLen, matchIo, metaSubs,
                                  metaStreams, totalDstLen) != 0) {
             return -1;
         }
@@ -3772,37 +3477,13 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
         totalSrcLen += srcLen;
     }
     pbgzprof::addSince(pbgzprof::SEQ_MATCH_ENCODE, seqEncT0);
+    return 0;
+}
 
-
-    /* 'N' from a raw payload is carried by the payload itself (as before); only when the fast
-       coder sanitized it does the position have to travel in the exception stream. */
-    if (seqUsedFastCoder) {
-        size_t a = 0;
-        size_t b = 0;
-        while (a < nPosRaw.size() || b < nPosNonRaw.size()) {
-            uint32_t pos;
-            if (b >= nPosNonRaw.size() || (a < nPosRaw.size() && nPosRaw[a] <= nPosNonRaw[b])) {
-                pos = nPosRaw[a++];
-            } else {
-                pos = nPosNonRaw[b++];
-            }
-            addSeqException(excClasses, excPresent, (uint8_t)'N', pos);
-        }
-    } else {
-        for (size_t i = 0; i < nPosNonRaw.size(); ++i) {
-            addSeqException(excClasses, excPresent, (uint8_t)'N', nPosNonRaw[i]);
-        }
-    }
-
-    /* SEQ exception sub-streams: one per character present, in ascending character order (see writeSeqExceptionStreams). */
-    if (writeSeqExceptionStreams(excClasses, excPresent, metaStreams, totalSrcLen, totalDstLen) != 0) {
-        return -1;
-    }
-
-    if (writeSeqBaseLengthStream(metaSubs, metaStreams, totalSrcLen, totalDstLen) != 0) {
-        return -1;
-    }
-
+int32_t SamCodecActuator::writeSeqSelfReferenceStreams(Json::Value& fieldMeta,
+                                                        Json::Value& metaStreams,
+                                                        uint32_t& totalDstLen)
+{
     /* The block's own consensus windows, appended last: one squash stream per window. */
     if (seqSelfRef != nullptr && !seqSelfRef->windows.empty()) {
         Json::Value starts(Json::arrayValue);
@@ -3839,6 +3520,213 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
         fieldMeta["selfref_wbases"] = bases[0];
     }
 
+
+    return 0;
+}
+
+int32_t SamCodecActuator::finishSeqReferenceStreams(
+    Json::Value& fieldMeta, Json::Value& metaSubs, Json::Value& metaStreams,
+    std::vector<SeqExceptionClass>& excClasses, std::vector<uint8_t>& excPresent,
+    const std::vector<uint32_t>& nPosRaw, const std::vector<uint32_t>& nPosNonRaw,
+    uint32_t& totalSrcLen, uint32_t& totalDstLen)
+{
+    (void)fieldMeta;
+    /* 'N' from a raw payload is carried by the payload itself (as before); only when the fast
+       coder sanitized it does the position have to travel in the exception stream. */
+    if (seqUsedFastCoder) {
+        size_t a = 0;
+        size_t b = 0;
+        while (a < nPosRaw.size() || b < nPosNonRaw.size()) {
+            uint32_t pos;
+            if (b >= nPosNonRaw.size() || (a < nPosRaw.size() && nPosRaw[a] <= nPosNonRaw[b])) {
+                pos = nPosRaw[a++];
+            } else {
+                pos = nPosNonRaw[b++];
+            }
+            addSeqException(excClasses, excPresent, (uint8_t)'N', pos);
+        }
+    } else {
+        for (size_t i = 0; i < nPosNonRaw.size(); ++i) {
+            addSeqException(excClasses, excPresent, (uint8_t)'N', nPosNonRaw[i]);
+        }
+    }
+
+    /* SEQ exception sub-streams: one per character present, in ascending character order (see writeSeqExceptionStreams). */
+    if (writeSeqExceptionStreams(excClasses, excPresent, metaStreams, totalSrcLen, totalDstLen) != 0) {
+        return -1;
+    }
+
+    if (writeSeqBaseLengthStream(metaSubs, metaStreams, totalSrcLen, totalDstLen) != 0) {
+        return -1;
+    }
+
+
+    return 0;
+}
+
+int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
+    Reference* fileRef = seqNoReference ? nullptr : pRefeGene;
+    seqStarNeedsLength = false;
+    seqPayloadAllAcgt = true;
+    seqAnyUsedReference = false;
+    seqAnyMappedRecord = false;
+    seqUsedFastCoder = false;
+
+    std::vector<size_t>& npos = inBlockPtr->getNpos();
+    uint32_t lineNum = npos.size();
+    uint8_t* buffer = inBlockPtr->getBuffer();
+
+    std::vector<SeqExceptionClass> excClasses(256);
+    std::vector<uint8_t> excPresent;
+    std::vector<uint32_t> nPosRaw;
+    std::vector<uint32_t> nPosNonRaw;
+    nPosRaw.reserve((size_t)baseNCount + 16);
+    nPosNonRaw.reserve((size_t)baseNCount + 16);
+    excClasses[(uint8_t)'N'].keepForms = true;
+    excClasses[(uint8_t)'N'].abs.reserve((size_t)baseNCount + 16);
+    excClasses[(uint8_t)'N'].varint.reserve((size_t)baseNCount + 16);
+
+    const uint32_t baseMaxLength = inBlockPtr->getMaxLineLen() + 4;
+    const uint32_t lsquash = (baseMaxLength >> 2) + !!(baseMaxLength & 0x3);
+    uint32_t baseMappedLength = (baseMaxLength << 1);
+    std::unique_ptr<uint8_t[]> basePairBuffer = std::make_unique<uint8_t[]>(baseMaxLength);
+    baseSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(lsquash);
+    std::unique_ptr<uint8_t[]> baseMappedBuffer = std::make_unique<uint8_t[]>(baseMappedLength);
+    std::unique_ptr<uint8_t[]> ref2bitBuf = std::make_unique<uint8_t[]>(baseMaxLength + 8);
+    static const std::vector<CigarOp> emptyCigarOps;
+
+    Json::Value metaSubs;
+    Json::Value metaStreams;
+    uint32_t totalSrcLen = 0;
+    uint32_t totalDstLen = 0;
+
+    std::shared_ptr<coder_io> matchIo = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "SEQ match");
+    std::unique_ptr<uint8_t[]> matchBuffer = std::make_unique<uint8_t[]>(inBlockPtr->getDataLen() + 1);
+    uint32_t matchLen = 0;
+    std::vector<uint8_t> splitMatchBuf;
+    std::vector<uint8_t> splitRawBuf;
+    PreprocessInfo* splitInfo = preprocessInfoMut();
+    const bool splitLayout = (splitInfo != nullptr) &&
+                             (splitInfo->seqSplitMode.load(std::memory_order_relaxed) == 1);
+    std::vector<uint8_t> matBuf;
+    std::vector<uint8_t> insBuf;
+    if (splitLayout) {
+        matBuf.reserve((size_t)inBlockPtr->getDataLen() / 2 + 1024);
+        insBuf.reserve((size_t)inBlockPtr->getDataLen() / 2 + 1024);
+    }
+    int64_t srcLen = 0;
+    uint32_t totalBaseLength = 0;
+
+    const auto seqBuildT0 = pbgzprof::nowOrZero();
+    for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
+        uint32_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
+        uint32_t lineEnd = npos[lineIdx] - lineStart;
+        uint8_t* line = buffer + lineStart;
+        if (*line == '@') {
+            continue;
+        }
+        uint32_t contentIdx = lineIdx - headEndLine;
+        const SamFieldRange seq = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
+        uint8_t* seqStart = seq.start;
+        uint32_t seqLength = seq.lengthWithoutTab();
+        if (seqLength == 0) {
+            continue;
+        }
+        if (baseLengthBuffer && baseLengthBuffer[contentIdx] == 0) {
+            baseLengthBuffer[contentIdx] = seqLength;
+            unmapedReadLength.push_back(std::make_pair(contentIdx, seqLength));
+        }
+        if (baseLengthBuffer && baseLengthBuffer[contentIdx] != seqLength) {
+            LOG_WARNING("Warnning: sequece length(%u) not match cigar(%u)", seqLength, baseLengthBuffer[contentIdx]);
+            unmapedReadLength.push_back(std::make_pair(contentIdx, seqLength));
+            seqStarNeedsLength = true;
+            baseLengthBuffer[contentIdx] = seqLength;
+        }
+        uint16_t chrId = mappedChr.find(lineIdx) == mappedChr.end() ? 0xFFFF : mappedChr[lineIdx];
+        uint64_t startPos = mappedPos.find(lineIdx) == mappedPos.end() ? 0 : mappedPos[lineIdx];
+        uint16_t flag = mappedFlag.find(lineIdx) == mappedFlag.end() ? 4 : mappedFlag[lineIdx];
+        const auto crlIt = cigarReadLen.find(lineIdx);
+        const uint32_t refConsumed = (crlIt != cigarReadLen.end()) ? crlIt->second : 0;
+        const std::vector<CigarOp>& ops =
+            (contentIdx < cigarOpList.size()) ? cigarOpList[contentIdx] : emptyCigarOps;
+        const SeqConsensusWindow* cw = nullptr;
+        if (seqSelfRef != nullptr && !seqSelfRef->windows.empty()) {
+            int64_t relPos = 0;
+            const int wi = seqConsensusWindowForRecord(seqSelfRef->windows, chrId, flag, startPos,
+                                                       refConsumed, relPos);
+            cw = &seqSelfRef->windows[wi >= 0 ? (size_t)wi : 0];
+        }
+        const SeqRecordPayload payload =
+            (cw != nullptr)
+                ? buildSeqSquashRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart,
+                                              seqLength, cw->squash.data(), cw->windowStart,
+                                              cw->windowBases, baseMappedBuffer.get(),
+                                              ref2bitBuf.get())
+                : buildSeqRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart, seqLength,
+                                        fileRef, baseMappedBuffer.get(), ref2bitBuf.get());
+        const uint32_t outLen = payload.length;
+        const bool rawBases = payload.rawBases;
+        if (outLen > 0 && !rawBases) {
+            seqPayloadAllAcgt = false;
+        }
+        if (payload.usedReference) {
+            seqAnyUsedReference = true;
+        }
+        if (!(flag & 0x04)) {
+            seqAnyMappedRecord = true;
+        }
+        if (payload.usedReference && seqSelfRef == nullptr && fileRef != nullptr) {
+            if (pbgzEngine != nullptr) {
+                pbgzEngine->markReferenceUsed();
+            }
+            fileRef->updateMatchedGene((uint64_t)payload.refPos,
+                (crlIt != cigarReadLen.end()) ? crlIt->second : seqLength);
+        }
+        for (uint32_t n = 0; n < seqLength; n++) {
+            const uint8_t ch = seqStart[n];
+            if (ch == (uint8_t)'N') {
+                (rawBases ? nPosRaw : nPosNonRaw).push_back(totalBaseLength + n);
+            } else if (!(ch == 'A' || ch == 'C' || ch == 'G' || ch == 'T')) {
+                addSeqException(excClasses, excPresent, ch, totalBaseLength + n);
+            }
+        }
+        totalBaseLength += seqLength;
+        if (outLen > 0) {
+            if (!appendSeqMatch(matchBuffer.get(), matchLen, inBlockPtr->getDataLen(),
+                                payload.bytes, payload.length)) {
+                LOG_ERROR("SEQ match buffer overflow in block %llu: %u + %u > %u",
+                          inBlockPtr->getBlockId(), matchLen, seqLength, inBlockPtr->getDataLen());
+                return -1;
+            }
+            if (!splitLayout && !payload.rawBases) {
+                splitMatchBuf.insert(splitMatchBuf.end(), payload.bytes,
+                                     payload.bytes + payload.length);
+            }
+            if (!splitLayout && payload.rawBases) {
+                splitRawBuf.insert(splitRawBuf.end(), payload.bytes,
+                                   payload.bytes + payload.length);
+            }
+            if (splitLayout) {
+                partitionSeqPayload(ops, payload.bytes, payload.length, payload.usedReference,
+                                    matBuf, insBuf);
+            }
+            srcLen += seqLength;
+        }
+    }
+    pbgzprof::addSince(pbgzprof::SEQ_MATCH_BUILD, seqBuildT0);
+
+    if (encodeSeqMatchBlock(fieldMeta, metaSubs, metaStreams, totalSrcLen, totalDstLen,
+                            srcLen, splitLayout, splitMatchBuf, splitRawBuf, matBuf, insBuf,
+                            matchBuffer.get(), matchLen, matchIo.get()) != 0) {
+        return -1;
+    }
+    if (finishSeqReferenceStreams(fieldMeta, metaSubs, metaStreams, excClasses, excPresent,
+                                  nPosRaw, nPosNonRaw, totalSrcLen, totalDstLen) != 0) {
+        return -1;
+    }
+    if (writeSeqSelfReferenceStreams(fieldMeta, metaStreams, totalDstLen) != 0) {
+        return -1;
+    }
     // Set metadata
     /* Count of the 'N' stream, for older archives. */
     fieldMeta["ncount"] = (Json::Value::UInt)excClasses[(uint8_t)'N'].count;
@@ -3861,8 +3749,6 @@ int32_t SamCodecActuator::compressBaseWithRef(uint32_t fieldIdx, uint32_t& field
     /* fieldSrcLen is corrected to the match stream's source length only; meta's totalsrclen keeps the auxiliary streams. */
     fieldSrcLen = (uint32_t)srcLen;
 
-    LOG_INFO("SAM base field compression completed: %u bytes -> %u bytes, compress ratio = %.2f%%",
-        totalSrcLen, totalDstLen, (double)(totalDstLen * 100)/(double)totalSrcLen);
 
     return totalDstLen;
 }
@@ -4250,8 +4136,12 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
 }
 
 void SamCodecActuator::initMetaInfo() {
-    coder_json metaCoder;
-    metaCoder.decoder(inBlockPtr->getMetaBuffer(), inBlockPtr->getMetaLen(), meta);
+    /* The decompression dispatcher may already have decoded the meta to choose
+       the actuator; reuse it instead of decoding the same JSON twice. */
+    if (meta.isNull()) {
+        coder_json metaCoder;
+        metaCoder.decoder(inBlockPtr->getMetaBuffer(), inBlockPtr->getMetaLen(), meta);
+    }
     if (meta.isMember("header")) {
         headEndLine = meta["header"]["lines"].asInt64();
     }
@@ -4274,6 +4164,10 @@ int32_t SamCodecActuator::decompress() {
     optionRecPresent.clear();
     // Parse meta information
     initMetaInfo();
+    if (meta.isMember("bam") || (!meta.isMember("sam") && !meta.isMember("header"))) {
+        LOG_ERROR("SamCodecActuator::decompress: non-SAM compressed block");
+        return -1;
+    }
 
     /* -g1 diagnostics: dump every per-stream dstlen in this block's metadata so
        old (SAM path) and new (BAM path) archives can be compared stream by stream. */
@@ -4300,13 +4194,6 @@ int32_t SamCodecActuator::decompress() {
                 }
             };
         dumpStreams(meta);
-    }
-
-    /* -m fast blocks carry structured "bam" meta; hand them to the column decoder. */
-    if (meta.isMember("bam")) {
-        BamCodecActuator bamActuator(inBlockPtr, outBlockPtr, pbgzEngine, pRefeGene);
-        int32_t ret = bamActuator.decompress();
-        return ret;
     }
 
     /* Pre-allocate block_size*2 from the file header (fallback getBlockSize()), the primary out-of-bounds defense. */
@@ -4399,66 +4286,27 @@ int32_t SamCodecActuator::decompress() {
 
 /* Decode one line's fields in order, appending each; SEQ's landing spot and length travel back in `st` for QUAL. */
 
-int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
-    if (inBlockPtr == nullptr || outBlockPtr == nullptr || outputBlock == nullptr) {
-        LOG_ERROR("Invalid parameter, inBlockPtr or outputBlock is nullptr for SAM field-by-field decompression");
-        return -1;
+int32_t SamCodecActuator::copyPreDecodedField(uint32_t fieldIdx, uint32_t lineNo,
+                                              RoughIOBlock* outputBlock)
+{
+    auto preIt = tlenPreDecodedFields.find(fieldIdx);
+    if (preIt != tlenPreDecodedFields.end() && lineNo < preIt->second.size() &&
+        !preIt->second[lineNo].empty()) {
+        const std::string& s = preIt->second[lineNo];
+        memcpy(outputBlock->getCurrent(), s.data(), s.length());
+        outputBlock->setDataLen(outputBlock->getDataLen() + s.length());
+        return (int32_t)s.length();
     }
+    return -1;
+}
 
-    if (!meta.isMember("sam")) {
-        LOG_INFO("No SAM info for field-by-field decompression");
-        return 0;
-    }
-
-    // ensureCapacity was already called at the start of decompress(); not repeated here
-
-    // Initialize decoders based on compression metadata
-    if (0 != initDecoder(outputBlock)) {
-        LOG_ERROR("Init decoder failed.");
-        return -1;
-    }
-
-    Json::Value& samMeta = meta["sam"];
-    Json::Value& streams = samMeta["streams"];
-    uint32_t fieldCount = samMeta["fieldcount"].asUInt();
-    uint8_t* pBaseEnd = outputBlock->getBuffer() + outputBlock->getBufferSize();
-
-    baseSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
-    baseDiffSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
-    baseInsSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
-    /* +8 slack: getStretch2Bits1Char may write outLen+3 bytes. */
-    refeStrecchBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength + 8);
-    uint32_t totalBaseLen = 0;
-    /* The SEQ exception streams and their cursors live in seqExc (see SeqExcStream). */
-
-    uint8_t* pBaseOut = nullptr;
-    if (CoderFactory::decoderIsWholeBlock(streams[9]["coder"]["magic"].asString())) {
-        /* A whole-block coder (coder_fc) decodes SEQ in one go, staged at the tail of the output block while the head appends lines. */
-        pBaseOut = pBaseEnd - streams[9]["totalsrclen"].asUInt();
-    }
-
-    /* First pre-decode POS/CIGAR/PNEXT so TLEN reconstruction has the full mate index. */
-    posDeltaPrev = 0;
-    if (0 != preDecodeForTLEN()) {
-        LOG_ERROR("Pre-decode for TLEN failed.");
-        return -1;
-    }
-
-    /* Copy the pre-decoded field bytes to avoid decoding again; returns -1 when not cached. */
-
-    for (uint32_t lineNo = 0; lineNo < samLine; ++lineNo) {
-        // Decode each field for this line
-        uint8_t* basePtr = nullptr;
-        uint32_t actualBaseLen = 0;
+int32_t SamCodecActuator::decodeSamFields(uint32_t lineNo, uint32_t fieldCount,
+                                          Json::Value& streams, RoughIOBlock* outputBlock,
+                                          uint8_t*& pBaseOut, uint32_t& totalBaseLen,
+                                          SamLineDecodeState& st)
+{
     auto copyPreDecodedField = [&](uint32_t fieldIdx, uint32_t lineNo) -> int32_t {
-        auto preIt = tlenPreDecodedFields.find(fieldIdx);
-        if (preIt != tlenPreDecodedFields.end() && lineNo < preIt->second.size() && !preIt->second[lineNo].empty()) {
-            const std::string& s = preIt->second[lineNo];
-            memcpy(outputBlock->getCurrent(), s.data(), s.length());
-            outputBlock->setDataLen(outputBlock->getDataLen() + s.length());
-            return (int32_t)s.length();
-        }
-        return -1;
+        return this->copyPreDecodedField(fieldIdx, lineNo, outputBlock);
     };
         for (uint32_t fieldIdx = 0; fieldIdx < fieldCount; ++fieldIdx) {
             int32_t decoderLen = 0;
@@ -4529,11 +4377,11 @@ int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
             } else if (fieldIdx == 8) {  /// TLEN
                 decoderLen = decompressTLen(fieldIdx, lineNo, '\t', outputBlock, streams[8]);
             } else if (fieldIdx == 9) {  /// SEQ
-                basePtr = outputBlock->getCurrent();
+                st.basePtr = outputBlock->getCurrent();
                 decoderLen = decompressBase(fieldIdx, streams[fieldIdx], pBaseOut, lineNo, totalBaseLen, outputBlock);
-                actualBaseLen = decoderLen;
+                st.actualBaseLen = decoderLen;
             } else if (fieldIdx == 10 ) {  /// QUAL
-                decoderLen = decompressQuality(lineNo, basePtr, actualBaseLen, outputBlock);
+                decoderLen = decompressQuality(lineNo, st.basePtr, st.actualBaseLen, outputBlock);
                 // No optional fields scenario, replace appended \t with \n
                 if (fieldIdx + 1 == fieldCount) {
                     uint8_t* pEnd = outputBlock->getCurrent();
@@ -4544,8 +4392,8 @@ int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
                 optCtxChrId = (mappedChr.find(lineNo) != mappedChr.end()) ? mappedChr[lineNo] : 0xFFFF;
                 optCtxPos = (mappedPos.find(lineNo) != mappedPos.end()) ? (uint64_t)mappedPos[lineNo] : 0;
                 optCtxFlag = (mappedFlag.find(lineNo) != mappedFlag.end()) ? mappedFlag[lineNo] : 4;
-                optCtxSeq = basePtr;
-                optCtxSeqLen = actualBaseLen;
+                optCtxSeq = st.basePtr;
+                optCtxSeqLen = st.actualBaseLen;
                 optCtxContentIdx = (int32_t)(lineNo - headEndLine);
                 decoderLen = decompressOptionField(lineNo, '\n', outputBlock, streams[11]);
             } else {   /// Optional fields
@@ -4568,17 +4416,63 @@ int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
             }
         }
 
+    return 0;
+}
+
+int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
+    if (inBlockPtr == nullptr || outBlockPtr == nullptr || outputBlock == nullptr) {
+        LOG_ERROR("Invalid parameter, inBlockPtr or outputBlock is nullptr for SAM field-by-field decompression");
+        return -1;
+    }
+    if (!meta.isMember("sam")) {
+        LOG_INFO("No SAM info for field-by-field decompression");
+        return 0;
+    }
+    if (0 != initDecoder(outputBlock)) {
+        LOG_ERROR("Init decoder failed.");
+        return -1;
+    }
+
+    Json::Value& samMeta = meta["sam"];
+    Json::Value& streams = samMeta["streams"];
+    uint32_t fieldCount = samMeta["fieldcount"].asUInt();
+    uint8_t* pBaseEnd = outputBlock->getBuffer() + outputBlock->getBufferSize();
+
+    baseSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
+    baseDiffSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
+    baseInsSquashBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength);
+    refeStrecchBuffer = MemoryUtil::safeAlloc<uint8_t>(maxBaseLength + 8);
+    uint32_t totalBaseLen = 0;
+
+    uint8_t* pBaseOut = nullptr;
+    if (CoderFactory::decoderIsWholeBlock(streams[9]["coder"]["magic"].asString())) {
+        pBaseOut = pBaseEnd - streams[9]["totalsrclen"].asUInt();
+    }
+
+    posDeltaPrev = 0;
+    if (0 != preDecodeForTLEN()) {
+        LOG_ERROR("Pre-decode for TLEN failed.");
+        return -1;
+    }
+
+    for (uint32_t lineNo = 0; lineNo < samLine; ++lineNo) {
+        SamLineDecodeState st;
+        if (decodeSamFields(lineNo, fieldCount, streams, outputBlock, pBaseOut, totalBaseLen,
+                            st) != 0) {
+            return -1;
+        }
         if (refPosChrIndex != 65535) {
             if (mappedChr[lineNo] == refPosChrIndex) {
-                if ((refPosBegin == 0 && refPosEnd == 0) || (mappedPos[lineNo]  >= refPosBegin && mappedPos[lineNo] <= refPosEnd)) {
-                    memcpy(outBlockPtr->getCurrent(), outputBlock->getBuffer(), outputBlock->getDataLen());
+                if ((refPosBegin == 0 && refPosEnd == 0) ||
+                    (mappedPos[lineNo] >= refPosBegin && mappedPos[lineNo] <= refPosEnd)) {
+                    memcpy(outBlockPtr->getCurrent(), outputBlock->getBuffer(),
+                           outputBlock->getDataLen());
                     outBlockPtr->setDataLen(outBlockPtr->getDataLen() + outputBlock->getDataLen());
                 }
             }
             outputBlock->reset();
         }
     }
-
     return 0;
 }
 
@@ -4668,49 +4562,26 @@ static int32_t expandCounterSubStream(const uint8_t* payload, uint32_t payloadLe
 }
 
 /* Build the ID/QNAME column: one decoder per split sub-stream, plus the payload state each layout needs. */
-int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
+int32_t SamCodecActuator::initIdDecoder(uint32_t i, const Json::Value& idStreamMetaItem,
+                                         const std::string& coderName, uint32_t dstLength)
 {
-    /* Only layout 2 is the current dedup format; absent means the plain split/qname layouts. */
-    clearIdDedupState();
-    idDedupActive = idMeta.isMember("qnameDedup") && idMeta["qnameDedup"].asUInt() >= 2;
-    Json::Value& splitMeta = idDedupActive ? idMeta["newnames"] : idMeta;
-    std::string idSplit = splitMeta["splitsym"].asString();
-    for (uint32_t i = 0; i < idSplit.length(); ++i) {
-        idAnalysis.symbols.push_back(idSplit.c_str()[i]);
-    }
-    Json::Value& idStreamMeta = splitMeta["streams"];
-    if (idStreamMeta.size() != idAnalysis.symbols.size()) {
-        LOG_ERROR("id streams not match id split, expect:%u, actual:%u", idAnalysis.symbols.size(), idStreamMeta.size());
-        return -1;
-    }
-
-    // ID decoders
-    idStreamOffsets.clear();
-    idStreamDstLens.clear();
-    idStreamCoders.clear();
-    clearIdNumericState();
-    for (uint32_t i = 0; i < idStreamMeta.size(); ++i) {
-        std::string coderName = idStreamMeta[i]["coder"]["magic"].asString();
-        uint32_t dstLength = idStreamMeta[i]["dstlen"].asUInt();
-        idStreamOffsets.push_back(readOffset);
-        idStreamDstLens.push_back(dstLength);
-        idStreamCoders.push_back(coderName);
-        std::shared_ptr<coder_io> io = makeCoderIo(inBlockPtr->getBuffer() + readOffset, dstLength, "QNAME sub-stream");
-        ioVector.push_back(io);
-        const bool isNumeric = idStreamMeta[i].isMember("mode") &&
-                               idStreamMeta[i]["mode"].asString() == "numeric";
-        const bool isInt = idStreamMeta[i].isMember("mode") &&
-                           idStreamMeta[i]["mode"].asString() == "intd";
-        const bool isConst = idStreamMeta[i].isMember("mode") &&
-                             idStreamMeta[i]["mode"].asString() == "const";
-        const bool isCnt = idStreamMeta[i].isMember("mode") &&
-                           idStreamMeta[i]["mode"].asString() == "cnt";
-        const bool isIntu = idStreamMeta[i].isMember("mode") &&
-                            idStreamMeta[i]["mode"].asString() == "intu";
-        const bool isDict = idStreamMeta[i].isMember("mode") &&
-                            idStreamMeta[i]["mode"].asString() == "dict";
-        const bool isHex = idStreamMeta[i].isMember("mode") &&
-                           idStreamMeta[i]["mode"].asString() == "hexd";
+    (void)dstLength;
+    std::shared_ptr<coder_io> io = ioVector[i];
+    const bool isConst = idStreamMetaItem.isMember("mode") &&
+                         idStreamMetaItem["mode"].asString() == "const";
+    const bool isDict = idStreamMetaItem.isMember("mode") &&
+                        idStreamMetaItem["mode"].asString() == "dict";
+    const bool isHex = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "hexd";
+    const bool isCnt = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "cnt";
+    const bool isInt = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "intd";
+    const bool isIntu = idStreamMetaItem.isMember("mode") &&
+                        idStreamMetaItem["mode"].asString() == "intu";
+    const bool isNumeric = idStreamMetaItem.isMember("mode") &&
+                           idStreamMetaItem["mode"].asString() == "numeric";
+    (void)isNumeric;
         if (isConst) {
             /* The payload is the segment's own text, stored once for the whole block. */
             idDecoders.push_back(nullptr);
@@ -4730,8 +4601,8 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
             /* The sub-stream's decoder comes from its own meta (see CoderFactory::makeFieldDecoder).
                This covers the archive layouts and the fast profile's coder_rans alike. */
             FieldDecoderArgs idArgs;
-            if (idStreamMeta[i]["coder"].isMember("level")) {
-                idArgs.level = idStreamMeta[i]["coder"]["level"].asInt();
+            if (idStreamMetaItem["coder"].isMember("level")) {
+                idArgs.level = idStreamMetaItem["coder"]["level"].asInt();
             }
             std::shared_ptr<coder> idDec =
                 CoderFactory::makeFieldDecoder(coderName, io.get(), idArgs);
@@ -4745,7 +4616,27 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
             idDecoders.push_back(idDec);
         }
 
-        /* Numeric sub-streams have no per-line terminator, so the whole varint stream is decoded once and served per line. */
+    return 0;
+}
+
+int32_t SamCodecActuator::initIdStreamState(uint32_t i, const Json::Value& idStreamMetaItem,
+                                             uint32_t dstLength)
+{
+    const bool isConst = idStreamMetaItem.isMember("mode") &&
+                         idStreamMetaItem["mode"].asString() == "const";
+    const bool isNumeric = idStreamMetaItem.isMember("mode") &&
+                           idStreamMetaItem["mode"].asString() == "numeric";
+    const bool isInt = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "intd";
+    const bool isIntu = idStreamMetaItem.isMember("mode") &&
+                        idStreamMetaItem["mode"].asString() == "intu";
+    const bool isCnt = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "cnt";
+    const bool isDict = idStreamMetaItem.isMember("mode") &&
+                        idStreamMetaItem["mode"].asString() == "dict";
+    const bool isHex = idStreamMetaItem.isMember("mode") &&
+                       idStreamMetaItem["mode"].asString() == "hexd";
+    (void)dstLength;
         uint8_t* nbuf = nullptr;
         uint32_t nlen = 0;
         RangeCoder intRc;
@@ -4755,7 +4646,7 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
         IdHexAlphabet hexAlpha;
         RangeCoder hexRc;
         if (isNumeric) {
-            const uint32_t numSrcLen = idStreamMeta[i]["srclen"].asUInt();
+            const uint32_t numSrcLen = idStreamMetaItem["srclen"].asUInt();
             nbuf = MemoryUtil::safeAlloc<uint8_t>(numSrcLen + 1);
             if (nbuf == nullptr) {
                 return -1;
@@ -4776,10 +4667,10 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
             nlen = dstLength;
             if (isIntu) {
                 /* The values' exact range, with no model at all (see Model::resetUniform). */
-                intModel.resetUniform(idStreamMeta[i]["intb"].asUInt(),
-                                      idStreamMeta[i]["intn"].asUInt());
+                intModel.resetUniform(idStreamMetaItem["intb"].asUInt(),
+                                      idStreamMetaItem["intn"].asUInt());
             } else {
-                intModel.reset(idStreamMeta[i]["intw"].asUInt(), idStreamMeta[i]["intk"].asUInt());
+                intModel.reset(idStreamMetaItem["intw"].asUInt(), idStreamMetaItem["intk"].asUInt());
             }
             intRc.input((char*)nbuf, (char*)nbuf + nlen);
             intRc.StartDecode();
@@ -4791,13 +4682,13 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
             intActive = 1;
         } else if (isCnt) {
             /* A counter's deltas expanded into the same zigzag varint form as the numeric layout. */
-            const uint32_t numSrcLen = idStreamMeta[i]["srclen"].asUInt();
+            const uint32_t numSrcLen = idStreamMetaItem["srclen"].asUInt();
             nbuf = MemoryUtil::safeAlloc<uint8_t>(numSrcLen + 8);
             if (nbuf == nullptr) {
                 return -1;
             }
             const int32_t wp = expandCounterSubStream(inBlockPtr->getBuffer() + readOffset,
-                                                      dstLength, idStreamMeta[i], nbuf,
+                                                      dstLength, idStreamMetaItem, nbuf,
                                                       numSrcLen + 8);
             if (wp < 0) {
                 MemoryUtil::safeFree(nbuf);
@@ -4824,7 +4715,7 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
                 pos += len;
             }
             /* The index stream is a counter layout; its deltas are expanded into one absolute index per line. */
-            const uint32_t numValues = idStreamMeta[i]["numv"].asUInt();
+            const uint32_t numValues = idStreamMetaItem["numv"].asUInt();
             const uint8_t* ip = p + pos;
             const uint32_t ilen = dstLength - pos;
             RangeCoder idxRc;
@@ -4840,7 +4731,7 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
                 return -1;
             }
             id_int::Counter idxCounter;
-            idxCounter.reset(idStreamMeta[i]["intw"].asUInt(), idStreamMeta[i]["intk"].asUInt());
+            idxCounter.reset(idStreamMetaItem["intw"].asUInt(), idStreamMetaItem["intk"].asUInt());
             uint32_t wp = 0;
             int64_t acc = 0;
             for (uint32_t k = 0; k < numValues; ++k) {
@@ -4855,9 +4746,9 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
             nlen = wp;
         } else if (isHex) {
             /* Fixed-alphabet characters: one uniform code per character, plus a length per line when lengths vary. */
-            hexAlpha.chars = idStreamMeta[i]["hexa"].asString();
-            hexAlpha.minLen = idStreamMeta[i]["hexn"].asUInt();
-            hexAlpha.maxLen = idStreamMeta[i]["hexm"].asUInt();
+            hexAlpha.chars = idStreamMetaItem["hexa"].asString();
+            hexAlpha.minLen = idStreamMetaItem["hexn"].asUInt();
+            hexAlpha.maxLen = idStreamMetaItem["hexm"].asUInt();
             if (hexAlpha.chars.size() < 2 || hexAlpha.maxLen < hexAlpha.minLen ||
                 hexAlpha.maxLen > kMaxHexLen) {
                 LOG_ERROR("Decode id fixed-alphabet sub-stream(%u): bad alphabet", i);
@@ -4882,8 +4773,8 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
         idNumericPos.push_back(0);
         idNumericAcc.push_back(0);
         /* Zero-padded decimal segments store their width, so the leading zeros come back. */
-        idNumericPad.push_back(idStreamMeta[i].isMember("padw")
-                                   ? idStreamMeta[i]["padw"].asUInt() : 0);
+        idNumericPad.push_back(idStreamMetaItem.isMember("padw")
+                                   ? idStreamMetaItem["padw"].asUInt() : 0);
         idIntCoders.push_back(intRc);
         idIntModes.push_back(intModel);
         idIntActive.push_back(intActive);
@@ -4899,8 +4790,11 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
         idHexCoders.push_back(hexRc);
 
         readOffset += dstLength;
-    }
+    return 0;
+}
 
+int32_t SamCodecActuator::initIdDedupStream(Json::Value& idMeta)
+{
     if (idDedupActive) {
         /* The repeat stream follows the newnames streams: one whole-buffer decoder. */
         Json::Value& dupMeta = idMeta["dup"];
@@ -4941,6 +4835,52 @@ int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
         idDedupDists = idDedupBuf + lines;
         idDedupNames.reserve(lines);
         readOffset += dupDst;
+    }
+
+    return 0;
+}
+
+int32_t SamCodecActuator::initIdFieldDecoders(Json::Value& idMeta)
+{
+    clearIdDedupState();
+    idDedupActive = idMeta.isMember("qnameDedup") && idMeta["qnameDedup"].asUInt() >= 2;
+    Json::Value& splitMeta = idDedupActive ? idMeta["newnames"] : idMeta;
+    std::string idSplit = splitMeta["splitsym"].asString();
+    idAnalysis.symbols.clear();
+    for (uint32_t i = 0; i < idSplit.length(); ++i) {
+        idAnalysis.symbols.push_back(idSplit.c_str()[i]);
+    }
+    Json::Value& idStreamMeta = splitMeta["streams"];
+    if (idStreamMeta.size() != idAnalysis.symbols.size()) {
+        LOG_ERROR("id streams not match id split, expect:%u, actual:%u",
+                  idAnalysis.symbols.size(), idStreamMeta.size());
+        return -1;
+    }
+    idStreamOffsets.clear();
+    idStreamDstLens.clear();
+    idStreamCoders.clear();
+    clearIdNumericState();
+    for (uint32_t i = 0; i < idStreamMeta.size(); ++i) {
+        const Json::Value& m = idStreamMeta[i];
+        std::string coderName = m["coder"]["magic"].asString();
+        uint32_t dstLength = m["dstlen"].asUInt();
+        idStreamOffsets.push_back(readOffset);
+        idStreamDstLens.push_back(dstLength);
+        idStreamCoders.push_back(coderName);
+        std::shared_ptr<coder_io> io = makeCoderIo(inBlockPtr->getBuffer() + readOffset,
+                                                   dstLength, "QNAME sub-stream");
+        ioVector.push_back(io);
+        if (initIdDecoder(i, m, coderName, dstLength) != 0) {
+            return -1;
+        }
+        if (initIdStreamState(i, m, dstLength) != 0) {
+            return -1;
+        }
+    }
+    if (idDedupActive) {
+        if (initIdDedupStream(idMeta) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -5493,147 +5433,32 @@ bool SamCodecActuator::deriveOptionTagValue(uint32_t tagIdx, std::string& out)
     return true;
 }
 
-/* Read the stripped OPTION layout back: one sequence index and one line of values per record, both line-wise. */
-int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
+std::shared_ptr<coder> SamCodecActuator::openOptionSubStream(const Json::Value& meta, uint32_t at,
+                                                               uint32_t len)
 {
-    optionRecText.clear();
-    optionRecOff.clear();
-    optionRecPresent.clear();
-    optionCacheEmpty = false;
-
-    const Json::Value& streams = fieldMeta["streams"];
-    const Json::Value& seqs = fieldMeta["seqs"];
-    if (!streams.isArray() || !seqs.isArray()) {
-        LOG_ERROR("OPTION stripped layout is missing its sequence table or streams");
-        return -1;
+    const std::string coderName = meta["coder"]["magic"].asString();
+    std::shared_ptr<coder_io> io = makeCoderIo(inBlockPtr->getBuffer() + at, len, "OPTION stream");
+    io->meta = meta;
+    ioVector.push_back(io);
+    FieldDecoderArgs args;
+    if (coderName == "coder_affix_match" ||
+        (coderName == "coder_arith" && meta["coder"].isMember("level"))) {
+        args.level = meta["coder"]["level"].asInt();
     }
+    return CoderFactory::makeFieldDecoder(coderName, io.get(), args);
+}
 
-    /* This field's stream start, recorded by recordDeferredFieldOffset. */
-    uint32_t off = readOffset;
-    auto startIt = fieldIoStart.find(11);
-    if (startIt != fieldIoStart.end()) {
-        off = startIt->second;
-    }
-
-    /* The two sub-streams sit one after the other, in the order the writer emitted them. */
-    uint32_t sidxOff = 0, sidxLen = 0, valsOff = 0, valsLen = 0;
-    const Json::Value* sidxMeta = nullptr;
-    const Json::Value* valsMeta = nullptr;
-    for (uint32_t i = 0; i < streams.size(); ++i) {
-        const uint32_t dst = streams[i]["dstlen"].asUInt();
-        const std::string name = streams[i]["sname"].asString();
-        if (name == "sidx") {
-            sidxOff = off;
-            sidxLen = dst;
-            sidxMeta = &streams[i];
-        } else if (name == "vals") {
-            valsOff = off;
-            valsLen = dst;
-            valsMeta = &streams[i];
-        }
-        off += dst;
-    }
-    if (sidxMeta == nullptr || valsMeta == nullptr) {
-        LOG_ERROR("OPTION stripped layout is missing a sub-stream");
-        return -1;
-    }
-
-    /* The level travels as in initFieldDecoder. */
-    auto openSub = [&](const Json::Value& meta, uint32_t at, uint32_t len) -> std::shared_ptr<coder> {
-        const std::string coderName = meta["coder"]["magic"].asString();
-        std::shared_ptr<coder_io> io = makeCoderIo(inBlockPtr->getBuffer() + at, len, "OPTION stream");
-        /* A whole-block decoder (coder_fc) reads its parameters back from this meta. */
-        io->meta = meta;
-        ioVector.push_back(io);
-        FieldDecoderArgs args;
-        if (coderName == "coder_affix_match" ||
-            (coderName == "coder_arith" && meta["coder"].isMember("level"))) {
-            args.level = meta["coder"]["level"].asInt();
-        }
-        return CoderFactory::makeFieldDecoder(coderName, io.get(), args);
-    };
-
-    std::shared_ptr<coder> sidxCoder = openSub(*sidxMeta, sidxOff, sidxLen);
-    std::shared_ptr<coder> valsCoder = openSub(*valsMeta, valsOff, valsLen);
-    if (sidxCoder == nullptr || valsCoder == nullptr) {
-        LOG_ERROR("Unsupported OPTION sub-stream coder");
-        return -1;
-    }
-
-    /* opt_strip_t: the value stream is typed and delimiter-free, decoded whole here. */
-    const bool typedVals =
-        fieldMeta.isMember("mode") && fieldMeta["mode"].asString() == "opt_strip_t";
-    std::vector<uint8_t> typedValsBuf;
-    uint32_t typedPos = 0;
-    if (typedVals) {
-        const uint32_t tlen = valsMeta->isMember("srclen") ? (*valsMeta)["srclen"].asUInt() : 0;
-        if (tlen == 0) {
-            LOG_ERROR("OPTION typed values stream has no length");
-            return -1;
-        }
-        typedValsBuf.resize((size_t)tlen + 1);
-        if (valsCoder->decode_line(typedValsBuf.data(), tlen, UINT8_MAX, false) != (int32_t)tlen) {
-            LOG_ERROR("OPTION typed values stream is corrupt");
-            return -1;
-        }
-    }
-
-    /* The sequence table's texts, read out of the meta once per sequence (seqText[i][k] is segment k of sequence i). */
-    struct SeqSegment {
-        bool verbatim = false;
-        std::string prefix;   /* "NAME:TYPE:", empty when the segment is verbatim */
-    };
-    std::vector<std::vector<SeqSegment>> seqText((size_t)seqs.size());
-    std::vector<uint8_t> seqReady((size_t)seqs.size(), 0);
-
-    /* optionRecOff is a prefix sum; its leading zero precedes the records. */
-    optionRecOff.push_back(0);
-    uint8_t tmp[1 << 16];
-    std::vector<uint32_t> valueStarts;
-    while (true) {
-        const int32_t idxLen = sidxCoder->decode_line(tmp, sizeof(tmp), '\n', false);
-        if (idxLen <= 0) {
-            break;   /* end of the column */
-        }
-        uint32_t idxEnd = (uint32_t)idxLen;
-        if (idxEnd > 0 && tmp[idxEnd - 1] == '\n') {
-            --idxEnd;
-        }
-        uint32_t seqIdx = 0;
-        for (uint32_t k = 0; k < idxEnd; ++k) {
-            if (tmp[k] < '0' || tmp[k] > '9') {
-                LOG_ERROR("OPTION sequence index is not a number");
-                return -1;
-            }
-            seqIdx = seqIdx * 10 + (uint32_t)(tmp[k] - '0');
-        }
-        if (seqIdx >= (uint32_t)seqs.size()) {
-            LOG_ERROR("OPTION sequence index %u is out of range", seqIdx);
-            return -1;
-        }
-
-        /* The value count is fixed by the sequence, not the line's length. */
-        const Json::Value& seq = seqs[seqIdx];
-        if (!seqReady[seqIdx]) {
-            const uint32_t segs = (uint32_t)seq.size();
-            seqText[seqIdx].resize(segs);
-            for (uint32_t k = 0; k < segs; ++k) {
-                SeqSegment& e = seqText[seqIdx][k];
-                e.verbatim = (seq[k][0].asInt() == 1);
-                if (!e.verbatim) {
-                    e.prefix = seq[k][1].asString() + ':' + seq[k][2].asString() + ':';
-                }
-            }
-            seqReady[seqIdx] = 1;
-        }
-
-        if (typedVals) {
+int32_t SamCodecActuator::appendOptionStripTyped(const Json::Value& seq,
+                                                 const std::vector<OptionStripSegment>& seqSegs,
+                                                 const std::vector<uint8_t>& typedValsBuf,
+                                                 uint32_t& typedPos)
+{
             const uint32_t tlen = (uint32_t)typedValsBuf.size();
             for (uint32_t k = 0; k < (uint32_t)seq.size(); ++k) {
                 if (k) {
                     optionRecText.push_back('\t');
                 }
-                const SeqSegment& e = seqText[seqIdx][k];
+                const OptionStripSegment& e = seqSegs[k];
                 if (e.verbatim) {
                     uint64_t n = 0;
                     if (!readVarint64(typedValsBuf.data(), tlen, typedPos, n) ||
@@ -5680,21 +5505,14 @@ int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
                     typedPos += (uint32_t)n;
                 }
             }
-            optionRecOff.push_back((uint32_t)optionRecText.size());
-            optionRecPresent.push_back(seq.size() > 0 ? 1 : 0);
-            continue;
-        }
+    return 0;
+}
 
-        const int32_t valsGot = valsCoder->decode_line(tmp, sizeof(tmp), '\n', false);
-        if (valsGot <= 0) {
-            LOG_ERROR("OPTION values line is missing");
-            return -1;
-        }
-        uint32_t valsEnd = (uint32_t)valsGot;
-        if (valsEnd > 0 && tmp[valsEnd - 1] == '\n') {
-            --valsEnd;
-        }
-
+int32_t SamCodecActuator::appendOptionStripText(const Json::Value& seq, const uint8_t* tmp,
+                                                uint32_t valsEnd,
+                                                const std::vector<OptionStripSegment>& seqSegs,
+                                                std::vector<uint32_t>& valueStarts)
+{
         valueStarts.clear();
         if (seq.size() > 0) {
             uint32_t start = 0;
@@ -5719,11 +5537,150 @@ int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
             if (k) {
                 optionRecText.push_back('\t');
             }
-            const SeqSegment& e = seqText[seqIdx][k];
+            const OptionStripSegment& e = seqSegs[k];
             if (!e.verbatim) {
                 optionRecText.insert(optionRecText.end(), e.prefix.begin(), e.prefix.end());
             }
             optionRecText.insert(optionRecText.end(), tmp + from, tmp + to);
+        }
+    return 0;
+}
+
+int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
+{
+    optionRecText.clear();
+    optionRecOff.clear();
+    optionRecPresent.clear();
+    optionCacheEmpty = false;
+
+    const Json::Value& streams = fieldMeta["streams"];
+    const Json::Value& seqs = fieldMeta["seqs"];
+    if (!streams.isArray() || !seqs.isArray()) {
+        LOG_ERROR("OPTION stripped layout is missing its sequence table or streams");
+        return -1;
+    }
+
+    /* This field's stream start, recorded by recordDeferredFieldOffset. */
+    uint32_t off = readOffset;
+    auto startIt = fieldIoStart.find(11);
+    if (startIt != fieldIoStart.end()) {
+        off = startIt->second;
+    }
+
+    /* The two sub-streams sit one after the other, in the order the writer emitted them. */
+    uint32_t sidxOff = 0, sidxLen = 0, valsOff = 0, valsLen = 0;
+    const Json::Value* sidxMeta = nullptr;
+    const Json::Value* valsMeta = nullptr;
+    for (uint32_t i = 0; i < streams.size(); ++i) {
+        const uint32_t dst = streams[i]["dstlen"].asUInt();
+        const std::string name = streams[i]["sname"].asString();
+        if (name == "sidx") {
+            sidxOff = off;
+            sidxLen = dst;
+            sidxMeta = &streams[i];
+        } else if (name == "vals") {
+            valsOff = off;
+            valsLen = dst;
+            valsMeta = &streams[i];
+        }
+        off += dst;
+    }
+    if (sidxMeta == nullptr || valsMeta == nullptr) {
+        LOG_ERROR("OPTION stripped layout is missing a sub-stream");
+        return -1;
+    }
+
+    /* The level travels as in initFieldDecoder. */
+    std::shared_ptr<coder> sidxCoder = openOptionSubStream(*sidxMeta, sidxOff, sidxLen);
+    std::shared_ptr<coder> valsCoder = openOptionSubStream(*valsMeta, valsOff, valsLen);
+    if (sidxCoder == nullptr || valsCoder == nullptr) {
+        LOG_ERROR("Unsupported OPTION sub-stream coder");
+        return -1;
+    }
+
+    /* opt_strip_t: the value stream is typed and delimiter-free, decoded whole here. */
+    const bool typedVals =
+        fieldMeta.isMember("mode") && fieldMeta["mode"].asString() == "opt_strip_t";
+    std::vector<uint8_t> typedValsBuf;
+    uint32_t typedPos = 0;
+    if (typedVals) {
+        const uint32_t tlen = valsMeta->isMember("srclen") ? (*valsMeta)["srclen"].asUInt() : 0;
+        if (tlen == 0) {
+            LOG_ERROR("OPTION typed values stream has no length");
+            return -1;
+        }
+        typedValsBuf.resize((size_t)tlen + 1);
+        if (valsCoder->decode_line(typedValsBuf.data(), tlen, UINT8_MAX, false) != (int32_t)tlen) {
+            LOG_ERROR("OPTION typed values stream is corrupt");
+            return -1;
+        }
+    }
+
+    /* The sequence table's texts, read out of the meta once per sequence (seqText[i][k] is segment k of sequence i). */
+    std::vector<std::vector<OptionStripSegment>> seqText((size_t)seqs.size());
+    std::vector<uint8_t> seqReady((size_t)seqs.size(), 0);
+
+    /* optionRecOff is a prefix sum; its leading zero precedes the records. */
+    optionRecOff.push_back(0);
+    uint8_t tmp[1 << 16];
+    std::vector<uint32_t> valueStarts;
+    while (true) {
+        const int32_t idxLen = sidxCoder->decode_line(tmp, sizeof(tmp), '\n', false);
+        if (idxLen <= 0) {
+            break;   /* end of the column */
+        }
+        uint32_t idxEnd = (uint32_t)idxLen;
+        if (idxEnd > 0 && tmp[idxEnd - 1] == '\n') {
+            --idxEnd;
+        }
+        uint32_t seqIdx = 0;
+        for (uint32_t k = 0; k < idxEnd; ++k) {
+            if (tmp[k] < '0' || tmp[k] > '9') {
+                LOG_ERROR("OPTION sequence index is not a number");
+                return -1;
+            }
+            seqIdx = seqIdx * 10 + (uint32_t)(tmp[k] - '0');
+        }
+        if (seqIdx >= (uint32_t)seqs.size()) {
+            LOG_ERROR("OPTION sequence index %u is out of range", seqIdx);
+            return -1;
+        }
+
+        /* The value count is fixed by the sequence, not the line's length. */
+        const Json::Value& seq = seqs[seqIdx];
+        if (!seqReady[seqIdx]) {
+            const uint32_t segs = (uint32_t)seq.size();
+            seqText[seqIdx].resize(segs);
+            for (uint32_t k = 0; k < segs; ++k) {
+                OptionStripSegment& e = seqText[seqIdx][k];
+                e.verbatim = (seq[k][0].asInt() == 1);
+                if (!e.verbatim) {
+                    e.prefix = seq[k][1].asString() + ':' + seq[k][2].asString() + ':';
+                }
+            }
+            seqReady[seqIdx] = 1;
+        }
+
+        if (typedVals) {
+            if (appendOptionStripTyped(seq, seqText[seqIdx], typedValsBuf, typedPos) != 0) {
+                return -1;
+            }
+            optionRecOff.push_back((uint32_t)optionRecText.size());
+            optionRecPresent.push_back(seq.size() > 0 ? 1 : 0);
+            continue;
+        }
+
+        const int32_t valsGot = valsCoder->decode_line(tmp, sizeof(tmp), '\n', false);
+        if (valsGot <= 0) {
+            LOG_ERROR("OPTION values line is missing");
+            return -1;
+        }
+        uint32_t valsEnd = (uint32_t)valsGot;
+        if (valsEnd > 0 && tmp[valsEnd - 1] == '\n') {
+            --valsEnd;
+        }
+        if (appendOptionStripText(seq, tmp, valsEnd, seqText[seqIdx], valueStarts) != 0) {
+            return -1;
         }
         optionRecOff.push_back((uint32_t)optionRecText.size());
         optionRecPresent.push_back(seq.size() > 0 ? 1 : 0);
@@ -7290,22 +7247,40 @@ int32_t SamCodecActuator::readInsLine(uint8_t* dst, uint32_t len, uint32_t lineN
     return (int32_t)len;
 }
 
-int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMeta, uint8_t*& pBaseOut, uint32_t lineNo,
-                                    uint32_t& totalBaseLen, RoughIOBlock* outputBlock) {
-    /* ensureCapacity must not be called here: the caller captured basePtr for QUAL, and a realloc would dangle it. */
-    /* Three layouts: the whole-column stream ("coder"), the multi-stream reference/consensus layout
-       ("streams"), and the same multi-stream layout with no reference at all ("streams" + "noref"). */
-    const bool isSelfReference = !baseSelfRefWindows.empty() && fieldMeta.isMember("selfref");
-    const bool isStreamsLayout = fieldMeta.isMember("streams");
-    const bool isNoRefBlock = isStreamsLayout && !isSelfReference &&
-                              fieldMeta.isMember("noref") && fieldMeta["noref"].asUInt() != 0;
-    /* Split layout: "m" holds only M/=/X bytes and "ins" holds I/S (and all raw) bytes. */
-    const bool isSplit = isStreamsLayout && seqLayoutOf(fieldMeta) == 1;
-    /* Layout 2: "m" holds the reference-coded payload and "raw" the records' own characters. */
-    const bool isRawSplit = isStreamsLayout && seqLayoutOf(fieldMeta) == 2;
-    const bool isUserReference = isSelfReference || isStreamsLayout;
+void SamCodecActuator::writeDirectBases(const uint8_t* src, int32_t len, bool litBases,
+                                        RoughIOBlock* outputBlock)
+{
+            if (litBases) {
+                memcpy(outputBlock->getCurrent(), src, (size_t)len);
+            } else {
+                for (int32_t o = 0; o < len; ++o) {
+                    outputBlock->getCurrent()[o] = atcg4[src[o]];
+                }
+            }
+}
+
+int32_t SamCodecActuator::readBaseDirectStream(uint32_t fieldIdx, uint32_t lineNo,
+                                               uint32_t actualBaseLen, bool isRawSplit,
+                                               bool isSplit, bool litBases,
+                                               RoughIOBlock* outputBlock)
+{
+    int32_t decoderLen = isRawSplit ? readRawLine(baseSquashBuffer, actualBaseLen, lineNo)
+                 : isSplit ? readInsLine(baseSquashBuffer, actualBaseLen, lineNo)
+                           : readMatchLine(fieldIdx, baseSquashBuffer, actualBaseLen, lineNo);
+    if ((uint32_t)decoderLen != actualBaseLen) {
+        LOG_ERROR("base decode failed in block %llu, line %d, expect len %d, actural len %d",
+                  inBlockPtr->getBlockId(), lineNo, actualBaseLen, decoderLen);
+        return -1;
+    }
+    writeDirectBases(baseSquashBuffer, decoderLen, litBases, outputBlock);
+    return decoderLen;
+}
+
+int32_t SamCodecActuator::decompressBaseWhole(uint32_t fieldIdx, Json::Value& fieldMeta,
+                                              uint32_t lineNo, RoughIOBlock* outputBlock,
+                                              uint8_t*& pBaseOut)
+{
     uint32_t actualBaseLen = 0;
-    if (!isUserReference) {
         /* Each row length is known, so records are taken by exact length (split_ch = UINT8_MAX); a whole-block coder is copied from staging. */
         const std::string seqCoder = fieldMeta["coder"]["magic"].asString();
         if (minBaseLength == maxBaseLength) {
@@ -7353,53 +7328,13 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                 actualBaseLen -= 1; // Remove \t length
             }
         }
-    } else {
-        /* Records whose length the CIGAR does not imply (no CIGAR, or SEQ '*') carry it in
-           the baselen stream. Its entries are ascending by data-line ordinal: advance the
-           cursor and let an entry override the CIGAR-derived length. */
-        while (unmapedReadCursor < unmapedReadLength.size() &&
-               unmapedReadLength[unmapedReadCursor].first < lineNo) {
-            ++unmapedReadCursor;
-        }
-        const bool hasOwnLength = unmapedReadCursor < unmapedReadLength.size() &&
-                                  unmapedReadLength[unmapedReadCursor].first == lineNo;
-        actualBaseLen = hasOwnLength ? unmapedReadLength[unmapedReadCursor].second
-                                     : baseLengthBuffer[lineNo];
-        if (actualBaseLen == 0) {
-            actualBaseLen = maxBaseLength;
-        }
-        Json::Value& baseStream = fieldMeta["streams"];
-        /* A payload byte above 2-bit range is one of the record's own characters (record does not use the reference). */
-        const bool litBases = fieldMeta.isMember("litbases");
-        /* `src` is the buffer this record's payload was read into. */
-        const auto writeDirectBases = [&](const uint8_t* src, int32_t len) {
-            if (litBases) {
-                memcpy(outputBlock->getCurrent(), src, (size_t)len);
-            } else {
-                for (int32_t o = 0; o < len; ++o) {
-                    outputBlock->getCurrent()[o] = atcg4[src[o]];
-                }
-            }
-        };
-        /* The layout is identified by its sub-stream names; initDecoder has already expanded both RLE halves. */
-        if (baseStream[0]["sname"].asString() == "m") {
-            int32_t decoderLen = 0;
-            uint16_t mapFlag = mappedFlag.find(lineNo) == mappedFlag.end() ? 4 : mappedFlag[lineNo];
-            // Not matched, or the block was coded with no reference at all: the payload is the bases themselves
-            if (isNoRefBlock || (mapFlag & 0x04)) {
-                decoderLen = isRawSplit ? readRawLine(baseSquashBuffer, actualBaseLen, lineNo)
-                             : isSplit ? readInsLine(baseSquashBuffer, actualBaseLen, lineNo)
-                                       : readMatchLine(fieldIdx, baseSquashBuffer, actualBaseLen, lineNo);
-                if ((uint32_t)decoderLen != actualBaseLen) {
-                    LOG_ERROR("base decode failed in block %llu, line %d, expect len %d, actural len %d", inBlockPtr->getBlockId(), lineNo, actualBaseLen, decoderLen);
-                    return -1;
-                }
-                writeDirectBases(baseSquashBuffer, decoderLen);
-            } else {
-                /* CIGAR-segment reference rebuild, mirroring compression: M/=/X from the reference, I/S direct 2-bit, D/N advance the reference. */
-                bool findMappedPos = false;
-                int64_t refeMappedPos = 0;
-                int selfRefWi = -1;
+    return (int32_t)actualBaseLen;
+}
+
+bool SamCodecActuator::findBaseReferencePos(uint32_t lineNo, bool isSelfReference,
+                                            int64_t& refeMappedPos, int& selfRefWi)
+{
+    bool findMappedPos = false;
                 if (isSelfReference) {
                     /* Pick this record's consensus window and rebase the position on it. */
                     const uint16_t chrIdx = mappedChr.find(lineNo) == mappedChr.end() ? 0xFFFF : mappedChr[lineNo];
@@ -7431,17 +7366,15 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                     findMappedPos = true;
                 } while(0);
                 }
+    return findMappedPos;
+}
 
-                if (!findMappedPos) {
-                    decoderLen = isRawSplit ? readRawLine(baseSquashBuffer, actualBaseLen, lineNo)
-                                 : isSplit ? readInsLine(baseSquashBuffer, actualBaseLen, lineNo)
-                                           : readMatchLine(fieldIdx, baseSquashBuffer, actualBaseLen, lineNo);
-                    if ((uint32_t)decoderLen != actualBaseLen) {
-                        LOG_ERROR("base decode failed in block %llu, line %d, expect len %d, actural len %d", inBlockPtr->getBlockId(), lineNo, actualBaseLen, decoderLen);
-                        return -1;
-                    }
-                    writeDirectBases(baseSquashBuffer, decoderLen);
-                } else if (isSplit) {
+int32_t SamCodecActuator::decodeBaseSplitStream(uint32_t fieldIdx, uint32_t lineNo,
+                                                uint32_t actualBaseLen, int64_t refeMappedPos,
+                                                int selfRefWi, bool isSelfReference,
+                                                bool litBases, RoughIOBlock* outputBlock)
+{
+    int32_t decoderLen = 0;
                     /* Two streams: M/=/X bytes from "m", I/S (and a raw/fallback record) from "ins". */
                     const bool hasOps = (lineNo < cigarOpList.size()) && !cigarOpList[lineNo].empty();
                     uint32_t mTotal = 0, insTotal = 0;
@@ -7463,7 +7396,7 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                                       inBlockPtr->getBlockId(), lineNo, actualBaseLen, decoderLen);
                             return -1;
                         }
-                        writeDirectBases(baseSquashBuffer, decoderLen);
+                        writeDirectBases(baseSquashBuffer, decoderLen, litBases, outputBlock);
                     } else if (!walkOk) {
                         /* The writer's actgEncode fallback: 2-bit codes in the ins stream. */
                         decoderLen = readInsLine(baseInsSquashBuffer, actualBaseLen, lineNo);
@@ -7527,7 +7460,16 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                             return -1;
                         }
                     }
-                } else {
+    return (int32_t)actualBaseLen;
+}
+
+int32_t SamCodecActuator::decodeBaseSingleStream(uint32_t fieldIdx, uint32_t lineNo,
+                                                 uint32_t actualBaseLen, int64_t refeMappedPos,
+                                                 int selfRefWi, bool isSelfReference,
+                                                 bool isRawSplit, bool litBases,
+                                                 RoughIOBlock* outputBlock)
+{
+    int32_t decoderLen = 0;
                     uint8_t* out = outputBlock->getCurrent();
                     /* No op list (or empty): the record took the encoder's fallback and its bases are not reference-coded. */
                     const bool hasOps = (lineNo < cigarOpList.size()) && !cigarOpList[lineNo].empty();
@@ -7539,7 +7481,7 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                         return -1;
                     }
                     if (!hasOps) {
-                        writeDirectBases(baseDiffSquashBuffer, (int32_t)actualBaseLen);
+                        writeDirectBases(baseDiffSquashBuffer, (int32_t)actualBaseLen, litBases, outputBlock);
                     } else {
                         /* The same shared CIGAR walk the writer runs (see seqWalkCigar). */
                         const std::vector<CigarOp>& ops = cigarOpList[lineNo];
@@ -7577,9 +7519,63 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
                             }
                         }
                     }
+    return (int32_t)actualBaseLen;
+}
+
+int32_t SamCodecActuator::decompressBaseStreams(uint32_t fieldIdx, Json::Value& fieldMeta,
+                                                uint32_t lineNo, uint32_t& totalBaseLen,
+                                                RoughIOBlock* outputBlock)
+{
+    bool isSelfReference = !baseSelfRefWindows.empty() && fieldMeta.isMember("selfref");
+    bool isStreamsLayout = fieldMeta.isMember("streams");
+    bool isNoRefBlock = isStreamsLayout && !isSelfReference &&
+                        fieldMeta.isMember("noref") && fieldMeta["noref"].asUInt() != 0;
+    bool isSplit = isStreamsLayout && seqLayoutOf(fieldMeta) == 1;
+    bool isRawSplit = isStreamsLayout && seqLayoutOf(fieldMeta) == 2;
+    uint32_t actualBaseLen = 0;
+    while (unmapedReadCursor < unmapedReadLength.size() &&
+           unmapedReadLength[unmapedReadCursor].first < lineNo) {
+        ++unmapedReadCursor;
+    }
+    const bool hasOwnLength = unmapedReadCursor < unmapedReadLength.size() &&
+                              unmapedReadLength[unmapedReadCursor].first == lineNo;
+    actualBaseLen = hasOwnLength ? unmapedReadLength[unmapedReadCursor].second
+                                 : baseLengthBuffer[lineNo];
+    if (actualBaseLen == 0) {
+        actualBaseLen = maxBaseLength;
+    }
+    Json::Value& baseStream = fieldMeta["streams"];
+    const bool litBases = fieldMeta.isMember("litbases");
+    if (baseStream[0]["sname"].asString() == "m") {
+        uint16_t mapFlag = mappedFlag.find(lineNo) == mappedFlag.end() ? 4 : mappedFlag[lineNo];
+        if (isNoRefBlock || (mapFlag & 0x04)) {
+            if (readBaseDirectStream(fieldIdx, lineNo, actualBaseLen, isRawSplit, isSplit,
+                                     litBases, outputBlock) < 0) {
+                return -1;
+            }
+        } else {
+            int64_t refeMappedPos = 0;
+            int selfRefWi = -1;
+            bool findMappedPos =
+                findBaseReferencePos(lineNo, isSelfReference, refeMappedPos, selfRefWi);
+            if (!findMappedPos) {
+                if (readBaseDirectStream(fieldIdx, lineNo, actualBaseLen, isRawSplit, isSplit,
+                                         litBases, outputBlock) < 0) {
+                    return -1;
+                }
+            } else if (isSplit) {
+                if (decodeBaseSplitStream(fieldIdx, lineNo, actualBaseLen, refeMappedPos,
+                                          selfRefWi, isSelfReference, litBases, outputBlock) < 0) {
+                    return -1;
+                }
+            } else {
+                if (decodeBaseSingleStream(fieldIdx, lineNo, actualBaseLen, refeMappedPos,
+                                           selfRefWi, isSelfReference, isRawSplit, litBases,
+                                           outputBlock) < 0) {
+                    return -1;
                 }
             }
-
+        }
             /* Write the exception characters back, one cursor per stream (see SeqExceptionClass). */
             for (uint32_t n = 0; n < actualBaseLen; ++n) {
                 const uint32_t pos = totalBaseLen + n;
@@ -7597,12 +7593,23 @@ int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMe
 
             *(outputBlock->getCurrent()) = '\t';
             outputBlock->setDataLen(outputBlock->getDataLen() + 1);
-        } else {
-            LOG_ERROR("Not supported coder name:%s", fieldMeta["coder"]["magic"].asString().c_str());
-            return -1;
-        }
+    } else {
+        LOG_ERROR("Not supported coder name:%s", fieldMeta["coder"]["magic"].asString().c_str());
+        return -1;
     }
-    return actualBaseLen;
+    return (int32_t)actualBaseLen;
+}
+
+int32_t SamCodecActuator::decompressBase(uint32_t fieldIdx, Json::Value& fieldMeta,
+                                         uint8_t*& pBaseOut, uint32_t lineNo,
+                                         uint32_t& totalBaseLen, RoughIOBlock* outputBlock)
+{
+    bool isStreamsLayout = fieldMeta.isMember("streams");
+    bool isSelfReference = !baseSelfRefWindows.empty() && fieldMeta.isMember("selfref");
+    if (!(isSelfReference || isStreamsLayout)) {
+        return decompressBaseWhole(fieldIdx, fieldMeta, lineNo, outputBlock, pBaseOut);
+    }
+    return decompressBaseStreams(fieldIdx, fieldMeta, lineNo, totalBaseLen, outputBlock);
 }
 
 int32_t SamCodecActuator::decompressQuality(uint32_t lineNo, uint8_t* basePtr,

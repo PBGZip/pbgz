@@ -67,14 +67,26 @@ static uint32_t trialSampleTarget()
 /* Minimum per-field sample before a codec comparison is trusted; smaller fields are SKIPPED. */
 const uint32_t MIN_SELECT_SAMPLE = 64u << 10;   /* 64 KB */
 
-/* SEQ bases taken for the reference trial. */
-const uint32_t kSeqRefSampleBytes = 4u << 20;   /* 4 MB of SEQ */
+/* SEQ bases taken for the reference trial.  This trial runs on the reader thread before
+   any block is dispatched, so on a 10-100 MB file its cost is pure serial latency; 1 MB
+   is plenty to rank coder_fc / arith_ctx / order-1 (the per-block probe refines it). */
+/* 4 MB: the single-vs-split layout verdict flips on a smaller sample (with 1 MB
+   SRR21887622 chose "split" and lost 6% of its SEQ column; at 4 MB it chooses
+   "single", matching the per-block result). */
+/* 2 MB of SEQ.  Swept 4/3/2/1.5 MB on short-read, long-read, N-rich and mixed-format
+   files: the coder and single-vs-split verdicts are unchanged (sizes within 0.03%, and
+   SRR25748396 l8 is 72 KB smaller) while the serial trial time halves (S22 sample:
+   750 -> 362 ms).  Do not go lower: at 1 MB SRR21887622 flips to "split" and loses 6%. */
+const uint32_t kSeqRefSampleBytes = 2u << 20;   /* 2 MB of SEQ */
 
 /* Cap on the QUAL sample for the codec trial: bounds the ladder's trial cost while
    still letting the l8 fcv2 preset compete. Separate from QUAL_PRIOR_TRAIN_MAX. */
 const uint32_t QUAL_TRIAL_MAX = 32u << 20;   /* 32 MB of QUAL */
 
 /* Lines of the QNAME column encoded with each candidate in the layout trial. */
+/* 20k lines: the dedup layout only pays off with enough repeats, so a shorter sample
+   can flip the affix/dedup verdict (it cost 0.2% on ERR10386793). The trial itself is
+   ~0.2 s, cheap next to that. */
 const uint32_t QNAME_TRIAL_LINES = 20000;
 /* Second-stage confirmation: a few lines from each of the next blocks, until the
    cumulative trial reaches the same line target (or block cap). */
@@ -1795,13 +1807,15 @@ bool CodecSelector::confirmQualCoder(RoughIOBlock* block, PreprocessInfo& info,
     std::vector<QualSampleRecord> records;
     std::vector<uint32_t> freqByByte(256, 0);
     uint64_t collected = 0;
-    uint64_t budget = (uint64_t)block->getDataLen();
-    if (budget < (2u << 20)) {
-        budget = (2u << 20);
-    }
-    if (budget > (64u << 20)) {
-        budget = (64u << 20);
-    }
+    /* 512 KB from the middle: same verdict as the whole block on the files measured
+       (ERR11512181 l8: 217.59 MB either way), at a fraction of the copy/trial cost. */
+    /* 2 MB (the confirmation then trials the middle half, ~1 MB).  Swept on the
+       QUAL-sensitive files: 128 KB and >=1 MB reproduce the full-window verdict
+       (K27ac_R2 l8: 225,222,304), 256-768 KB flip it (226,491,346); 2 MB is the
+       smallest tested-safe point and 8x smaller than the old 16 MB window, though the
+       measured time difference is negligible (READ_dispatch 9161 vs 9178 ms on
+       ERR11512181 l8). */
+    uint64_t budget = std::min<uint64_t>((uint64_t)block->getDataLen(), 2u << 20);
     collectQualSamplesInto(block, records, freqByByte, (uint32_t)budget, budget, collected);
     const size_t n = records.size();
     if (n < 2) {
@@ -1812,7 +1826,7 @@ bool CodecSelector::confirmQualCoder(RoughIOBlock* block, PreprocessInfo& info,
     std::vector<QualSampleRecord> sample;
     std::vector<uint32_t> sampleFreq(256, 0);
     uint64_t sampleBytes = 0;
-    for (size_t i = n / 2; i < n && sampleBytes < (16u << 20); ++i) {
+    for (size_t i = n / 2; i < n && sampleBytes < budget; ++i) {
         sampleBytes += records[i].qual.size();
         for (uint8_t ch : records[i].qual) {
             ++sampleFreq[ch];
@@ -1965,8 +1979,17 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
         }
 
         if (f == (uint32_t)SAM_QUAL) {
-            /* QUAL uses its dedicated record-level path (coder_qual/fcv2) on the whole
-               block up to QUAL_TRIAL_MAX. */
+            /* QUAL uses its dedicated record-level path (coder_qual/fcv2).  One block's
+               QUAL is enough to rank the coders; capping it keeps the serial
+               file-level trial short (coder_qcm runs at a few MB/s). */
+            /* The whole first block: any smaller or re-spread sample flips the verdict
+               for some files (ctvt_5T1 l8 needs the full ~15 MB to pick fcv2; OG38 l8
+               needs the plain prefix to pick its coder).  It runs once per file. */
+            /* Two-stage, per-file: rank the coders on a cheap 2 MB prefix first.  The
+               prefix verdict is only trusted when the top two coders are >=3% apart;
+               closer than that the ranking flips with the sample size (OG38 l8: 0.27%
+               at 2 MB, fcv2 wins on the block; ctvt_5T1 l8: 2.3% at 2 MB, fcv2 wins on
+               the ~15 MB block), so those files pay for the full-block trial once. */
             const uint32_t qualBudget = (uint32_t)block->getDataLen();
             const uint64_t bufSize = buf.size();
             trials.push_back([block, qualBudget, compressLevel, mode, &info, &qualSelectedFcv2,

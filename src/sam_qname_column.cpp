@@ -23,6 +23,7 @@
 
 #include "sam_qname_column.h"
 
+#include <array>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -36,11 +37,22 @@
 #include "coder/id_int_model.h"
 #include "io_block.h"
 #include "seq_stream_util.h"
+#include "profile_stats.h"
 #include "log/logger.h"
 #include "utils/memory_util.h"
 
 /* Separator characters a read name is built from; each occurring one becomes a sub-stream. */
 static const std::string kIdSplitDefault = "/:= _.,-#\r\t\n";
+
+/* Same set as a 256-entry table.  The per-character std::string::find() call dominated the
+   QNAME analysis (PBGZ_PROFILE: 11.5 ms per 10k-name block, ~2.1 s for a 178-block file). */
+static const std::array<bool, 256> kIdSplitTable = [] {
+    std::array<bool, 256> t{};
+    for (char c : kIdSplitDefault) {
+        t[(uint8_t)c] = true;
+    }
+    return t;
+}();
 
 /* Address of the block's output area, with the sink the coders report into. */
 static std::shared_ptr<coder_io> makeColumnIo(RoughIOBlock* outBlock, const char* name,
@@ -59,7 +71,7 @@ int32_t analyzeQnameFirstLine(const uint8_t* pBuffer, uint32_t bufLen,
     std::vector<int32_t> currentLinePos;
     for (uint32_t i = 0; i < bufLen; ++i) {
         char ch = pBuffer[i];
-        if (kIdSplitDefault.find(ch) != std::string::npos) {
+        if (kIdSplitTable[(uint8_t)ch]) {
             analysis.symbols.push_back(ch);
             currentLinePos.push_back(static_cast<int32_t>(i));
         }
@@ -139,7 +151,7 @@ uint32_t qnameSplitSymbolCount(const uint8_t* data, uint32_t len)
 {
     uint32_t c = 0;
     for (uint32_t i = 0; i < len; ++i) {
-        if (kIdSplitDefault.find((char)data[i]) != std::string::npos) {
+        if (kIdSplitTable[(uint8_t)data[i]]) {
             ++c;
         }
     }
@@ -150,6 +162,7 @@ bool analyzeQnameColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
                         const std::vector<LineTabs>& fieldTabs, int64_t headEndLine,
                         IdSplitAnalysis& analysis)
 {
+    PBGZ_PROF_SCOPE(pbgzprof::QNAME_ANALYZE);
     if (buffer == nullptr || npos.empty()) {
         return false;
     }
@@ -183,10 +196,11 @@ bool analyzeQnameColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
        splittable instead of rejecting them on the first line's extra separators. */
     size_t best = 0;
     uint32_t bestCount = UINT32_MAX;
+    uint32_t maxCount = 0;
     for (size_t i = 0; i < lines.size(); ++i) {
         uint32_t c = 0;
         for (uint32_t k = 0; k < lines[i].len; ++k) {
-            if (kIdSplitDefault.find((char)buffer[lines[i].start + k]) != std::string::npos) {
+            if (kIdSplitTable[(uint8_t)buffer[lines[i].start + k]]) {
                 ++c;
             }
         }
@@ -194,13 +208,20 @@ bool analyzeQnameColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
             bestCount = c;
             best = i;
         }
+        if (c > maxCount) {
+            maxCount = c;
+        }
     }
     if (bestCount == 0) {
         return false;
     }
 
+    /* Homogeneous block: keep the first line's shape, as before (larger, stable
+       context).  Only a mixed-shape block (the ISO case: one format's separators are
+       a superset of another's) switches to the fewest-separator line so both can fit. */
+    const size_t refLine = (bestCount != maxCount) ? best : 0;
     IdSplitAnalysis ref;
-    analyzeQnameFirstLine(buffer + lines[best].start, lines[best].len, ref);
+    analyzeQnameFirstLine(buffer + lines[refLine].start, lines[refLine].len, ref);
     if (ref.symbols.empty()) {
         return false;
     }

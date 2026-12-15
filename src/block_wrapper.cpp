@@ -34,6 +34,7 @@
 #include <zlib.h>
 
 #include "bam_record.h"
+#include "sam_info.h"
 #include "utils/checksum.h"
 
 #if defined(__x86_64__)
@@ -2094,6 +2095,13 @@ namespace {
 
 }  // namespace
 
+int32_t buildBamHeaderFromSamText(const uint8_t* data, size_t len, std::vector<uint8_t>& out)
+{
+    std::map<std::string, int32_t> refIndex;
+    size_t dataStart = len;
+    return buildBamHeaderPayload(data, len, dataStart, refIndex, out);
+}
+
 namespace {
 
 /* Uncompressed payload of one BGZF block; the format caps a block at 64KB. */
@@ -2316,7 +2324,52 @@ int32_t SamToBamConverter::convert(RoughIOBlock* blockPtr)
     if (blockPtr == nullptr) {
         return -1;
     }
-    if (blockPtr->getDataLen() <= 0 || blockPtr->isBamPrebuilt()) {
+    if (blockPtr->getDataLen() <= 0) {
+        return 0;
+    }
+    if (blockPtr->isBamPrebuilt()) {
+        /* A native BAM header from the BAM archive path already establishes the
+           BAM header; recover its reference table too so legacy textual blocks
+           of the same archive can still resolve RNAME/RNEXT. */
+        const uint8_t* b = blockPtr->getBuffer();
+        const size_t blen = (size_t)blockPtr->getDataLen();
+        if (blen >= 4 && memcmp(b, "BAM\1", 4) == 0) {
+            if (blen >= 8) {
+                int32_t lText = 0;
+                memcpy(&lText, b + 4, 4);
+                if (lText >= 0 && (size_t)lText <= blen - 8) {
+                    const uint8_t* p = b + 8 + (size_t)lText;
+                    const uint8_t* end = b + blen;
+                    if (p + 4 <= end) {
+                        int32_t nRef = 0;
+                        memcpy(&nRef, p, 4);
+                        p += 4;
+                        if (nRef >= 0 && nRef <= 100000) {
+                            refIndex.clear();
+                            for (int32_t i = 0; i < nRef; ++i) {
+                                if (p + 4 > end) {
+                                    break;
+                                }
+                                int32_t lName = 0;
+                                memcpy(&lName, p, 4);
+                                p += 4;
+                                if (lName <= 0 || lName > 4096 || p + (size_t)lName + 4 > end) {
+                                    break;
+                                }
+                                std::string name((const char*)p, (size_t)lName);
+                                while (!name.empty() && name.back() == '\0') {
+                                    name.pop_back();
+                                }
+                                refIndex[name] = i;
+                                p += (size_t)lName + 4;
+                            }
+                        }
+                    }
+                }
+            }
+            headerWritten = true;
+            passThrough = false;
+        }
         return 0;
     }
 
@@ -2369,6 +2422,150 @@ int32_t SamToBamConverter::convert(RoughIOBlock* blockPtr)
     memcpy(blockPtr->getBuffer(), bam.data(), bam.size());
     blockPtr->setDataLen((int64_t)bam.size());
     blockPtr->setBamPrebuilt(true);
+    return 0;
+}
+
+int32_t BamToSamConverter::convert(RoughIOBlock* blockPtr)
+{
+    if (blockPtr == nullptr) {
+        return -1;
+    }
+    if (blockPtr->getDataLen() <= 0 || !blockPtr->isBamPrebuilt()) {
+        return 0;   /* SAM header/text block: pass through untouched */
+    }
+
+    const uint8_t* src = blockPtr->getBuffer();
+    const size_t srcLen = (size_t)blockPtr->getDataLen();
+    std::vector<uint8_t> text;
+    std::string line;
+
+    if (srcLen >= 4 && memcmp(src, "BAM\1", 4) == 0) {
+        /* Native BAM header payload: render its header text and missing @SQ lines. */
+        if (srcLen < 8) {
+            return -1;
+        }
+        int32_t lText = 0;
+        memcpy(&lText, src + 4, 4);
+        if (lText < 0 || (size_t)lText > srcLen - 8) {
+            return -1;
+        }
+        const uint8_t* p = src + 8 + (size_t)lText;
+        const uint8_t* end = src + srcLen;
+        if (p + 4 > end) {
+            return -1;
+        }
+        int32_t nRef = 0;
+        memcpy(&nRef, p, 4);
+        p += 4;
+        if (nRef < 0 || nRef > 100000) {
+            return -1;
+        }
+        std::vector<BamRef> refs;
+        refs.reserve((size_t)nRef);
+        for (int32_t i = 0; i < nRef; ++i) {
+            if (p + 4 > end) {
+                return -1;
+            }
+            int32_t lName = 0;
+            memcpy(&lName, p, 4);
+            p += 4;
+            if (lName <= 0 || lName > 4096 || p + (size_t)lName + 4 > end) {
+                return -1;
+            }
+            std::string name((const char*)p, (size_t)lName);
+            while (!name.empty() && name.back() == '\0') {
+                name.pop_back();
+            }
+            p += (size_t)lName;
+            int32_t refLen = 0;
+            memcpy(&refLen, p, 4);
+            p += 4;
+            refs.push_back({name, refLen});
+        }
+        std::set<std::string> sqRefs;
+        const char* hdr = (const char*)src + 8;
+        size_t start = 0;
+        while (start < (size_t)lText) {
+            size_t nl = start;
+            while (nl < (size_t)lText && hdr[nl] != '\n') {
+                ++nl;
+            }
+            std::string hline(hdr + start, nl - start);
+            while (!hline.empty() && hline.back() == '\r') {
+                hline.pop_back();
+            }
+            if (!hline.empty()) {
+                if (hline.rfind("@SQ", 0) == 0) {
+                    const size_t sn = hline.find("SN:");
+                    if (sn != std::string::npos) {
+                        const size_t s = sn + 3;
+                        size_t e = hline.find('\t', s);
+                        if (e == std::string::npos) {
+                            e = hline.size();
+                        }
+                        sqRefs.insert(hline.substr(s, e - s));
+                    }
+                }
+                text.insert(text.end(), hline.begin(), hline.end());
+                text.push_back('\n');
+            }
+            start = nl + 1;
+        }
+        for (const BamRef& r : refs) {
+            if (sqRefs.find(r.name) != sqRefs.end()) {
+                continue;
+            }
+            std::string sq = "@SQ\tSN:" + r.name + "\tLN:" + std::to_string(r.len) + "\n";
+            text.insert(text.end(), sq.begin(), sq.end());
+        }
+    } else {
+        std::vector<BamRef> refs;
+        {
+            const std::vector<ChromosomeInfo>& all =
+                SamInfo::getInstance().getAllChromosomeInfo();
+            refs.reserve(all.size());
+            for (size_t i = 0; i < all.size(); ++i) {
+                refs.push_back({all[i].name, (int32_t)all[i].length});
+            }
+        }
+        text.reserve(srcLen * 3 / 2 + 64);
+        size_t pos = 0;
+        while (pos + 4 <= srcLen) {
+            int32_t size = 0;
+            memcpy(&size, src + pos, 4);
+            if (size <= 0 || (size_t)size > srcLen - pos - 4 || size > (1 << 30)) {
+                LOG_ERROR("BamToSamConverter: block(%ld): bad record length %d at offset %zu",
+                          (long)blockPtr->getBlockId(), size, pos);
+                return -1;
+            }
+            line.clear();
+            if (0 != bamRecordToSamLine(src + pos + 4, size, refs, line)) {
+                LOG_ERROR("BamToSamConverter: block(%ld): failed to render record at offset %zu",
+                          (long)blockPtr->getBlockId(), pos);
+                return -1;
+            }
+            text.insert(text.end(), line.begin(), line.end());
+            text.push_back('\n');
+            pos += 4 + (size_t)size;
+        }
+        if (pos != srcLen) {
+            LOG_ERROR("BamToSamConverter: block(%ld): trailing %zu bytes",
+                      (long)blockPtr->getBlockId(), srcLen - pos);
+            return -1;
+        }
+    }
+
+    if (text.size() > (size_t)blockPtr->getBufferSize()) {
+        if (0 != blockPtr->ensureCapacity(text.size())) {
+            LOG_ERROR("BamToSamConverter: output buffer grow failed");
+            return -1;
+        }
+    }
+    if (!text.empty()) {
+        memcpy(blockPtr->getBuffer(), text.data(), text.size());
+    }
+    blockPtr->setDataLen((int64_t)text.size());
+    blockPtr->setBamPrebuilt(false);
     return 0;
 }
 
@@ -2516,14 +2713,6 @@ int32_t BamWriter::writeBlock(RoughIOBlock* blockPtr) {
      * BAM header built by SamToBamConverter.
      */
     if (!passThrough && blockPtr->isBamPrebuilt()) {
-        headerWritten = true;
-        return bgzfWrite(buffer, (size_t)dataLen);
-    }
-
-    /* A BINARY block from the BAM structured path carries raw BAM records (the
-       per-block binary fallback).  Frame them like a prebuilt block; they are not
-       SAM text. */
-    if (!passThrough && blockPtr->getBlockType() == BINARY) {
         headerWritten = true;
         return bgzfWrite(buffer, (size_t)dataLen);
     }

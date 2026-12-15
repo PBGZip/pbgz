@@ -29,7 +29,7 @@
 #include <unordered_map>
 #include <functional>
 
-#include "codec_actuator.h"
+#include "alignment_actuator.h"
 #include "coder.h"
 #include "coder_io.h"
 #include "reference.h"
@@ -180,7 +180,7 @@ private:
     size_t                count_ = 0;
 };
 
-class SamCodecActuator : public CodecActuator {
+class SamCodecActuator : public AlignmentCodecActuator {
 public:
     SamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr, Reference* pRefeGene = nullptr);
     virtual ~SamCodecActuator() override;
@@ -199,13 +199,20 @@ public:
     // Field-by-field decompression
     /* One line's fields, in order, appended to the output block (see decodeSamFields). */
     int32_t decodeSamFields(uint32_t lineNo, uint32_t fieldCount, Json::Value& streams,
-                            RoughIOBlock* outputBlock, uint8_t* pBaseOut, uint32_t& totalBaseLen,
-                            SamLineDecodeState& st);
+                            RoughIOBlock* outputBlock, uint8_t*& pBaseOut,
+                            uint32_t& totalBaseLen, SamLineDecodeState& st);
+
+    /* Copy one pre-decoded POS/CIGAR/PNEXT field, or -1 when not cached. */
+    int32_t copyPreDecodedField(uint32_t fieldIdx, uint32_t lineNo, RoughIOBlock* outputBlock);
 
     int32_t decompressSamByFields(RoughIOBlock* outputBlock);
 
     /* initDecoder's per-field setup: ID/QNAME, SEQ, and the lazily-decoded offset-only columns. */
     int32_t initIdFieldDecoders(Json::Value& idMeta);
+    int32_t initIdDecoder(uint32_t i, const Json::Value& m, const std::string& coderName,
+                          uint32_t dstLength);
+    int32_t initIdStreamState(uint32_t i, const Json::Value& m, uint32_t dstLength);
+    int32_t initIdDedupStream(Json::Value& idMeta);
     int32_t initSeqFieldDecoders(Json::Value& baseMeta, uint32_t idx, RoughIOBlock* outputBlock);
     bool recordDeferredFieldOffset(uint32_t idx, Json::Value& fieldMeta);
     int32_t initDecoder(RoughIOBlock* outputBlock);
@@ -220,6 +227,16 @@ public:
     int32_t collectOptionTags(OptionParseState& st);
 
     int32_t compressOptionField(uint32_t& fieldSrcLen, Json::Value& fieldMeta);
+    bool encodeOptionTagBlob(const std::vector<uint8_t>& blob, std::vector<uint8_t>& bytes,
+                             Json::Value& coderMeta, uint32_t& dst);
+    int32_t encodeOptionIdStream(const OptionParseState& opt, Json::Value& streams,
+                                 uint32_t& totalDst);
+    int32_t encodeOptionTagColumn(uint32_t t, const OptionParseState& opt,
+                                  const std::unordered_map<std::string, std::string>& layoutPlan,
+                                  const std::vector<uint8_t>& derivedFlags,
+                                  const std::string& derivedExcs,
+                                  bool derivedReady, bool& usedDerivedEncoding,
+                                  Json::Value& streams, uint32_t& totalDst);
     int32_t decompressOptionField(uint32_t lineNo, uint8_t splitFlag, RoughIOBlock* outputBlock,
                                   const Json::Value& fieldMeta);
 
@@ -237,6 +254,22 @@ public:
 
     int32_t decompressBase(uint32_t fieldIdx, Json::Value& fieldMeta, uint8_t*& pBaseOut, uint32_t lineNo,
                                     uint32_t& totalBaseLen, RoughIOBlock* outputBlock);
+    void writeDirectBases(const uint8_t* src, int32_t len, bool litBases, RoughIOBlock* outputBlock);
+    int32_t readBaseDirectStream(uint32_t fieldIdx, uint32_t lineNo, uint32_t actualBaseLen,
+                                 bool isRawSplit, bool isSplit, bool litBases,
+                                 RoughIOBlock* outputBlock);
+    int32_t decompressBaseWhole(uint32_t fieldIdx, Json::Value& fieldMeta, uint32_t lineNo,
+                                RoughIOBlock* outputBlock, uint8_t*& pBaseOut);
+    bool findBaseReferencePos(uint32_t lineNo, bool isSelfReference, int64_t& refeMappedPos,
+                              int& selfRefWi);
+    int32_t decodeBaseSplitStream(uint32_t fieldIdx, uint32_t lineNo, uint32_t actualBaseLen,
+                                  int64_t refeMappedPos, int selfRefWi, bool isSelfReference,
+                                  bool litBases, RoughIOBlock* outputBlock);
+    int32_t decodeBaseSingleStream(uint32_t fieldIdx, uint32_t lineNo, uint32_t actualBaseLen,
+                                   int64_t refeMappedPos, int selfRefWi, bool isSelfReference,
+                                   bool isRawSplit, bool litBases, RoughIOBlock* outputBlock);
+    int32_t decompressBaseStreams(uint32_t fieldIdx, Json::Value& fieldMeta, uint32_t lineNo,
+                                  uint32_t& totalBaseLen, RoughIOBlock* outputBlock);
 
     /* Read one record's bytes from the SEQ match stream; sliced from matchBlockBuffer when
        matchBlockDecode, else decoded per line. Returns bytes, or -1. */
@@ -320,6 +353,8 @@ public:
     void initMetaInfo();
 
 private:
+    friend class SamOptionStripEncoder;
+
     int32_t preAnalysisIdLine(uint8_t* buffer, uint32_t length);
 
     int32_t preAnalysisIdFirstLine(uint8_t* buffer, uint32_t length);
@@ -361,19 +396,6 @@ private:
 
     int32_t compressCigar(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta);
 
-    /* The coder type chosen by preprocessing; returns fallback when the engine provides none or the decision is not yet made. */
-    CoderType pickedCoderFor(uint32_t fieldIdx, CoderType fallback) const;
-
-    /* The SEQ match stream coder chosen once per file by the codec pre-selection (see seqMatchCoderFor). */
-    CoderType seqMatchCoderFor();
-
-    /* Two-stage SEQ match coder probe: samples a few blocks, compares coder_fc,
-       coder_arith_ctx and order-1, and keeps the file-level verdict in PreprocessInfo. */
-    CoderType chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
-                                  bool fastCandidate, uint64_t blockId, bool& noPack);
-
-    /* The file-level preprocessing result, or nullptr when there is no engine to hold one. */
-    PreprocessInfo* preprocessInfoMut() const;
 
 
     /* Parses a CIGAR string into an ordered list of (op, len) operations. */
@@ -474,6 +496,7 @@ private:
     };
 
     bool buildBlockConsensus(uint32_t fieldIdx, BlockConsensus& out);
+    bool buildBlockConsensusAttempt(uint32_t fieldIdx, bool preferWholeSpan, BlockConsensus& out);
 
     /* SEQ coded against a block-built consensus, or the plain path when there is none (see compressBaseSelfRef). */
     int32_t compressBaseSelfRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta);
@@ -488,6 +511,23 @@ private:
                                  CoderType forcedCoder = CoderType::COUNT);
 
     int32_t compressBaseWithRef(uint32_t fieldIdx, uint32_t& fieldSrcLen, Json::Value& fieldMeta);
+    int32_t encodeSeqMatchBlock(Json::Value& fieldMeta, Json::Value& metaSubs,
+                                Json::Value& metaStreams, uint32_t& totalSrcLen,
+                                uint32_t& totalDstLen, int64_t srcLen, bool splitLayout,
+                                const std::vector<uint8_t>& splitMatchBuf,
+                                const std::vector<uint8_t>& splitRawBuf,
+                                const std::vector<uint8_t>& matBuf,
+                                const std::vector<uint8_t>& insBuf, uint8_t* matchBuffer,
+                                uint32_t matchLen, coder_io* matchIo);
+    int32_t writeSeqSelfReferenceStreams(Json::Value& fieldMeta, Json::Value& metaStreams,
+                                         uint32_t& totalDstLen);
+    int32_t finishSeqReferenceStreams(Json::Value& fieldMeta, Json::Value& metaSubs,
+                                      Json::Value& metaStreams,
+                                      std::vector<SeqExceptionClass>& excClasses,
+                                      std::vector<uint8_t>& excPresent,
+                                      const std::vector<uint32_t>& nPosRaw,
+                                      const std::vector<uint32_t>& nPosNonRaw,
+                                      uint32_t& totalSrcLen, uint32_t& totalDstLen);
     /* One SEQ exception sub-stream: encode its positions and describe it in `streamMeta`. */
     int32_t writeSeqExceptionStream(SeqExceptionClass& exc, uint8_t ch, const char* sname,
                                     uint32_t srcLen, const uint8_t* src, uint32_t runCount,
@@ -548,20 +588,11 @@ private:
 
     int32_t buildSamIndex();
 
-    /* Whether the SEQ column may be coded against the loaded reference (see referenceUsableForSeq); cached per instance. */
-    bool referenceUsableForSeq();
-
  private:
     int64_t headEndLine;
     uint32_t samLine;
     /* Every content line's tab positions, indexed by line number minus headEndLine (see LineTabs). */
     std::vector<LineTabs> contentPos;
-
-    Reference* pRefeGene;
-
-    /* referenceUsableForSeq's cached verdict; false until it has been taken. */
-    bool refeUsableChecked = false;
-    bool refeUsableForSeq = false;
 
     /* The block consensus the SEQ column is currently coded against, or null (see compressBaseSelfRef). */
     const BlockConsensus* seqSelfRef = nullptr;
@@ -736,6 +767,18 @@ private:
     /* Per record, whether it has an OPTION column at all (see decodeOptionStripColumn). */
     std::vector<uint8_t> optionRecPresent;
     bool optionCacheEmpty = true;
+
+    struct OptionStripSegment {
+        bool verbatim = false;
+        std::string prefix;
+    };
+    std::shared_ptr<coder> openOptionSubStream(const Json::Value& meta, uint32_t at, uint32_t len);
+    int32_t appendOptionStripTyped(const Json::Value& seq,
+                                   const std::vector<OptionStripSegment>& seqSegs,
+                                   const std::vector<uint8_t>& typedValsBuf, uint32_t& typedPos);
+    int32_t appendOptionStripText(const Json::Value& seq, const uint8_t* tmp, uint32_t valsEnd,
+                                  const std::vector<OptionStripSegment>& seqSegs,
+                                  std::vector<uint32_t>& valueStarts);
 
     /* tag_split ("mode":"tag_split") state, decoded once per block and reassembled per line. */
     struct OptionTagCol {

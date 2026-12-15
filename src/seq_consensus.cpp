@@ -59,8 +59,7 @@ bool SeqConsensusBuilder::selectWindows()
        (the l5 consensus hits top out around 124 KB).  Anything wider -- including the
        l8 blocks whose span is under maxWindowBases but already ~10x the l5 span -- uses
        the dense-window search instead of one mostly-empty window. */
-    const int64_t wholeSpanCap = std::min<int64_t>(opt_.maxWindowBases, 256LL << 10);
-    if (span <= wholeSpanCap) {
+    if (opt_.preferWholeSpan && span <= opt_.maxWindowBases) {
         SeqConsensusWindow w;
         w.windowStart = winStart;
         w.windowBases = span;

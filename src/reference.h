@@ -30,6 +30,8 @@
 #include <thread>
 #include <vector>
 #include <json/json.h>
+#include <map>
+#include <mutex>
 #include "utils/guard_bar.h"
 #include "utils/checksum.h"
 #include "io_wrapper.h"
@@ -111,8 +113,16 @@ public:
     /// @brief Set a prebuilt NI index to load instead of re-reading the FASTA.
     void setNiFile(const std::string& niFile) { niIndexFile = niFile; }
 
+    /// @brief Demand mode: seek+read the NI squash on demand and skip the whole-payload checksum /
+    ///        matched array.  Used when -n (the reference is not packed into the archive).
+    void setDemandMode(bool on) { demandMode = on; }
+    bool isDemandMode() const { return demandMode; }
+
     /// @brief Load compressed reference data from an NI file.
     bool loadFromNiFile(const std::string& niFile);
+
+    /// @brief Demand variant: seek+read the squash, read only the metadata (and NI v2 index).
+    bool loadFromNiFileDemand(const std::string& niFile);
 
     /// @brief Return true when a path holds a pbgz NI index.
     static bool isNiFile(const std::string& file);
@@ -131,6 +141,10 @@ public:
 
     /// @brief Get 2-bit encoded bases for the given position range.
     void getStretch2Bits1Char(uint8_t* out, uint32_t outLength, uint64_t actgPos);
+
+    /* Copyout helpers shared by the flat and demand paths. */
+    void squashStretch2Bits(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff);
+    void squashStretchActg(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff);
 
     /// @brief Convert 2-bit encoded data to ACTG characters.
     void getActgFrom2Bits(const uint8_t* src2Bit, uint32_t src2BitsLen, uint8_t* dstActg);
@@ -242,6 +256,27 @@ private:
 
     // Length of the reference encoding buffer
     int64_t refGeneSquashlen;
+
+    // Demand (seek+read) state for an NI-backed reference.  Kept behind a shared_ptr
+    // so Reference stays copy-constructible (the tests return it by value).
+    bool demandMode = false;
+    struct SquashBlock {
+        std::vector<uint8_t> data;
+        uint64_t stamp = 0;
+    };
+    struct SquashCacheState {
+        int fd = -1;
+        int64_t squashOffset = 0;
+        int64_t squashLen = 0;
+        int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per block */
+        size_t capacity = 32;             /* 32 blocks = 128 MB per Reference */
+        std::mutex mutex;
+        std::map<uint64_t, SquashBlock> blocks;
+        uint64_t clock = 0;
+        ~SquashCacheState();
+    };
+    std::shared_ptr<SquashCacheState> squashCacheState;
+    bool readSquashBytes(int64_t byteOff, size_t len, uint8_t* out);
 
     // One byte per squash byte, set to 1 once covered by a read; written by worker threads.
     std::atomic<uint8_t>* refGeneSquashMatched;

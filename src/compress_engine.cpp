@@ -39,6 +39,13 @@
    (the binary fallback is skipped) so structured-only sizes can be measured. */
 static constexpr bool kBamStructuredOnly = false;
 
+/* Raw-BAM whole-block FC fallback is only worthwhile on blocks with many missing-SEQ
+   records; trialling it on every block costs ~75% more compression time for a small
+   size gain.  Trigger it on high missing-SEQ blocks, plus a deterministic periodic
+   sample to catch an isolated profitable block. */
+static constexpr uint32_t kBamFallbackHighMissingPct = 50;
+static constexpr uint32_t kBamFallbackSampleEvery = 16;
+
 #include <bzlib.h>
 
 int32_t CompressEngine::init() {
@@ -205,8 +212,7 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
-    const bool bamPerBlock = (getenv("PBGZ_BAM_PERBLOCK") != nullptr);
-    if (bamActuator != nullptr && !kBamStructuredOnly && !bamPerBlock &&
+    if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
         MemoryUtil::safeDeleteClass(bamActuator);
         inBlockPtr->setBlockType(BINARY);
@@ -238,6 +244,14 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
     return actuator;
 }
 
+void CompressEngine::coderBlockDone(int64_t blockId)
+{
+    if (blockId < 0) {
+        return;
+    }
+    preprocessInfo.markSeqNoRefBlockDone((uint32_t)blockId);
+}
+
 int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPtr,
                                      RoughIOBlock* outBlockPtr) {
     int32_t ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
@@ -248,8 +262,15 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     const bool bamRecheckBlock =
         bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
-    const bool bamPerBlock = (getenv("PBGZ_BAM_PERBLOCK") != nullptr);
-    auto tryBinaryFallback = [&](const char* label, bool bam) {
+    SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
+    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    uint32_t bamMissing = 0;
+    uint32_t bamRecords = 0;
+    if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr) {
+        bamMissing = bamActuator->getCodecActuator()->missingSeqCount();
+        bamRecords = bamActuator->getCodecActuator()->recordCount();
+    }
+    auto tryBinaryFallback = [&](const char* label, bool bam, bool updateTrialMode) {
         /* The binary coder can emit close to (or slightly above) the input size; a
            scratch block sized only by the configured block size overflows for the
            larger BAM blocks and corrupts the heap. */
@@ -280,17 +301,19 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
             outBlockPtr->setBlockId(inBlockPtr->getBlockId());
             inBlockPtr->setBlockType(BINARY);
             if (parameter.verbose) {
-                fprintf(stderr, "[block %ld] %s: columns %zu bytes, binary %zu bytes -> binary\n",
-                        (long)inBlockPtr->getBlockId(), label, colLen, binLen);
+                fprintf(stderr, "[block %ld] %s: missing=%u/%u columns %zu bytes, binary %zu bytes -> binary\n",
+                        (long)inBlockPtr->getBlockId(), label, bamMissing, bamRecords,
+                        colLen, binLen);
             }
         } else {
             inBlockPtr->setBlockType(originalType);
             if (parameter.verbose) {
-                fprintf(stderr, "[block %ld] %s: columns %zu bytes, binary %zu bytes -> columns\n",
-                        (long)inBlockPtr->getBlockId(), label, colLen, binLen);
+                fprintf(stderr, "[block %ld] %s: missing=%u/%u columns %zu bytes, binary %zu bytes -> columns\n",
+                        (long)inBlockPtr->getBlockId(), label, bamMissing, bamRecords,
+                        colLen, binLen);
             }
         }
-        if (bam) {
+        if (bam && updateTrialMode) {
             const int32_t curMode = preprocessInfo.bamTrialMode.load(std::memory_order_relaxed);
             if (curMode == -1) {
                 preprocessInfo.bamColSum.fetch_add(colLen, std::memory_order_relaxed);
@@ -322,16 +345,26 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         }
     };
 
-    SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
     if (samActuator == nullptr) {
-        BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
-        if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr &&
-            !kBamStructuredOnly &&
-            bamActuator->getCodecActuator()->usedMissingSeq() &&
-            (bamPerBlock ||
-             preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == -1 ||
-             bamRecheckBlock)) {
-            tryBinaryFallback("BAM", true);
+        if (bamActuator == nullptr || bamActuator->getCodecActuator() == nullptr ||
+            kBamStructuredOnly || bamMissing == 0) {
+            return ret;
+        }
+        const int32_t mode = preprocessInfo.bamTrialMode.load(std::memory_order_relaxed);
+        const bool warmupBlock = (bamBlockId >= 1 && bamBlockId <= 4);
+        const bool highMissing =
+            bamRecords > 0 &&
+            (uint64_t)bamMissing * 100 >= (uint64_t)bamRecords * kBamFallbackHighMissingPct;
+        const bool periodicSample = (bamBlockId % kBamFallbackSampleEvery) == 0;
+        const bool trial = bamRecheckBlock || highMissing || periodicSample ||
+                           (mode == -1 && warmupBlock);
+        if (trial) {
+            /* The global binary/columns verdict is driven only by the first four
+               blocks; localized fallback trials still choose binary per block when
+               cheaper, but must not flip the whole file to binary. */
+            const bool updateMode =
+                (bamRecheckBlock || (mode == -1 && warmupBlock));
+            tryBinaryFallback("BAM", true, updateMode);
         }
         return ret;
     }
@@ -339,7 +372,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         !samActuator->getCodecActuator()->usedMissingSeq()) {
         return ret;
     }
-    tryBinaryFallback("SAM", false);
+    tryBinaryFallback("SAM", false, false);
 }
 
 /*
@@ -854,6 +887,9 @@ bool CompressEngine::initReference() {
         const bool needIndex =
             (parameter.inputFile == STDIN) ||
             !BlockUtil::isSAMBlock(BlockUtil::detectInputFileType(parameter.inputFile));
+        /* --refunpack (-n) does not pack the reference, so a BAM/SAM run can read the
+           NI squash on demand instead of loading it whole. */
+        pRefGene->setDemandMode(parameter.isUnpackRef && !needIndex);
         const bool ok = needIndex ? pRefGene->makeIndex() : pRefGene->makeSquashIndex();
         if (!ok) {
             LOG_ERROR("Build reference index from %s failed.", parameter.referenceGenic.c_str());

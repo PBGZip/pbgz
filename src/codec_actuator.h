@@ -31,6 +31,7 @@
 #include "pbgz_engine.h"
 #include "coder_factory.h"
 #include "field_coder_config.h"
+#include <utility>
 
 class CodecActuator {
 
@@ -47,6 +48,10 @@ public:
 
     /* Aggregation point for this block's out-of-bounds errors; see Actuator::ioError(). */
     const coder_err_sink& ioError() const { return ioErrSink; }
+
+    /* Supply metadata already decoded by the engine (e.g. actuator selection). */
+    void setMeta(const Json::Value& decoded) { meta = decoded; }
+    void setMeta(Json::Value&& decoded) { meta = std::move(decoded); }
 
 protected:
     /* Compression level from engine parameters; 0 when there is no engine, so each

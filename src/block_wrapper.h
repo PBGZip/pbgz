@@ -558,6 +558,22 @@ int32_t bamRecordToSamLine(const uint8_t* data, int32_t size,
                            const std::vector<BamRef>& refs, std::string& line);
 
 /*
+ * Build a BAM header payload (magic, header text, reference list) from SAM header text.
+ * Returns 0 on success. Used when a native BAM header is emitted for -b.
+ */
+int32_t buildBamHeaderFromSamText(const uint8_t* data, size_t len, std::vector<uint8_t>& out);
+
+/*
+ * Convert a native BAM block produced by BamDecompressActuator into SAM text.
+ * Non-BAM blocks pass through untouched. Single-threaded by contract: one converter
+ * instance is owned by the BAM->SAM conversion stage thread.
+ */
+class BamToSamConverter {
+public:
+    int32_t convert(RoughIOBlock* blockPtr);
+};
+
+/*
  * Worker-side render of a raw-record BAM block: rebuild the SAM text, recompute npos and set the MD5. Returns 0 on success.
  */
 int32_t bamRenderRawBlockToText(RoughIOBlock* blockPtr);
