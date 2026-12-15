@@ -2108,34 +2108,44 @@ namespace {
 const size_t kBgzfBlockBytes = 65536;
 
 /*
+ * libdeflate compressors are reusable but not thread-safe, so each deflate worker
+ * thread keeps its own instance.  Level 6 matches zlib's Z_DEFAULT_COMPRESSION.
+ */
+const int kBgzfCompressLevel = 6;
+
+struct BgzfDeflater {
+    libdeflate_compressor* compressor;
+    BgzfDeflater() : compressor(libdeflate_alloc_compressor(kBgzfCompressLevel)) {}
+    ~BgzfDeflater() {
+        if (compressor != nullptr) {
+            libdeflate_free_compressor(compressor);
+        }
+    }
+};
+
+/*
  * Deflate one chunk into a complete BGZF block (gzip header with "BC" extra field, deflate payload, crc32/isize trailer).
- * Every call owns its z_stream, so a batch of blocks can be deflated concurrently.
+ * Each worker thread reuses its own libdeflate compressor across blocks.
  */
 int32_t bgzfCompressBlock(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out)
 {
-    z_stream zs;
-    memset(&zs, 0, sizeof(zs));
-    /* Raw deflate stream: the gzip header/trailer is assembled by the BGZF block itself */
-    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        LOG_ERROR("BamWriter: deflateInit2 failed.");
+    thread_local BgzfDeflater deflater;
+    if (deflater.compressor == nullptr) {
+        LOG_ERROR("BamWriter: libdeflate_alloc_compressor failed.");
         return -1;
     }
 
-    out.resize(deflateBound(&zs, (uLong)srcLen) + 26);   /* + 18 header + 8 trailer */
-    zs.next_in = (Bytef*)src;
-    zs.avail_in = (uInt)srcLen;
-    zs.next_out = out.data() + 18;   /* leave room for the 18-byte gzip header */
-    zs.avail_out = (uInt)(out.size() - 18);
-    const int rc = deflate(&zs, Z_FINISH);
-    if (rc != Z_STREAM_END) {
-        LOG_ERROR("BamWriter: deflate block failed, rc=%d.", rc);
-        deflateEnd(&zs);
+    const size_t bound = libdeflate_deflate_compress_bound(deflater.compressor, srcLen);
+    out.resize(bound + 26);   /* + 18 header + 8 trailer */
+    /* Raw deflate stream: the gzip header/trailer is assembled by the BGZF block itself. */
+    const size_t compLen = libdeflate_deflate_compress(
+        deflater.compressor, src, srcLen, out.data() + 18, bound);
+    if (compLen == 0) {
+        LOG_ERROR("BamWriter: libdeflate deflate block failed.");
         return -1;
     }
-    const size_t compLen = (out.size() - 18) - zs.avail_out;
-    deflateEnd(&zs);
 
-    const uint32_t crc = crc32(0L, src, (uInt)srcLen);
+    const uint32_t crc = (uint32_t)libdeflate_crc32(0, src, srcLen);
     const uint32_t total = (uint32_t)(18 + compLen + 8);
     const uint8_t header[18] = {
         0x1f, 0x8b, 0x08, 0x04,          /* gzip magic + deflate + FEXTRA */
