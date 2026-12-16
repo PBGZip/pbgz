@@ -24,7 +24,7 @@ bool isInt(char t)
     return t == 'c' || t == 'C' || t == 's' || t == 'S' || t == 'i' || t == 'I';
 }
 
-int64_t readInt(const uint8_t* p, uint32_t n, char type)
+int64_t readInt(const uint8_t* p, uint32_t /*n*/, char type)
 {
     switch (type) {
         case 'c': { int8_t v = 0; std::memcpy(&v, p, 1); return v; }

@@ -373,6 +373,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         return ret;
     }
     tryBinaryFallback("SAM", false, false);
+    return ret;
 }
 
 /*

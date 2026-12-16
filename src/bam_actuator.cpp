@@ -898,7 +898,7 @@ private:
         derivedMd.clear(); derivedNm = 0; derivedScratch.clear(); derivedOps.clear();
         recSeqOff = 0; recCigOff = 0;
         key.clear(); typeKey.clear();
-        tagPre = (owner_.pbgzEngine != nullptr) ? owner_.pbgzEngine->getPreprocessInfo() : nullptr;
+        tagPre = (owner_.pbgzEngine != nullptr) ? owner_.pbgzEngine->getPreprocessInfoMut() : nullptr;
         earlyLayout = (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
         tagBlockId = (uint32_t)owner_.inBlockPtr->getBlockId();
         constexpr uint32_t kWarm = 64;
@@ -2286,7 +2286,7 @@ int32_t BamCodecActuator::encodeLseqColumn(Json::Value& streamMeta)
             }
         }
         cOff += nOps;
-        if (derived != cols->lSeq[r]) {
+        if (derived != (uint32_t)cols->lSeq[r]) {
             excLine.push_back(r);
             excLen.push_back(cols->lSeq[r]);
         }
@@ -2407,7 +2407,7 @@ int32_t BamCodecActuator::selectNoRefLayout(const std::vector<uint8_t>& codes,
     };
 
     PreprocessInfo* noRefPre =
-        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
+        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfoMut() : nullptr;
     if (noRefPre == nullptr) {
         return decide();
     }
@@ -2699,7 +2699,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
     }
 
     const bool xorPayload = (compressMode() == PBGZ_MODE_ARCHIVE);
-    PreprocessInfo* preInfo = (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
+    const PreprocessInfo* preInfo = (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const bool splitIns = xorPayload && anyRef && preInfo != nullptr &&
                           preInfo->seqSplitMode.load(std::memory_order_relaxed) == 1;
     std::vector<uint8_t> diff;
@@ -3316,7 +3316,7 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<SeqConsensusWindo
 
     /* Long-read files have a file-level SAM trial verdict; honour it.  Short-read
        files skip that trial, so fall back to the per-block I/S share. */
-    PreprocessInfo* sPre =
+    const PreprocessInfo* sPre =
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const int32_t fileSplit =
         (sPre != nullptr) ? sPre->seqSplitMode.load(std::memory_order_relaxed) : -1;

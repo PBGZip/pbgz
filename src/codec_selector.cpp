@@ -1451,7 +1451,6 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
         bool useSplit = false;
         uint32_t singleSize = 0;
         uint32_t splitSize = 0;
-        const bool longReads = (maxSeqLen > 1024);
         const uint64_t totalBases = (uint64_t)mat.size() + (uint64_t)ins.size();
         const bool enoughIns = (!ins.empty()) && (totalBases > 0) &&
                                ((uint64_t)ins.size() * 10 >= totalBases * 1);

@@ -3220,18 +3220,6 @@ int32_t SamCodecActuator::writeSeqRawSplitStreams(const uint8_t* mat, uint32_t m
     return 0;
 }
 
-/* The 2-bit code a SEQ character stands for, or -1 (order matches actgSquash / atcg4). */
-static int atcgIndexOf(uint8_t ch)
-{
-    switch (ch) {
-        case 'A': return 0;
-        case 'C': return 1;
-        case 'T': return 2;
-        case 'G': return 3;
-        default: return -1;
-    }
-}
-
 bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool preferWholeSpan,
                                                     BlockConsensus& out)
 {
