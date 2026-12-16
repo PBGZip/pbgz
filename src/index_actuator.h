@@ -57,6 +57,15 @@ private:
 
     int32_t decodeAndBuildIndex(uint32_t lineNum);
 
+    int32_t decodeBamColumn(const Json::Value& sm, const std::string& name,
+                            const uint8_t* payload, uint32_t dst, uint32_t src,
+                            std::vector<uint8_t>& raw);
+    int32_t decodeBamAndBuildIndex(const Json::Value& bamMeta);
+    int32_t decodeBamBinaryAndBuildIndex(const Json::Value& streamsMeta);
+    int32_t buildIndexFromArrays(const std::vector<uint16_t>& flags,
+                                 const std::vector<uint16_t>& chrs,
+                                 const std::vector<uint32_t>& mapPos);
+
     int64_t headEndLine;
 
     // Decoder objects (the coder is taken from each stream's meta)

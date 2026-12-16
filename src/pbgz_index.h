@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <set>
@@ -36,18 +37,27 @@ public:
 
     static BlockPosition& getInstance();
 
-    const std::map<uint32_t, int64_t>& getBlockPosition() {
+    std::map<uint32_t, int64_t> getBlockPosition() {
+        std::lock_guard<std::mutex> lock(mutex_);
         return blockPositions;
     }
 
     int64_t getBlockPosition(uint32_t blockId) {
-        if (blockPositions.find(blockId) == blockPositions.end()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = blockPositions.find(blockId);
+        if (it == blockPositions.end()) {
             return -1;
         }
-        return blockPositions[blockId];
+        return it->second;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        blockPositions.clear();
     }
 
 private:
+    mutable std::mutex mutex_;
     std::map<uint32_t, int64_t> blockPositions;
 };
 
@@ -67,6 +77,11 @@ struct SamIndexItem{
     bool operator<(const SamIndexItem& other) const {
         return referenceMapPos < other.referenceMapPos;
     }
+};
+
+struct BlockIndexRow {
+    uint16_t chrIndex = 0;
+    SamIndexItem item;
 };
 
 class SamIndex {
@@ -90,11 +105,24 @@ public:
     }
 
     void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
         samIndexList.clear();
+        blockIndex.clear();
+        buildMode = false;
     }
+
+    /* Ordered build mode for the index command and `compress -i`: workers append
+       entries per block; the writer thread takes and emits one block at a time
+       in block order, so only in-flight blocks are cached. */
+    void beginBuild();
+    std::vector<BlockIndexRow> takeBlockIndex(uint32_t blockId);
+    bool isBuildMode() const { return buildMode; }
 
     void updateFileOffsetsFromBlockPosition();
 
 private:
+    mutable std::mutex mutex_;
     std::map<uint16_t, std::vector<SamIndexItem>> samIndexList;
+    bool buildMode = false;
+    std::map<uint32_t, std::vector<BlockIndexRow>> blockIndex;
 };

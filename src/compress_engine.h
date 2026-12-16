@@ -33,6 +33,7 @@
 #include "preprocess_info.h"
 #include "codec_selector.h"
 #include <atomic>
+#include <cstdio>
 
 class CompressEngine : public CodecEngine {
 public:
@@ -109,6 +110,8 @@ protected:
 
     virtual int32_t startEnginePostProc() override;
 
+    virtual void writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) override;
+
     virtual  Actuator* createActuator(RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) override;
 
     virtual Actuator* actuatorPreProc(Actuator* actuator, RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) override;
@@ -126,6 +129,13 @@ protected:
     void emitQualPrior();
 
     virtual void writeFilePostProc(BlockWriter* blockWriter) override;
+
+    /* Incremental `<output>.pbgzi` writer on the writer thread: each block's cached
+       index rows are emitted when that block is written, in block order. */
+    void flushIndexBlock(uint32_t blockId);
+    FILE* indexFile = nullptr;
+    std::string indexFileName;
+    bool indexFileOpened = false;
 
     virtual void printTailInfo(Timer& costTimer) override {
         PbgzManager::getInstance().printTailInfo(costTimer, true);

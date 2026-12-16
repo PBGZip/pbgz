@@ -214,6 +214,19 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
+        if (parameter.isMakeIndex) {
+            const auto cols = inBlockPtr->getBamColumns();
+            const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+            const size_t dataLen = (size_t)inBlockPtr->getDataLen();
+            if (offset <= dataLen &&
+                buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
+                                            dataLen - offset,
+                                            (uint32_t)inBlockPtr->getBlockId(),
+                                            this) != 0) {
+                LOG_ERROR("Build BAM index failed for raw fallback block %ld",
+                          (long)inBlockPtr->getBlockId());
+            }
+        }
         MemoryUtil::safeDeleteClass(bamActuator);
         inBlockPtr->setBlockType(BINARY);
         BinaryCompressActuator* binaryActuator =
@@ -855,21 +868,84 @@ void CompressEngine::emitQualPrior() {
              (double)dstLen * 100.0 / (double)prior.size(), (long)offset);
 }
 
-void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
-    CodecEngine::writeFilePostProc(blockWriter);
-    // make index
+void CompressEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) {
+    const uint32_t blockId = (outblockPtr != nullptr) ? (uint32_t)outblockPtr->getBlockId() : 0;
+    CodecEngine::writeOneBlock(blockWriter, outblockPtr);
     if (parameter.isMakeIndex) {
-        std::string indexFileName = parameter.outputFile + ".pbgzi";
+        flushIndexBlock(blockId);
+    }
+}
+
+void CompressEngine::flushIndexBlock(uint32_t blockId) {
+    if (!parameter.isMakeIndex) {
+        return;
+    }
+    if (!indexFileOpened) {
+        indexFileOpened = true;
+        indexFileName = parameter.outputFile + ".pbgzi";
         if (PathUtil::fileExists(indexFileName)) {
             PathUtil::removeFile(indexFileName);
         }
-        SamIndex::getInstance().updateFileOffsetsFromBlockPosition();
-        SamIndex::getInstance().dumpToFile(indexFileName);
+        indexFile = fopen(indexFileName.c_str(), "wb");
+        if (indexFile == nullptr) {
+            LOG_ERROR("Failed to create index file %s: %s",
+                      indexFileName.c_str(), strerror(errno));
+        }
+    }
+    if (indexFile == nullptr) {
+        return;
+    }
+    const std::vector<BlockIndexRow> rows = SamIndex::getInstance().takeBlockIndex(blockId);
+    for (const auto& row : rows) {
+        const SamIndexItem& item = row.item;
+        if (fprintf(indexFile, "%hu\t%ld\t%u\t%u\t%ld\n",
+                    row.chrIndex, item.referenceMapPos, item.readNumber,
+                    item.blockId, item.fileOffset) < 0) {
+            LOG_ERROR("Failed to write index block %u: %s",
+                      blockId, strerror(errno));
+            break;
+        }
+    }
+}
+
+void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
+    CodecEngine::writeFilePostProc(blockWriter);
+    if (indexFile != nullptr) {
+        if (fflush(indexFile) != 0) {
+            LOG_ERROR("Failed to flush index file %s: %s",
+                      indexFileName.c_str(), strerror(errno));
+        }
+        fclose(indexFile);
+        indexFile = nullptr;
+    }
+    if (parameter.isMakeIndex) {
+        std::string path = indexFileName.empty()
+                               ? (parameter.outputFile + ".pbgzi") : indexFileName;
+        if (!indexFileOpened) {
+            if (PathUtil::fileExists(path)) {
+                PathUtil::removeFile(path);
+            }
+            FILE* empty = fopen(path.c_str(), "wb");
+            if (empty != nullptr) {
+                fclose(empty);
+            }
+        }
+    } else if (!indexFileName.empty() && PathUtil::fileExists(indexFileName)) {
+        /* A worker detected unsorted input after earlier blocks were streamed:
+           discard the partial index, matching the previous all-or-nothing result. */
+        PathUtil::removeFile(indexFileName);
+    }
+    if (indexFileOpened) {
+        SamIndex::getInstance().clear();
+        indexFileOpened = false;
     }
 }
 
 
 int32_t CompressEngine::startEnginePreProc() {
+    if (parameter.isMakeIndex) {
+        SamIndex::getInstance().beginBuild();
+    }
     if (!initReference()) {
         LOG_ERROR("Engine init reference failed.");
         return -1;

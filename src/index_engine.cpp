@@ -45,6 +45,14 @@ BlockReader* IndexEngine::createBlockReader() {
         return nullptr;
     }
 
+    const Json::Value& baseMeta = pbgzReader->getBaseFileMeta().getMetaData();
+    const Json::Value& dyn = pbgzReader->getDynamicFileMeta().getMetaData();
+    auto isBamMeta = [](const Json::Value& v) {
+        return v.isMember("srcFileType") &&
+               v["srcFileType"].asUInt() == (uint32_t)BAM;
+    };
+    archiveIsBam = isBamMeta(baseMeta) || isBamMeta(dyn);
+
     /* coder_arith POS delta streams start from the prior stored in the dynamic file meta. */
     PbgzFileMeta dynamicMeta = pbgzReader->getDynamicFileMeta();
     if (dynamicMeta.getMetaData().isMember("pos_prior")) {
@@ -89,6 +97,10 @@ void IndexEngine::releaseBlockReader(BlockReader* &blockReader) {
 
 void IndexEngine::releaseBlockWriter(BlockWriter* &blockWriter) {
     MemoryUtil::safeDeleteClass(blockWriter);
+    if (streamingIndex) {
+        SamIndex::getInstance().clear();
+        streamingIndex = false;
+    }
 }
 
 Actuator* IndexEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) {
@@ -112,7 +124,8 @@ void IndexEngine::readBlockPreProc(BlockReader* /*blockReader*/) {
 }
 
 PbgzEngine::BlockIntake IndexEngine::intakeBlock(BlockReader* /*blockReader*/, RoughIOBlock* blockPtr) {
-    if (!IndexActuator::supports(blockPtr->getBlockType())) {
+    const BlockType type = blockPtr->getBlockType();
+    if (!IndexActuator::supports(type) && !(archiveIsBam && type == BINARY)) {
         fprintf(stderr, "The index command is only valid for SAM/BAM pbgz files.\n");
         return BlockIntake::ABORT;
     }
@@ -124,7 +137,48 @@ PbgzEngine::BlockIntake IndexEngine::intakeBlock(BlockReader* /*blockReader*/, R
     return BlockIntake::DISPATCH;
 }
 
+int32_t IndexEngine::startEnginePreProc() {
+    streamingIndex = true;
+    SamIndex::getInstance().beginBuild();
+    return 0;
+}
+
+void IndexEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) {
+    if (streamingIndex && outblockPtr != nullptr) {
+        const uint32_t blockId = (uint32_t)outblockPtr->getBlockId();
+        const std::vector<BlockIndexRow> rows =
+            SamIndex::getInstance().takeBlockIndex(blockId);
+        std::string text;
+        text.reserve(rows.size() * 40);
+        char line[256];
+        for (const auto& row : rows) {
+            const SamIndexItem& item = row.item;
+            const int len = snprintf(line, sizeof(line), "%hu\t%ld\t%u\t%u\t%ld\n",
+                                     row.chrIndex, item.referenceMapPos, item.readNumber,
+                                     item.blockId, item.fileOffset);
+            if (len > 0) {
+                text.append(line, (size_t)len);
+            }
+        }
+        outblockPtr->setDataLen(0);
+        outblockPtr->setMetaLen(0);
+        if (!text.empty()) {
+            if (outblockPtr->ensureCapacity(text.size()) == 0) {
+                memcpy(outblockPtr->getBuffer(), text.data(), text.size());
+                outblockPtr->setDataLen((int64_t)text.size());
+            } else {
+                LOG_ERROR("Index output buffer grow failed for block %u", blockId);
+                taskFailed.store(true);
+            }
+        }
+    }
+    PbgzEngine::writeOneBlock(blockWriter, outblockPtr);
+}
+
 int32_t IndexEngine::startEnginePostProc() {
+    if (streamingIndex) {
+        return 0;
+    }
     SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
     if (fileReader == nullptr) {
         return 0;

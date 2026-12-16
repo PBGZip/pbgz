@@ -46,6 +46,98 @@
 #include "actg.h"
 #include "hardware.h"
 
+namespace {
+
+/* Stream a FASTA from an IOReader without holding the whole reference in memory.
+   Sequence lines are delivered as contiguous base runs after CR/LF removal; raw
+   chunks include headers/newlines so callers can compute the FASTA checksum. */
+template <typename HeaderFn, typename SequenceFn, typename RawFn>
+bool parseFastaChunks(IOReader* reader, HeaderFn onHeader, SequenceFn onSequence,
+                      RawFn onRaw) {
+    if (reader == nullptr) {
+        return false;
+    }
+    std::vector<uint8_t> readBuf(4u << 20);
+    bool atLineStart = true;
+    bool inHeader = false;
+    bool headerNameDone = false;
+    std::string headerName;
+    for (;;) {
+        const size_t nread = reader->readIO(readBuf.data(), readBuf.size());
+        if (nread == (size_t)-1) {
+            return false;
+        }
+        if (nread == 0) {
+            break;
+        }
+        if (!onRaw(readBuf.data(), nread)) {
+            return false;
+        }
+        const uint8_t* p = readBuf.data();
+        size_t i = 0;
+        while (i < nread) {
+            if (inHeader) {
+                while (i < nread) {
+                    const uint8_t c = p[i++];
+                    if (c == '\n') {
+                        if (!onHeader(headerName)) return false;
+                        inHeader = false;
+                        atLineStart = true;
+                        break;
+                    }
+                    if (!headerNameDone) {
+                        if (c == ' ' || c == '\t' || c == '\r') {
+                            headerNameDone = true;
+                        } else {
+                            headerName.push_back((char)c);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (atLineStart) {
+                if (p[i] == '\n') { ++i; atLineStart = true; continue; }
+                if (p[i] == '\r') { ++i; continue; }
+                if (p[i] == '>') {
+                    ++i;
+                    inHeader = true;
+                    headerNameDone = false;
+                    headerName.clear();
+                    continue;
+                }
+                atLineStart = false;
+            }
+            const void* nl = memchr(p + i, '\n', nread - i);
+            const size_t lineSpan = nl ? (size_t)((const uint8_t*)nl - (p + i)) : (nread - i);
+            const size_t lineEnd = i + lineSpan;
+            if (memchr(p + i, '\r', lineSpan) == nullptr) {
+                if (lineEnd > i && !onSequence(p + i, lineSpan)) return false;
+            } else {
+                size_t start = i;
+                for (size_t k = i; k < lineEnd; ++k) {
+                    if (p[k] == '\r') {
+                        if (k > start && !onSequence(p + start, k - start)) return false;
+                        start = k + 1;
+                    }
+                }
+                if (lineEnd > start && !onSequence(p + start, lineEnd - start)) return false;
+            }
+            if (nl != nullptr) {
+                i = lineEnd + 1;
+                atLineStart = true;
+            } else {
+                i = nread;
+            }
+        }
+    }
+    if (inHeader && !onHeader(headerName)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 Reference::Reference(const std::string& fastaName, uint32_t threadNum, ChecksumType checksumType)
     : fastaChecksumType(checksumType) {
     // Initialize pointers to nullptr
@@ -882,13 +974,184 @@ bool Reference::writeNiFileMetadata(DefaultFileWriter& niWriter, ChecksumType ni
     return true;
 }
 
-/* Write the index only to the caller's path; no implicit caching. */
+/* Write the index only to the caller's path; no implicit caching.
+   Stream the reference twice (spans/lengths, then squash) so the whole genome
+   never has to be resident in memory. */
 bool Reference::makeNiFile(const std::string& niFile) {
-    if (!initSquashFromFasta()) {
-        LOG_ERROR("Build squash from %s failed.", refGeneFile.c_str());
+    refSequences.clear();
+    uint64_t baseCount = 0;
+    uint64_t fastaBytes = 0;
+
+    std::unique_ptr<IOReader> reader = createIOReader(refGeneFile);
+    if (reader == nullptr || reader->openIO() != 0) {
+        LOG_ERROR("Failed to open reference FASTA: %s", refGeneFile.c_str());
         return false;
     }
-    return writeNiFile(niFile);
+    const bool scanOk = parseFastaChunks(
+        reader.get(),
+        [&](const std::string& name) -> bool {
+            refSequences.emplace_back(name, baseCount);
+            return true;
+        },
+        [&](const uint8_t*, size_t len) -> bool {
+            baseCount += len;
+            return true;
+        },
+        [&](const uint8_t*, size_t len) -> bool {
+            fastaBytes += len;
+            return true;
+        });
+    reader->closeIO();
+    if (!scanOk) {
+        LOG_ERROR("Failed to parse reference FASTA: %s", refGeneFile.c_str());
+        return false;
+    }
+    if (baseCount == 0) {
+        LOG_ERROR("Reference FASTA contains no bases: %s", refGeneFile.c_str());
+        return false;
+    }
+    for (size_t i = 0; i < refSequences.size(); ++i) {
+        const uint64_t end = (i + 1 < refSequences.size()) ? refSequences[i + 1].offset : baseCount;
+        refSequences[i].length = end - refSequences[i].offset;
+    }
+    const uint64_t squashLen = (baseCount + 3) / 4;
+
+    MemoryUtil::safeFree(refGeneSquash);
+    refGeneSquash = nullptr;
+    refGeneSquashlen = (int64_t)squashLen;
+
+    DefaultFileWriter niWriter(niFile);
+    if (niWriter.openIO() != 0) {
+        LOG_ERROR("Failed to open NI file for writing: %s", niFile.c_str());
+        return false;
+    }
+    auto abortWrite = [&]() -> bool {
+        niWriter.closeIO();
+        std::remove(niFile.c_str());
+        return false;
+    };
+    int64_t offset = 0;
+    if (!writeNiFileHeader(niWriter, offset)) {
+        return abortWrite();
+    }
+
+    std::unique_ptr<IOReader> reader2 = createIOReader(refGeneFile);
+    if (reader2 == nullptr || reader2->openIO() != 0) {
+        LOG_ERROR("Failed to reopen reference FASTA: %s", refGeneFile.c_str());
+        return abortWrite();
+    }
+
+    ChecksumStream fastaCS(fastaChecksumType, fastaBytes);
+    ChecksumStream squashCS(ChecksumType::FarmHash128, squashLen);
+    std::vector<uint8_t> outBuf(1u << 20);
+    size_t outUsed = 0;
+    auto flushOut = [&]() -> bool {
+        if (outUsed == 0) {
+            return true;
+        }
+        squashCS.update(outBuf.data(), outUsed);
+        const bool ok = niWriter.writeIO(outBuf.data(), outUsed) == outUsed;
+        outUsed = 0;
+        return ok;
+    };
+    auto emitSquash = [&](const uint8_t* data, size_t n) -> bool {
+        while (n > 0) {
+            const size_t take = std::min(n, outBuf.size() - outUsed);
+            memcpy(outBuf.data() + outUsed, data, take);
+            outUsed += take;
+            data += take;
+            n -= take;
+            if (outUsed == outBuf.size() && !flushOut()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    uint8_t cacheActg[4];
+    uint32_t cacheLen = 0;
+    uint64_t baseCount2 = 0;
+    std::vector<uint8_t> squashScratch(65536);
+    auto consumeBases = [&](const uint8_t* data, size_t len) -> bool {
+        baseCount2 += len;
+        if (len == 0) {
+            return true;
+        }
+        if (cacheLen > 0) {
+            const size_t need = 4 - cacheLen;
+            const size_t take = std::min(len, need);
+            memcpy(cacheActg + cacheLen, data, take);
+            cacheLen += (uint32_t)take;
+            data += take;
+            len -= take;
+            if (cacheLen == 4) {
+                uint8_t ch;
+                actgSquash(cacheActg, 4, &ch);
+                if (!emitSquash(&ch, 1)) return false;
+                cacheLen = 0;
+            }
+        }
+        if (len >= 4) {
+            size_t alignedBases = len & ~(size_t)3;
+            while (alignedBases > 0) {
+                const size_t bases = std::min(alignedBases, squashScratch.size() * 4);
+                actgSquash(data, (int64_t)bases, squashScratch.data());
+                if (!emitSquash(squashScratch.data(), bases >> 2)) return false;
+                data += bases;
+                alignedBases -= bases;
+                len -= bases;
+            }
+        }
+        if (len > 0) {
+            memcpy(cacheActg, data, len);
+            cacheLen = (uint32_t)len;
+        }
+        return true;
+    };
+
+    const bool streamOk = parseFastaChunks(
+        reader2.get(),
+        [](const std::string&) -> bool { return true; },
+        [&](const uint8_t* data, size_t len) -> bool {
+            return consumeBases(data, len);
+        },
+        [&](const uint8_t* data, size_t len) -> bool {
+            fastaCS.update(data, len);
+            return true;
+        });
+    if (streamOk && cacheLen > 0) {
+        uint8_t ch = 0;
+        for (uint32_t n = 0; n < cacheLen; ++n) {
+            ch |= ((cacheActg[n] & 0x06) >> 1) << (6 - (n << 1));
+        }
+        if (!emitSquash(&ch, 1)) {
+            reader2->closeIO();
+            return abortWrite();
+        }
+    }
+    const bool flushed = flushOut();
+    reader2->closeIO();
+    if (!streamOk || !flushed || baseCount2 != baseCount || squashCS.size() != squashLen ||
+        fastaCS.size() != fastaBytes) {
+        LOG_ERROR("Failed to stream reference %s into NI (bases=%llu/%llu, squash=%llu/%llu)",
+                  refGeneFile.c_str(), (unsigned long long)baseCount2,
+                  (unsigned long long)baseCount, (unsigned long long)squashCS.size(),
+                  (unsigned long long)squashLen);
+        return abortWrite();
+    }
+    const std::string squashHash = squashCS.finish();
+    const std::string fastaHash = fastaCS.finish();
+    if (!writeNiFileMetadata(niWriter, ChecksumType::FarmHash128, squashHash,
+                             fastaChecksumType, fastaHash, (int64_t)fastaBytes)) {
+        return abortWrite();
+    }
+    niWriter.closeIO();
+    if (niWriter.getWriteError() != 0) {
+        LOG_ERROR("Write ni file %s failed: %s", niFile.c_str(), strerror(niWriter.getWriteError()));
+        std::remove(niFile.c_str());
+        return false;
+    }
+    return true;
 }
 
 /* Identify by file header, not suffix. */

@@ -680,14 +680,6 @@ static std::vector<SubCommand> subCommands = {
             return MemoryUtil::safeNewClass<MakeRefCmdProc>(para);
         },
     },
-    {
-        "makeni",
-        "Build a reusable NI index from a reference FASTA (alias of makeref)",
-        {'h', 'o', 'O', 'f', 't', 'g', 'G'},
-        [](PbgzParameter& para) {
-            return MemoryUtil::safeNewClass<MakeRefCmdProc>(para);
-        },
-    },
 };
 
 void printUsage(const std::string& subCommandName = "") {

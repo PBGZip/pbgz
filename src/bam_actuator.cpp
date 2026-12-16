@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include "bam_actuator.h"
 
@@ -44,6 +45,7 @@
 #include "coder_factory.h"
 #include "sam_field_rules.h"
 #include "sam_info.h"
+#include "pbgz_index.h"
 #include "sam_qname_column.h"
 #include "sam_seq_payload.h"
 #include "seq_consensus.h"
@@ -3598,7 +3600,154 @@ int32_t BamCodecActuator::compress()
     if (encodeTagsColumn(streamMeta) < 0) return -1;
     pbgzprof::addSince(pbgzprof::FIELD_BASE + (int)SAM_FIELD_COUNT, tOpt);
 
-    return finalizeBamBlockMeta(streamMeta);
+    const int32_t rc = finalizeBamBlockMeta(streamMeta);
+    if (rc == 0 && buildBamIndex() != 0) {
+        PBGZ_PROF_SCOPE(pbgzprof::FIELD_INDEX);
+        LOG_ERROR("Build BAM index failed for block %ld", (long)inBlockPtr->getBlockId());
+    }
+    return rc;
+}
+
+static int32_t addBamBlockIndex(const std::vector<uint16_t>& flags,
+                                const std::vector<int32_t>& refIds,
+                                const std::vector<int64_t>& mapPos,
+                                uint32_t blockId, PbgzEngine* engine)
+{
+    struct SortKey {
+        SortKey(uint16_t c = 0, int64_t p = 0) : chrIndex(c), mapPos(p) {}
+        uint16_t chrIndex;
+        int64_t mapPos;
+        bool operator<(const SortKey& other) const {
+            if (chrIndex != other.chrIndex) {
+                return chrIndex < other.chrIndex;
+            }
+            return mapPos < other.mapPos;
+        }
+    };
+
+    SortKey lastKey = {0, 0};
+    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
+    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+    const uint32_t n = (uint32_t)flags.size();
+
+    for (uint32_t r = 0; r < n; ++r) {
+        const uint16_t flag = flags[r];
+        const int32_t refId = refIds[r];
+        if ((flag & 0x04) != 0 || refId < 0 || refId >= 0xFFFE) {
+            continue;
+        }
+        const uint16_t chrIndex = (uint16_t)refId;
+        const int64_t pos = mapPos[r];
+
+        SortKey currentKey = {chrIndex, pos};
+        if (currentKey < lastKey) {
+            LOG_ERROR("BAM block %u is not sorted by chrIndex and mapPos: line %u "
+                      "(chr=%u,pos=%ld) < line %u-1 (chr=%u,pos=%ld)",
+                      blockId, r, chrIndex, (long)pos,
+                      r, lastKey.chrIndex, (long)lastKey.mapPos);
+            static bool isPrint = true;
+            static std::mutex mutex;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (isPrint) {
+                    isPrint = false;
+                    fprintf(stderr, "The BAM file is unsorted, which may cause the index file not to be created.\n");
+                    if (engine != nullptr) {
+                        engine->parameter.isMakeIndex = false;
+                    }
+                }
+            }
+            return -1;
+        }
+        lastKey = currentKey;
+
+        auto& items = chrBlockStats[chrIndex];
+        const uint32_t upos = (uint32_t)pos;
+        if (items.empty()) {
+            items.emplace_back(upos, upos, 1);
+        } else {
+            uint32_t& lastPos = std::get<1>(items.back());
+            uint32_t& count = std::get<2>(items.back());
+            if (count >= MAX_SPLITS_PER_CHR && upos != lastPos) {
+                items.emplace_back(upos, upos, 1);
+            } else {
+                lastPos = upos;
+                count++;
+            }
+        }
+    }
+
+    for (const auto& chrPair : chrBlockStats) {
+        const uint16_t chrIndex = chrPair.first;
+        const auto& items = chrPair.second;
+        const int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
+        if (refPos == -1) {
+            continue;
+        }
+        for (const auto& item : items) {
+            const uint32_t firstPos = std::get<0>(item);
+            const uint32_t count = std::get<2>(item);
+            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count, blockId);
+        }
+    }
+    return 0;
+}
+
+int32_t BamCodecActuator::buildBamIndex()
+{
+    if (pbgzEngine == nullptr || !pbgzEngine->getParameter().isMakeIndex) {
+        return 0;
+    }
+    if (cols == nullptr || cols->nRecords == 0) {
+        return 0;
+    }
+    std::vector<uint16_t> flags(cols->nRecords);
+    std::vector<int32_t> refIds(cols->nRecords);
+    std::vector<int64_t> mapPos(cols->nRecords);
+    for (uint32_t r = 0; r < cols->nRecords; ++r) {
+        flags[r] = cols->flag[r];
+        refIds[r] = cols->refId[r];
+        mapPos[r] = (cols->pos[r] >= 0) ? (int64_t)cols->pos[r] + 1 : 0;
+    }
+    return addBamBlockIndex(flags, refIds, mapPos, (uint32_t)inBlockPtr->getBlockId(),
+                            pbgzEngine);
+}
+
+int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t blockId,
+                                    PbgzEngine* engine)
+{
+    if (data == nullptr || len == 0) {
+        return 0;
+    }
+    std::vector<uint16_t> flags;
+    std::vector<int32_t> refIds;
+    std::vector<int64_t> mapPos;
+    size_t off = 0;
+    while (off + 4 <= len) {
+        int32_t recSize = 0;
+        memcpy(&recSize, data + off, 4);
+        off += 4;
+        if (recSize < 32 || off + (size_t)recSize > len) {
+            LOG_ERROR("BAM index: invalid raw record size %d at offset %zu (block %u)",
+                      recSize, off - 4, blockId);
+            return -1;
+        }
+        const uint8_t* rec = data + off;
+        off += (size_t)recSize;
+        int32_t refId = 0, pos = 0;
+        uint16_t flag = 0;
+        memcpy(&refId, rec, 4);
+        memcpy(&pos, rec + 4, 4);
+        memcpy(&flag, rec + 14, 2);
+        flags.push_back(flag);
+        refIds.push_back(refId);
+        mapPos.push_back(pos >= 0 ? (int64_t)pos + 1 : 0);
+    }
+    if (off != len) {
+        LOG_ERROR("BAM index: trailing %zu bytes in raw record block %u", len - off, blockId);
+        return -1;
+    }
+    return addBamBlockIndex(flags, refIds, mapPos, blockId, engine);
 }
 
 int32_t BamCodecActuator::encodeQnameField(Json::Value& streamMeta)
@@ -3921,7 +4070,7 @@ int32_t BamCodecActuator::finalizeBamBlockMeta(const Json::Value& streamMeta)
 
 namespace {
 /* read one LEB128 varint */
-inline bool readVarint(const uint8_t*& p, const uint8_t* end, uint64_t& out)
+inline bool readVarintPtr(const uint8_t*& p, const uint8_t* end, uint64_t& out)
 {
     out = 0;
     unsigned shift = 0;
@@ -3940,7 +4089,7 @@ inline bool readVarint(const uint8_t*& p, const uint8_t* end, uint64_t& out)
 inline int64_t readSvarint(const uint8_t*& p, const uint8_t* end, bool& ok)
 {
     uint64_t zz = 0;
-    ok = readVarint(p, end, zz);
+    ok = readVarintPtr(p, end, zz);
     return (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
 }
 
@@ -4199,6 +4348,7 @@ public:
     }
 
     int32_t run() {
+        initRegionFilter();
         if (decodeStreams() != 0) return -1;
         if (verifyColumnChecksum() != 0) return -1;
         if (rebuildTags() != 0) return -1;
@@ -4269,6 +4419,54 @@ private:
     bool qualMissingKnown = false;
     std::vector<uint8_t> tagAll;
     std::vector<SeqConsensusWindow> seqSelfRefWindows;
+    bool regionActive = false;
+    int32_t regionChr = -1;
+    uint32_t regionBegin = 0;
+    uint32_t regionEnd = 0;
+
+    void initRegionFilter() {
+        if (pbgzEngine == nullptr) {
+            return;
+        }
+        const std::string& spec = pbgzEngine->getParameter().refeGenePos;
+        if (spec.empty()) {
+            return;
+        }
+        regionActive = true;
+        std::string chr = spec;
+        size_t colon = spec.find(':');
+        if (colon != std::string::npos) {
+            chr = spec.substr(0, colon);
+        }
+        uint16_t idx = SamInfo::getInstance().getChrNameIndex(chr);
+        regionChr = (idx == 65535) ? -1 : (int32_t)idx;
+        if (colon != std::string::npos) {
+            size_t dash = spec.find('-', colon + 1);
+            if (dash != std::string::npos) {
+                try {
+                    regionBegin = (uint32_t)std::stoul(spec.substr(colon + 1, dash - colon - 1));
+                    regionEnd = (uint32_t)std::stoul(spec.substr(dash + 1));
+                } catch (...) {
+                    regionBegin = 0;
+                    regionEnd = 0;
+                }
+            }
+        }
+    }
+
+    bool recordInRegion(uint32_t r) const {
+        if (!regionActive) {
+            return true;
+        }
+        if (regionChr < 0 || refId[r] != regionChr) {
+            return false;
+        }
+        if (regionBegin == 0 && regionEnd == 0) {
+            return true;
+        }
+        const int64_t pos1 = (pos[r] == 0xFFFFFFFFu) ? 0 : (int64_t)pos[r] + 1;
+        return pos1 >= (int64_t)regionBegin && pos1 <= (int64_t)regionEnd;
+    }
 
     bool rebuildSeqFromDiff(const std::vector<uint8_t>& matchDiff,
                             const std::vector<uint8_t>& rawDiff,
@@ -4471,7 +4669,7 @@ private:
                 uint32_t ordinal = 0;
                 for (uint32_t i = 0; i < pairCount; ++i) {
                     uint64_t step = 0;
-                    if (!readVarint(rp, rend, step)) {
+                    if (!readVarintPtr(rp, rend, step)) {
                         LOG_ERROR("BAM PNEXT: exception ordinal truncated");
                         return -1;
                     }
@@ -4482,7 +4680,7 @@ private:
                 const uint64_t constZ = constDelta ? sm["exc_delta"].asUInt64() : 0;
                 for (uint32_t i = 0; i < pairCount; ++i) {
                     uint64_t z = constZ;
-                    if (!constDelta && !readVarint(rp, rend, z)) {
+                    if (!constDelta && !readVarintPtr(rp, rend, z)) {
                         LOG_ERROR("BAM PNEXT: exception delta truncated");
                         return -1;
                     }
@@ -4785,7 +4983,7 @@ private:
                 const uint8_t* rend = raw.data() + raw.size();
                 for (uint32_t r = 0; r < nRec; ++r) {
                     uint64_t v = 0;
-                    if (!readVarint(rp, rend, v)) {
+                    if (!readVarintPtr(rp, rend, v)) {
                         LOG_ERROR("BAM QNAME split: numeric segment %u truncated", seg);
                         return -1;
                     }
@@ -4801,7 +4999,7 @@ private:
                 int64_t acc = 0;
                 for (uint32_t r = 0; r < nRec; ++r) {
                     uint64_t zz = 0;
-                    if (!readVarint(rp, rend, zz)) {
+                    if (!readVarintPtr(rp, rend, zz)) {
                         LOG_ERROR("BAM QNAME split: binary segment %u truncated", seg);
                         return -1;
                     }
@@ -4907,14 +5105,14 @@ private:
                 }
             } else if (sm["mode"].asString() == "diffexc") {
                 uint64_t nExc = 0;
-                if (!readVarint(p, end, nExc)) { return -1; }
+                if (!readVarintPtr(p, end, nExc)) { return -1; }
                 for (uint32_t r = 0; r < nRec; ++r) {
                     nextRefId[r] = refId[r];
                 }
                 uint32_t prevRec = 0;
                 for (uint64_t k = 0; k < nExc; ++k) {
                     uint64_t d = 0;
-                    if (!readVarint(p, end, d)) { return -1; }
+                    if (!readVarintPtr(p, end, d)) { return -1; }
                     bool ok = false;
                     const int64_t v = readSvarint(p, end, ok);
                     if (!ok) { return -1; }
@@ -4943,7 +5141,7 @@ private:
                     prevRef = refId[r];
                 }
                 uint64_t d = 0;
-                if (!readVarint(p, end, d)) { return -1; }
+                if (!readVarintPtr(p, end, d)) { return -1; }
                 prev += (int64_t)d;
                 pos[r] = (int32_t)(prev == 0 ? -1 : prev - 1);
             }
@@ -4998,7 +5196,7 @@ private:
                 uint32_t ordinal = 0;
                 for (uint32_t i = 0; i < cnt; ++i) {
                     uint64_t step = 0;
-                    if (!readVarint(rp, rend, step)) {
+                    if (!readVarintPtr(rp, rend, step)) {
                         LOG_ERROR("BAM L_SEQ: exception ordinal truncated");
                         return -1;
                     }
@@ -5007,7 +5205,7 @@ private:
                 }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     uint64_t len = 0;
-                    if (!readVarint(rp, rend, len) || lines[i] >= nRec) {
+                    if (!readVarintPtr(rp, rend, len) || lines[i] >= nRec) {
                         LOG_ERROR("BAM L_SEQ: exception length truncated");
                         return -1;
                     }
@@ -5021,13 +5219,13 @@ private:
         } else if (name == "L_SEQ") {
             for (uint32_t r = 0; r < nRec; ++r) {
                 uint64_t v = 0;
-                if (!readVarint(p, end, v)) { return -1; }
+                if (!readVarintPtr(p, end, v)) { return -1; }
                 lSeq[r] = (uint32_t)v;
             }
         } else if (name == "CIGAR_N") {
             for (uint32_t r = 0; r < nRec; ++r) {
                 uint64_t v = 0;
-                if (!readVarint(p, end, v)) { return -1; }
+                if (!readVarintPtr(p, end, v)) { return -1; }
                 cigar[r].resize((size_t)v);
             }
         } else if (name == "CIGAR") {
@@ -5035,7 +5233,7 @@ private:
             size_t used = 0;
             for (uint32_t r = 0; r < nRec; ++r) {
                 for (size_t k = 0; k < cigar[r].size(); ++k) {
-                    if (!readVarint(p, end, v)) { return -1; }
+                    if (!readVarintPtr(p, end, v)) { return -1; }
                     cigar[r][k] = (uint32_t)v;
                     used++;
                 }
@@ -5118,7 +5316,7 @@ private:
                 uint32_t pos = 0;
                 while (sp < se) {
                     uint64_t delta = 0;
-                    if (!readVarint(sp, se, delta) || sp >= se) {
+                    if (!readVarintPtr(sp, se, delta) || sp >= se) {
                         LOG_ERROR("BAM SEQ: sparse consensus truncated");
                         return -1;
                     }
@@ -5149,7 +5347,7 @@ private:
             if (!runForm) {
                 for (uint32_t i = 0; i < count; ++i) {
                     uint64_t d = 0;
-                    if (!readVarint(np, ne, d)) {
+                    if (!readVarintPtr(np, ne, d)) {
                         LOG_ERROR("BAM SEQ: N positions truncated");
                         return -1;
                     }
@@ -5164,7 +5362,7 @@ private:
                 std::vector<uint32_t> gaps(runs), lens(runs);
                 for (uint32_t i = 0; i < runs; ++i) {
                     uint64_t v = 0;
-                    if (!readVarint(np, ne, v)) {
+                    if (!readVarintPtr(np, ne, v)) {
                         LOG_ERROR("BAM SEQ: N run gap section truncated");
                         return -1;
                     }
@@ -5172,7 +5370,7 @@ private:
                 }
                 for (uint32_t i = 0; i < runs; ++i) {
                     uint64_t v = 0;
-                    if (!readVarint(np, ne, v)) {
+                    if (!readVarintPtr(np, ne, v)) {
                         LOG_ERROR("BAM SEQ: N run length section truncated");
                         return -1;
                     }
@@ -5196,7 +5394,7 @@ private:
             uint32_t xpos = 0;
             for (uint32_t i = 0; i < count; ++i) {
                 uint64_t delta = 0;
-                if (!readVarint(xp, xe, delta) || xp >= xe) {
+                if (!readVarintPtr(xp, xe, delta) || xp >= xe) {
                     LOG_ERROR("BAM SEQ: exception list truncated at %u", i);
                     return -1;
                 }
@@ -5268,7 +5466,7 @@ private:
             size_t vi = 0;
             while (rp < rend) {
                 uint64_t run = 0;
-                if (!readVarint(rp, rend, run)) {
+                if (!readVarintPtr(rp, rend, run)) {
                     LOG_ERROR("BAM SEQ: run stream truncated");
                     return -1;
                 }
@@ -5458,7 +5656,7 @@ private:
                 tagTypeExc.clear();
                 while (ep < ee) {
                     uint64_t dr = 0, tv = 0;
-                    if (!readVarint(ep, ee, dr) || !readVarint(ep, ee, tv)) {
+                    if (!readVarintPtr(ep, ee, dr) || !readVarintPtr(ep, ee, tv)) {
                         break;
                     }
                     rec += (uint32_t)dr;
@@ -5480,7 +5678,7 @@ private:
         } else if (name == "TAGS_N") {
             for (uint32_t r = 0; r < nRec; ++r) {
                 uint64_t v = 0;
-                if (!readVarint(p, end, v)) { return -1; }
+                if (!readVarintPtr(p, end, v)) { return -1; }
                 tagsLen[r] = (uint32_t)v;
             }
         } else if (name == "TAGS") {
@@ -5754,7 +5952,7 @@ private:
                         }
                         case 'C': case 'S': case 'I': {
                             uint64_t v = 0;
-                            if (!readVarint(vp, ve, v)) {
+                            if (!readVarintPtr(vp, ve, v)) {
                                 LOG_ERROR("BAM TAGS: unsigned value truncated");
                                 return -1;
                             }
@@ -5772,7 +5970,7 @@ private:
                         }
                         case 'Z': case 'H': {
                             uint64_t len = 0;
-                            if (!readVarint(vp, ve, len) || len > (uint64_t)(ve - vp)) {
+                            if (!readVarintPtr(vp, ve, len) || len > (uint64_t)(ve - vp)) {
                                 LOG_ERROR("BAM TAGS: value length truncated");
                                 return -1;
                             }
@@ -5783,7 +5981,7 @@ private:
                         }
                         case 'f': case 'B': {
                             uint64_t len = 0;
-                            if (!readVarint(vp, ve, len) || len > (uint64_t)(ve - vp)) {
+                            if (!readVarintPtr(vp, ve, len) || len > (uint64_t)(ve - vp)) {
                                 LOG_ERROR("BAM TAGS: value length truncated");
                                 return -1;
                             }
@@ -5868,7 +6066,7 @@ private:
         (void)se;
         (void)tie;
             uint64_t seqId = 0;
-            if (!readVarint(sp, se, seqId) || seqId >= tagSeqs.size()) {
+            if (!readVarintPtr(sp, se, seqId) || seqId >= tagSeqs.size()) {
                 LOG_ERROR("BAM TAGS: sequence index truncated at record %u", r);
                 return -1;
             }
@@ -5878,7 +6076,7 @@ private:
                 tid = (eit != tagTypeExc.end())
                           ? eit->second
                           : ((seqId < tagSeqDef.size()) ? tagSeqDef[seqId] : 0);
-            } else if (!tagTypeSeqs.empty() && !readVarint(tip, tie, tid)) {
+            } else if (!tagTypeSeqs.empty() && !readVarintPtr(tip, tie, tid)) {
                 LOG_ERROR("BAM TAGS: type index truncated at record %u", r);
                 return -1;
             }
@@ -5997,6 +6195,11 @@ private:
         size_t tagOff = 0;
         size_t qualReadOff = 0;
         for (uint32_t r = 0; r < nRec; ++r) {
+            if (!recordInRegion(r)) {
+                tagOff += tagsLen[r];
+                qualReadOff += lSeq[r];
+                continue;
+            }
             if (appendOneBamRecord(r, rec, tagOff, qualReadOff) != 0) {
                 return -1;
             }

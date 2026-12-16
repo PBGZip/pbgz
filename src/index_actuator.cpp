@@ -28,13 +28,16 @@
 #include <map>
 
 #include "index_actuator.h"
+#include "index_engine.h"
 #include "pbgz_engine.h"
 #include "pbgz_index.h"   /* SamIndex, used by the index paths below */
 #include "sam_info.h"
+#include "bam_actuator.h"
 #include "log/logger.h"
 #include "coder/coder_io.h"
 #include "coder/coder_json.h"
 #include "coder/coder_bwt_cm.h"
+#include "coder/coder_fc.h"
 #include "coder_factory.h"
 
 IndexActuator::IndexActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine)
@@ -53,7 +56,11 @@ int32_t IndexActuator::initial() {
         return -1;
     }
 
-    if (!supports(inBlockPtr->getBlockType())) {
+    IndexEngine* idxEngine = dynamic_cast<IndexEngine*>(pbgzEngine);
+    const bool binaryBam =
+        inBlockPtr->getBlockType() == BINARY &&
+        idxEngine != nullptr && idxEngine->isBamArchive();
+    if (!supports(inBlockPtr->getBlockType()) && !binaryBam) {
         LOG_ERROR("Block type %d cannot be indexed.", inBlockPtr->getBlockType());
         return -1;
     }
@@ -72,8 +79,28 @@ int32_t IndexActuator::initial() {
     }
 
     // Decode data fields and build index
+    if (meta.isMember("bam")) {
+        if (decodeBamAndBuildIndex(meta["bam"]) != 0) {
+            LOG_ERROR("Decode and build BAM index failed");
+            return -1;
+        }
+        return 0;
+    }
+    if (binaryBam) {
+        if (!meta.isMember("streams") || !meta["streams"].isObject()) {
+            LOG_ERROR("Index: BAM binary block %ld has no stream metadata",
+                      (long)inBlockPtr->getBlockId());
+            return -1;
+        }
+        if (decodeBamBinaryAndBuildIndex(meta["streams"]) != 0) {
+            LOG_ERROR("Decode and build BAM binary index failed for block %ld",
+                      (long)inBlockPtr->getBlockId());
+            return -1;
+        }
+        return 0;
+    }
     if (!meta.isMember("sam")) {
-        LOG_INFO("No SAM info for field-by-field decompression");
+        LOG_INFO("No SAM/BAM data in this block");
         return 0;
     }
 
@@ -412,6 +439,302 @@ int32_t IndexActuator::decodeAndBuildIndex(uint32_t lineNum) {
     }
 
     return 0;
+}
+
+namespace {
+
+bool readIndexVarint(const uint8_t*& p, const uint8_t* end, uint64_t& out)
+{
+    out = 0;
+    unsigned shift = 0;
+    while (p < end && shift < 64) {
+        const uint8_t b = *p++;
+        out |= (uint64_t)(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) {
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+int64_t readIndexSvarint(const uint8_t*& p, const uint8_t* end, bool& ok)
+{
+    uint64_t zz = 0;
+    ok = readIndexVarint(p, end, zz);
+    return (int64_t)((zz >> 1) ^ -(uint64_t)(zz & 1));
+}
+
+}  // namespace
+
+int32_t IndexActuator::decodeBamColumn(const Json::Value& sm, const std::string& name,
+                                       const uint8_t* payload, uint32_t dst, uint32_t src,
+                                       std::vector<uint8_t>& raw)
+{
+    const std::string magic = sm["coder"]["magic"].asString();
+    std::shared_ptr<coder_io> io = std::make_shared<coder_io>((uint8_t*)payload, (int32_t)dst);
+    io->meta = sm["coder"];
+    io->meta["coder"] = sm["coder"];
+    io->meta["dstlen"] = (Json::Value::UInt)dst;
+    FieldDecoderArgs args;
+    AuxPayloadPtr posPrior;
+    if (name == "POS") {
+        posPrior = (pbgzEngine != nullptr) ? pbgzEngine->getPosPrior() : AuxPayloadPtr();
+        args.posPrior = posPrior.get();
+        if (sm["coder"].isMember("level")) {
+            args.level = sm["coder"]["level"].asInt();
+        }
+    }
+    std::shared_ptr<coder> dec = CoderFactory::makeFieldDecoder(magic, io.get(), args);
+    if (dec == nullptr) {
+        LOG_ERROR("Index: no decoder for BAM column %s (magic %s)",
+                  name.c_str(), magic.c_str());
+        return -1;
+    }
+    raw.assign(src, 0);
+    int32_t got = 0;
+    if (magic == "coder_qname" || magic == "coder_affix_match") {
+        size_t filled = 0;
+        while (filled < (size_t)src) {
+            const int32_t n = dec->decode_line(raw.data() + filled,
+                                               (uint32_t)(src - filled), UINT8_MAX, false);
+            if (n <= 0) {
+                got = n < 0 ? n : -1;
+                break;
+            }
+            filled += (size_t)n;
+        }
+        if (got >= 0) {
+            got = (int32_t)filled;
+        }
+    } else {
+        got = dec->decode_line(raw.data(), (uint32_t)raw.size(), UINT8_MAX, false);
+    }
+    if (got < 0 || (size_t)got != src) {
+        LOG_ERROR("Index: BAM column %s decode failed (got %d of %llu)",
+                  name.c_str(), got, (unsigned long long)src);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t IndexActuator::buildIndexFromArrays(const std::vector<uint16_t>& flags,
+                                            const std::vector<uint16_t>& chrs,
+                                            const std::vector<uint32_t>& positions)
+{
+    const uint32_t lineNum = (uint32_t)flags.size();
+    SortKey lastKey = {0, 0};
+    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
+    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+
+    for (uint32_t lineNo = 0; lineNo < lineNum; ++lineNo) {
+        const uint16_t flag = flags[lineNo];
+        const uint16_t chrIndex = chrs[lineNo];
+        const uint32_t mapPos = positions[lineNo];
+        if ((flag & 0x04) == 0 && chrIndex != 0xFFFF && chrIndex != 0xFFFE) {
+            SortKey currentKey = {chrIndex, mapPos};
+            if (currentKey < lastKey) {
+                LOG_ERROR("BAM block %ld is not sorted by chrIndex and mapPos: line %u "
+                          "(chr=%u,pos=%u) < line %u-1 (chr=%u,pos=%u)",
+                          (long)inBlockPtr->getBlockId(), lineNo, chrIndex, mapPos,
+                          lineNo, lastKey.chrIndex, lastKey.mapPos);
+                return -1;
+            }
+            if (lineNo < 2) {
+                sortKeys.push_back(currentKey);
+            }
+            lastKey = currentKey;
+
+            auto& items = chrBlockStats[chrIndex];
+            if (items.empty()) {
+                items.emplace_back(mapPos, mapPos, 1);
+            } else {
+                uint32_t& lastPos = std::get<1>(items.back());
+                uint32_t& count = std::get<2>(items.back());
+                if (count >= MAX_SPLITS_PER_CHR && mapPos != lastPos) {
+                    items.emplace_back(mapPos, mapPos, 1);
+                } else {
+                    lastPos = mapPos;
+                    count++;
+                }
+            }
+        }
+    }
+
+    for (const auto& chrPair : chrBlockStats) {
+        const uint16_t chrIndex = chrPair.first;
+        const auto& items = chrPair.second;
+        const int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
+        if (refPos == -1) {
+            continue;
+        }
+        for (const auto& item : items) {
+            const uint32_t firstPos = std::get<0>(item);
+            const uint32_t count = std::get<2>(item);
+            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count,
+                                                inBlockPtr->getBlockId());
+        }
+    }
+    return 0;
+}
+
+int32_t IndexActuator::decodeBamAndBuildIndex(const Json::Value& bamMeta)
+{
+    const uint32_t nRec = bamMeta["records"].asUInt();
+    if (nRec == 0) {
+        return 0;
+    }
+    const Json::Value& streams = bamMeta["streams"];
+    if (!streams.isArray()) {
+        LOG_ERROR("Index: BAM block %ld has no stream list", (long)inBlockPtr->getBlockId());
+        return -1;
+    }
+
+    const uint8_t* dataBase = inBlockPtr->getBuffer();
+    size_t baseLen = (size_t)inBlockPtr->getDataLen();
+    size_t off = 0;
+    std::vector<uint16_t> flags(nRec, 0);
+    std::vector<int32_t> refIds(nRec, -1);
+    std::vector<uint16_t> chrs(nRec, 0xFFFF);
+    std::vector<uint32_t> positions(nRec, 0);
+    bool haveFlag = false, haveChr = false, havePos = false;
+
+    for (Json::ArrayIndex si = 0; si < streams.size(); ++si) {
+        const Json::Value& sm = streams[si];
+        const std::string name = sm["name"].asString();
+        const uint32_t dst = sm["dstlen"].asUInt();
+        const uint32_t src = sm["srclen"].asUInt();
+        if (name == "PNEXT" && sm["mode"].asString() == "pnext_qname_rebuild") {
+            continue;
+        }
+        if (dst == 0) {
+            continue;
+        }
+        if (off + dst > baseLen) {
+            LOG_ERROR("Index: BAM block %ld stream %s overruns block data",
+                      (long)inBlockPtr->getBlockId(), name.c_str());
+            return -1;
+        }
+        const uint8_t* payload = dataBase + off;
+        off += dst;
+        if (name != "FLAG" && name != "RNAME" && name != "POS") {
+            continue;
+        }
+        std::vector<uint8_t> raw;
+        if (decodeBamColumn(sm, name, payload, dst, src, raw) != 0) {
+            return -1;
+        }
+        if (name == "FLAG") {
+            const std::string mode = sm.isMember("mode") ? sm["mode"].asString() : "";
+            if (mode == "dictpack") {
+                const uint32_t width = sm["width"].asUInt();
+                const Json::Value& tab = sm["table"];
+                const uint32_t mask = (width >= 16) ? 0xffffu : ((1u << width) - 1);
+                uint32_t acc = 0, bits = 0;
+                size_t bi = 0;
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    while (bits < width && bi < raw.size()) {
+                        acc |= (uint32_t)raw[bi++] << bits;
+                        bits += 8;
+                    }
+                    if (bits < width) {
+                        LOG_ERROR("Index: BAM FLAG dictpack stream truncated");
+                        return -1;
+                    }
+                    const uint32_t id = acc & mask;
+                    acc >>= width;
+                    bits -= width;
+                    flags[r] = (id < tab.size()) ? (uint16_t)tab[id].asUInt() : 0;
+                }
+            } else {
+                if (raw.size() < (size_t)nRec * 2) {
+                    LOG_ERROR("Index: BAM FLAG u16 stream truncated");
+                    return -1;
+                }
+                for (uint32_t r = 0; r < nRec; ++r) {
+                    flags[r] = (uint16_t)(raw[r * 2] | (raw[r * 2 + 1] << 8));
+                }
+            }
+            haveFlag = true;
+        } else if (name == "RNAME") {
+            const uint8_t* p = raw.data();
+            const uint8_t* end = raw.data() + raw.size();
+            int64_t prev = 0;
+            for (uint32_t r = 0; r < nRec; ++r) {
+                bool ok = false;
+                prev += readIndexSvarint(p, end, ok);
+                if (!ok) {
+                    LOG_ERROR("Index: BAM RNAME varint stream truncated");
+                    return -1;
+                }
+                refIds[r] = (int32_t)prev;
+                chrs[r] = (prev < 0) ? 0xFFFF : (uint16_t)prev;
+            }
+            haveChr = true;
+        } else if (name == "POS") {
+            const uint8_t* p = raw.data();
+            const uint8_t* end = raw.data() + raw.size();
+            int64_t prev = 0;
+            int32_t prevRef = -1;
+            for (uint32_t r = 0; r < nRec; ++r) {
+                if (refIds[r] != prevRef) {
+                    prev = 0;
+                    prevRef = refIds[r];
+                }
+                uint64_t d = 0;
+                if (!readIndexVarint(p, end, d)) {
+                    LOG_ERROR("Index: BAM POS varint stream truncated");
+                    return -1;
+                }
+                prev += (int64_t)d;
+                positions[r] = (uint32_t)prev;
+            }
+            havePos = true;
+        }
+    }
+
+    if (!haveFlag || !haveChr || !havePos) {
+        LOG_ERROR("Index: BAM block %ld missing FLAG/RNAME/POS streams",
+                  (long)inBlockPtr->getBlockId());
+        return -1;
+    }
+    return buildIndexFromArrays(flags, chrs, positions);
+}
+
+int32_t IndexActuator::decodeBamBinaryAndBuildIndex(const Json::Value& streamsMeta)
+{
+    const uint32_t src = streamsMeta["srclen"].asUInt();
+    const uint32_t dst = streamsMeta["dstlen"].asUInt();
+    if ((uint32_t)inBlockPtr->getDataLen() != dst) {
+        LOG_ERROR("Index: BAM binary block %ld length %ld != dstlen %u",
+                  (long)inBlockPtr->getBlockId(), (long)inBlockPtr->getDataLen(), dst);
+        return -1;
+    }
+    if (src == 0) {
+        return 0;
+    }
+    const std::string magic = streamsMeta["coder"]["magic"].asString();
+    std::vector<uint8_t> raw(src);
+    coder_io io(inBlockPtr->getBuffer(), (int32_t)dst);
+    int32_t got = -1;
+    if (magic == "coder_bwt_cm") {
+        coder_bwt_cm dec(&io);
+        got = dec.decode_line(raw.data(), src, UINT8_MAX, false);
+    } else if (magic == "coder_fc") {
+        io.meta = streamsMeta;
+        coder_fc dec(&io);
+        got = dec.decode_line(raw.data(), src, UINT8_MAX, false);
+    } else {
+        LOG_ERROR("Index: unsupported BAM binary coder %s", magic.c_str());
+        return -1;
+    }
+    if (got < 0 || (uint32_t)got != src) {
+        LOG_ERROR("Index: BAM binary block %ld decode failed (got %d of %u)",
+                  (long)inBlockPtr->getBlockId(), got, src);
+        return -1;
+    }
+    return buildBamIndexFromRawRecords(raw.data(), raw.size(),
+                                       (uint32_t)inBlockPtr->getBlockId(), pbgzEngine);
 }
 
 int32_t IndexActuator::process() {

@@ -23,13 +23,15 @@
 
 
 #include "pbgz_index.h"
-#include <algorithm>   /* std::upper_bound */
+#include <algorithm>   /* std::upper_bound / std::sort */
 #include <sstream>     /* std::istringstream */
+#include <tuple>
 #include "io_wrapper.h"
 #include "log/logger.h"
 
 
 void BlockPosition::setBlockPosition(uint32_t blockId, int64_t position) {
+    std::lock_guard<std::mutex> lock(mutex_);
     blockPositions[blockId] = position;
 }
 
@@ -44,13 +46,58 @@ SamIndex& SamIndex::getInstance() {
     return instance;
 }
 
+void SamIndex::beginBuild() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        samIndexList.clear();
+        blockIndex.clear();
+        buildMode = true;
+    }
+    BlockPosition::getInstance().clear();
+}
+
 void SamIndex::addSamIndex(uint16_t chrIndex, int64_t refPos, uint32_t readNumber, uint32_t blockId, int64_t offset) {
     SamIndexItem item;
     item.referenceMapPos = refPos;
     item.readNumber = readNumber;
     item.blockId = blockId;
     item.fileOffset = offset;
-    samIndexList[chrIndex].push_back(item);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (buildMode) {
+        BlockIndexRow row;
+        row.chrIndex = chrIndex;
+        row.item = item;
+        blockIndex[blockId].push_back(row);
+    } else {
+        samIndexList[chrIndex].push_back(item);
+    }
+}
+
+std::vector<BlockIndexRow> SamIndex::takeBlockIndex(uint32_t blockId) {
+    std::vector<BlockIndexRow> rows;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = blockIndex.find(blockId);
+        if (it == blockIndex.end()) {
+            return rows;
+        }
+        rows = std::move(it->second);
+        blockIndex.erase(it);
+    }
+    const int64_t position = BlockPosition::getInstance().getBlockPosition(blockId);
+    for (auto& row : rows) {
+        if (position != -1) {
+            row.item.fileOffset = position;
+        }
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const BlockIndexRow& a, const BlockIndexRow& b) {
+                  if (a.chrIndex != b.chrIndex) {
+                      return a.chrIndex < b.chrIndex;
+                  }
+                  return a.item.referenceMapPos < b.item.referenceMapPos;
+              });
+    return rows;
 }
 
 int32_t SamIndex::getSamBlockByRef(uint16_t chrIndex, int64_t beginRefPos, int64_t endRefPos,
@@ -73,7 +120,11 @@ int32_t SamIndex::getSamBlockByRef(uint16_t chrIndex, int64_t beginRefPos, int64
         auto itLow = std::lower_bound(items.begin(), items.end(), lowerBound);
         auto itHigh = std::upper_bound(items.begin(), items.end(), upperBound);
 
-        if (itLow != items.begin() && itLow->referenceMapPos != beginRefPos) {
+        if (itLow == items.end()) {
+            if (!items.empty()) {
+                itLow = std::prev(items.end());
+            }
+        } else if (itLow != items.begin() && itLow->referenceMapPos != beginRefPos) {
             itLow = std::prev(itLow);
         }
         for (auto it = itLow; it != itHigh; ++it) {
@@ -89,15 +140,63 @@ void SamIndex::dumpToFile(std::string& fileName) {
     DefaultFileWriter fileWriter(fileName);
     fileWriter.openIO();
 
-    char buffer[256];
-    for (const auto& samIndex : samIndexList) {
-        uint16_t chrIndex = samIndex.first;
-        for (const auto& samItem : samIndex.second) {
-            int len = snprintf(buffer, sizeof(buffer), "%hu\t%ld\t%u\t%u\t%ld\n",
-                              chrIndex, samItem.referenceMapPos, samItem.readNumber,
-                              samItem.blockId, samItem.fileOffset);
-            fileWriter.writeIO(buffer, len);
+    if (buildMode) {
+        /* Streaming build mode: emit cached blocks in block order without
+           materialising the whole index in another vector. */
+        while (true) {
+            uint32_t blockId = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (blockIndex.empty()) {
+                    break;
+                }
+                blockId = blockIndex.begin()->first;
+            }
+            const std::vector<BlockIndexRow> rows = takeBlockIndex(blockId);
+            char buffer[256];
+            for (const auto& row : rows) {
+                const SamIndexItem& samItem = row.item;
+                int len = snprintf(buffer, sizeof(buffer), "%hu\t%ld\t%u\t%u\t%ld\n",
+                                  row.chrIndex, samItem.referenceMapPos, samItem.readNumber,
+                                  samItem.blockId, samItem.fileOffset);
+                fileWriter.writeIO(buffer, len);
+            }
         }
+        fileWriter.closeIO();
+        return;
+    }
+
+    /* Emit in the same order as the `pbgz index` command path:
+       blockId, then chromosome, then reference position. */
+    std::vector<std::tuple<uint32_t, uint16_t, SamIndexItem>> rows;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& samIndex : samIndexList) {
+            const uint16_t chrIndex = samIndex.first;
+            for (const auto& samItem : samIndex.second) {
+                rows.emplace_back(samItem.blockId, chrIndex, samItem);
+            }
+        }
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) {
+                  if (std::get<0>(a) != std::get<0>(b)) {
+                      return std::get<0>(a) < std::get<0>(b);
+                  }
+                  if (std::get<1>(a) != std::get<1>(b)) {
+                      return std::get<1>(a) < std::get<1>(b);
+                  }
+                  return std::get<2>(a).referenceMapPos < std::get<2>(b).referenceMapPos;
+              });
+
+    char buffer[256];
+    for (const auto& row : rows) {
+        const uint16_t chrIndex = std::get<1>(row);
+        const SamIndexItem& samItem = std::get<2>(row);
+        int len = snprintf(buffer, sizeof(buffer), "%hu\t%ld\t%u\t%u\t%ld\n",
+                          chrIndex, samItem.referenceMapPos, samItem.readNumber,
+                          samItem.blockId, samItem.fileOffset);
+        fileWriter.writeIO(buffer, len);
     }
     fileWriter.closeIO();
 }
@@ -107,7 +206,12 @@ void SamIndex::loadFromFile(std::string& fileName) {
     DefaultFileReader fileReader(fileName);
     fileReader.openIO();
 
-    samIndexList.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        samIndexList.clear();
+        blockIndex.clear();
+        buildMode = false;
+    }
 
     while(!fileReader.isEOF()) {
         std::string line;

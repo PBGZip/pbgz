@@ -44,6 +44,11 @@ int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample,
 int32_t buildBamQnameSample(const uint8_t* recordStream, size_t len,
                             RoughIOBlock& sample, uint32_t maxRecords);
 
+/* Index raw BAM record bytes ([u32 size][record]) into the shared SamIndex. */
+class PbgzEngine;
+int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t blockId,
+                                    PbgzEngine* engine = nullptr);
+
 class BamCodecActuator : public AlignmentCodecActuator {
 public:
     BamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr,
@@ -110,6 +115,7 @@ private:
     int32_t encodeRnameNextColumns(Json::Value& streamMeta);
     int32_t encodeMapqColumn(Json::Value& streamMeta);
     int32_t finalizeBamBlockMeta(const Json::Value& streamMeta);
+    int32_t buildBamIndex();
 
     /* Archive QNAME: coder_qname fed one name per line. */
     int32_t encodeQnameArchive(const uint8_t* qnameStream, size_t qnameStreamSize,

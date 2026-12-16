@@ -562,6 +562,7 @@ int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
     }
 
     std::unique_ptr<SamCodecActuator> actuator;
+    std::vector<uint8_t> headerText;
     do {
         inBlockPtr->reset();
         int64_t ret = blockReader->readBlock(inBlockPtr.get(), TYPE_UNKNOW);
@@ -581,6 +582,10 @@ int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
         actuator->initMetaInfo();
         if (actuator->getHeadLineNumber() > 0) {
             actuator->decompressHeader(outBlockPtr.get());
+            if (headerText.empty() && outBlockPtr->getDataLen() > 0) {
+                headerText.assign(outBlockPtr->getBuffer(),
+                                  outBlockPtr->getBuffer() + outBlockPtr->getDataLen());
+            }
         }
         if (actuator->getHeadLineNumber() == 0 || actuator->getSamLineNumber() > 0) {
             break;
@@ -591,6 +596,30 @@ int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
     if (chrIndex == 65535) {
         return 0;
     }
+
+    /* Region streams have no header block in the selected block list; emit a synthetic
+       BAM header block (blockId 0) so both SAM and BAM output remain valid complete files. */
+    if (!headerText.empty()) {
+        std::vector<uint8_t> bamHeader;
+        if (buildBamHeaderFromSamText(headerText.data(), headerText.size(), bamHeader) == 0 &&
+            !bamHeader.empty()) {
+            RoughIOBlock* hdr = freeOutputPool->get();
+            if (hdr != nullptr) {
+                hdr->reset();
+                if (hdr->ensureCapacity(bamHeader.size()) == 0) {
+                    memcpy(hdr->getBuffer(), bamHeader.data(), bamHeader.size());
+                    hdr->setDataLen((int64_t)bamHeader.size());
+                    hdr->setBlockId(0);
+                    hdr->setBlockType(BAM);
+                    hdr->setBamPrebuilt(true);
+                    dispatchOutputBlock(hdr);
+                } else {
+                    freeOutputPool->push(hdr);
+                }
+            }
+        }
+    }
+
     std::set<std::pair<uint32_t, int64_t>> blockList;
     SamIndex::getInstance().getSamBlockByRef(chrIndex, refPosBegin, refPosEnd, blockList);
 

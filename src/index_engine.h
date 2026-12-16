@@ -33,6 +33,8 @@ public:
 
     virtual ~IndexEngine();
 
+    bool isBamArchive() const { return archiveIsBam; }
+
 protected:
     virtual BlockReader* createBlockReader() override;
 
@@ -48,13 +50,19 @@ protected:
 
     virtual BlockIntake intakeBlock(BlockReader* blockReader, RoughIOBlock* blockPtr) override;
 
+    virtual int32_t startEnginePreProc() override;
+
     virtual int32_t startEnginePostProc() override;
+
+    virtual void writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) override;
 
     /* POS delta streams written by coder_arith need the file-level prior, exactly as the
        decompression path does. */
     AuxPayloadPtr getPosPrior() override { return posPriorBlob; }
 
 private:
+    bool archiveIsBam = false;
+    bool streamingIndex = false;
     std::map<uint32_t, int64_t> blockFileOffset;
 
     std::shared_ptr<const std::vector<uint8_t>> posPriorBlob;
