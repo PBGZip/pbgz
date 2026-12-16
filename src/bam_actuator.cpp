@@ -99,6 +99,33 @@ void appendLe(std::vector<uint8_t>& out, uint32_t v, size_t n)
     }
 }
 
+/* Narrowest BAM integer aux subtype holding v, in signed-first order
+   (the historical htslib encoder rule).  Used to recover the exact on-disk
+   subtype from the decoded value when every record in a block follows it. */
+static inline char canonicalBamIntType(int64_t v)
+{
+    if (v >= -128 && v <= 127) return 'c';
+    if (v >= 0 && v <= 255) return 'C';
+    if (v >= -32768 && v <= 32767) return 's';
+    if (v >= 0 && v <= 65535) return 'S';
+    if (v >= INT32_MIN && v <= INT32_MAX) return 'i';
+    return 'I';
+}
+
+static inline void appendCanonicalBamInt(std::vector<uint8_t>& out, int64_t v)
+{
+    const char t = canonicalBamIntType(v);
+    out.push_back((uint8_t)t);
+    switch (t) {
+        case 'c': appendLe(out, (uint32_t)(uint8_t)(int8_t)v, 1); break;
+        case 'C': appendLe(out, (uint32_t)(uint8_t)v, 1); break;
+        case 's': appendLe(out, (uint32_t)(uint16_t)(int16_t)v, 2); break;
+        case 'S': appendLe(out, (uint32_t)(uint16_t)v, 2); break;
+        case 'i': appendLe(out, (uint32_t)(int32_t)v, 4); break;
+        default:  appendLe(out, (uint32_t)(uint32_t)v, 4); break;
+    }
+}
+
 /* BAM columns use the SAM field ids, so the -s report has the same rows as the text path. */
 uint16_t bamStatObjectId(uint32_t fieldIdx)
 {
@@ -895,6 +922,8 @@ private:
     void initLayoutTables() {
         seqMap.clear(); seqs.clear(); typeMap.clear(); typeSeqs.clear();
         recSeqIds.clear(); recTypeIds.clear(); seqTypeCounts.clear();
+        seqDefs.clear();
+        canonicalTypes = true;
         sidx.clear(); tidxs.clear(); tagCols.clear(); derivedCols.clear();
         combTyped.clear(); combText.clear(); combTextOk = true;
         derivedMd.clear(); derivedNm = 0; derivedScratch.clear(); derivedOps.clear();
@@ -905,8 +934,15 @@ private:
         tagBlockId = (uint32_t)owner_.inBlockPtr->getBlockId();
         constexpr uint32_t kWarm = 64;
         decideLayout = (tagBlockId >= 1 && tagBlockId <= kWarm);
-        wantPerTag = decideLayout || earlyLayout == 1;
-        wantCombined = decideLayout || earlyLayout == 0;
+        if (!deriveActive) {
+            /* Same as SAM opt_strip: one combined values stream when no
+               MD/NM-derived per-tag layout is in play. */
+            wantPerTag = false;
+            wantCombined = true;
+        } else {
+            wantPerTag = decideLayout || earlyLayout == 1;
+            wantCombined = decideLayout || earlyLayout == 0;
+        }
         buildCombinedData = wantCombined;
         sidx.reserve(cols->nRecords * 2);
     }
@@ -921,10 +957,23 @@ private:
             if (!bamAuxValueLen(p + 3, end, type, vlen)) {
                 return rawFallback();
             }
-            key.append((const char*)p, 3);
+            /* SAM text reports every BAM integer subtype as 'i'.  Use that canonical
+               type for the tag-sequence table so the index ids match SAM's opt_strip
+               layout; the exact BAM storage subtype travels in opttypes/TAGS_TIDX
+               unless every value follows the canonical width rule. */
+            const bool integerType = (type == 'c' || type == 'C' || type == 's' ||
+                                      type == 'S' || type == 'i' || type == 'I');
+            const char seqType = integerType ? 'i' : (char)type;
+            auto noteIntType = [&](int64_t v) {
+                if (canonicalTypes && canonicalBamIntType(v) != (char)type) {
+                    canonicalTypes = false;
+                }
+            };
+            key.append((const char*)p, 2);
+            key.push_back(seqType);
             typeKey.push_back((char)type);
             entries.emplace_back(std::string((const char*)p, 2),
-                                 std::string(1, (char)type));
+                                 std::string(1, seqType));
 
             const bool isMdTag = (type == 'Z' && p[0] == 'M' && p[1] == 'D');
             const bool isNmTag =
@@ -975,6 +1024,7 @@ private:
                         case 'i': { int32_t x = 0; memcpy(&x, p + 3, 4); v = x; break; }
                         default:  { uint32_t x = 0; memcpy(&x, p + 3, 4); v = (int64_t)x; break; }
                     }
+                    noteIntType(v);
                     stored = std::to_string((long long)v);
                     match = derivedOk && stored == std::to_string((long long)derivedNm);
                 }
@@ -1005,6 +1055,7 @@ private:
                     case 'c': {
                         int8_t v = 0;
                         memcpy(&v, p + 3, 1);
+                        noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1015,6 +1066,7 @@ private:
                     }
                     case 'C': {
                         const uint8_t v = p[3];
+                        noteIntType(v);
                         owner_.putUvarint(col.typed, v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1026,6 +1078,7 @@ private:
                     case 's': {
                         int16_t v = 0;
                         memcpy(&v, p + 3, 2);
+                        noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1037,6 +1090,7 @@ private:
                     case 'S': {
                         uint16_t v = 0;
                         memcpy(&v, p + 3, 2);
+                        noteIntType(v);
                         owner_.putUvarint(col.typed, v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1048,6 +1102,7 @@ private:
                     case 'i': {
                         int32_t v = 0;
                         memcpy(&v, p + 3, 4);
+                        noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1059,6 +1114,7 @@ private:
                     case 'I': {
                         uint32_t v = 0;
                         memcpy(&v, p + 3, 4);
+                        noteIntType((int64_t)v);
                         owner_.putUvarint(col.typed, v);
                         owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
                         col.prev = (int64_t)v;
@@ -1162,7 +1218,16 @@ private:
         } else {
             id = it->second;
         }
-        owner_.putUvarint(sidx, id);
+        {
+            /* Same index representation as the SAM opt_strip encoder: one decimal
+               sequence id per line.  BWT_CM compresses this much better than the
+               varint form even though the raw text is longer. */
+            char idxBuf[16];
+            const int idxLen = snprintf(idxBuf, sizeof(idxBuf), "%d\n", (int)id);
+            if (idxLen > 0) {
+                sidx.insert(sidx.end(), idxBuf, idxBuf + idxLen);
+            }
+        }
         uint32_t tid;
         auto tit = typeMap.find(typeKey);
         if (tit == typeMap.end()) {
@@ -1204,6 +1269,36 @@ private:
         return (uint32_t)io->data_len;
     }
 
+    /* Strip streams (sequence index and combined values) use the same field-encoder
+       selection and compression level as the SAM opt_strip encoder. */
+    uint32_t encodeStripBlob(const std::vector<uint8_t>& blob,
+                             std::vector<uint8_t>& out, Json::Value& coderMeta) {
+        if (blob.empty()) {
+            return 0;
+        }
+        const int64_t saved = owner_.outBlockPtr->getDataLen();
+        std::shared_ptr<coder_io> io = owner_.makeCoderIo(
+            owner_.outBlockPtr->getCurrent(), owner_.outBlockPtr->getRemain(), "OPTION");
+        std::shared_ptr<coder> c = owner_.makeFieldEncoder(
+            SAM_FIELD_COUNT, samFieldDefaultCoder(SAM_FIELD_COUNT, CoderType::BWT_CM),
+            io.get(), true);
+        if (c == nullptr) {
+            return 0;
+        }
+        c->encode_line(blob.data(), (uint32_t)blob.size());
+        c->encode_flush();
+        if (io->err != coder_io::IO_OK) {
+            owner_.outBlockPtr->setDataLen(saved);
+            return 0;
+        }
+        out.assign(owner_.outBlockPtr->getBuffer() + saved,
+                   owner_.outBlockPtr->getBuffer() + saved + io->data_len);
+        out.resize((size_t)io->data_len);
+        coderMeta = io->meta;
+        owner_.outBlockPtr->setDataLen(saved);
+        return (uint32_t)io->data_len;
+    }
+
     int32_t commit(const std::vector<uint8_t>& bytes, const std::vector<uint8_t>& plain,
                    const char* name, const char* mode, uint32_t srcLen, uint32_t dstLen,
                    const Json::Value& coder) {
@@ -1231,7 +1326,7 @@ private:
     }
 
     int32_t encodeIdStreams() {
-    std::vector<uint32_t> seqDef(seqs.size(), 0);
+    seqDefs.assign(seqs.size(), 0);
     for (size_t si = 0; si < seqs.size(); ++si) {
         uint32_t bestTid = 0, bestCount = 0;
         auto it = seqTypeCounts.find((uint32_t)si);
@@ -1243,13 +1338,13 @@ private:
                 }
             }
         }
-        seqDef[si] = bestTid;
+        seqDefs[si] = bestTid;
     }
     tidxs.clear();
     {
         uint32_t prevRec = 0;
         for (size_t r = 0; r < recSeqIds.size(); ++r) {
-            const uint32_t def = seqDef[recSeqIds[r]];
+            const uint32_t def = seqDefs[recSeqIds[r]];
             if (recTypeIds[r] == def) {
                 continue;
             }
@@ -1261,7 +1356,7 @@ private:
         sidxBytes.clear(); tidxBytes.clear();
         sidxCoder = Json::Value();
         tidxCoder = Json::Value();
-        sidxDst = encodeBlob(sidx, CoderType::BWT_CM, sidxBytes, sidxCoder);
+        sidxDst = encodeStripBlob(sidx, sidxBytes, sidxCoder);
         tidxDst = encodeBlob(tidxs, CoderType::BWT_CM, tidxBytes, tidxCoder);
         return 0;
     }
@@ -1368,7 +1463,7 @@ private:
     int32_t encodeCombinedColumns() {
     if (wantCombined) {
         uint32_t combTypedDst =
-            encodeBlob(combTyped, CoderType::BWT_CM, combBytes, combCoder);
+            encodeStripBlob(combTyped, combBytes, combCoder);
         if (combTypedDst > 0 && combTyped.size() > kBamFcMin &&
             combTyped.size() < FC_MAX_LEN) {
             std::vector<uint8_t> fcBytes;
@@ -1381,7 +1476,7 @@ private:
             }
         }
         const uint32_t combTextDst =
-            combTextOk ? encodeBlob(combText, CoderType::BWT_CM, combTextBytes, combTextCoder) : 0;
+            combTextOk ? encodeStripBlob(combText, combTextBytes, combTextCoder) : 0;
         combUseTyped =
             (combTextDst == 0) || (combTypedDst > 0 && combTypedDst + 8 < combTextDst);
         combBestDst = combUseTyped ? combTypedDst : combTextDst;
@@ -1404,7 +1499,7 @@ private:
     }
 
     void decideCombinedLayout() {
-    if (decideLayout) {
+    if (deriveActive && decideLayout) {
         useCombined = combBestDst > 0 && combBestDst + 8 < tagValsDstTotal;
         if (tagPre != nullptr) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
@@ -1417,8 +1512,12 @@ private:
                 (tagPre->tagCombSum < tagPre->tagPerTagSum) ? 0 : 1,
                 std::memory_order_relaxed);
         }
-    } else {
+    } else if (deriveActive) {
         useCombined = (earlyLayout == 0) && combBestDst > 0;
+    } else {
+        /* Match SAM opt_strip: without derived MD/NM tags the values are one
+           combined stream rather than a per-tag split. */
+        useCombined = combBestDst > 0;
     }
     if (!useCombined && encTags.empty() && combBestDst > 0) {
         useCombined = true;
@@ -1484,6 +1583,34 @@ private:
     }
     head["optseq"] = seqTable;
     head["tagtyped"] = (Json::Value::UInt)(combUseTyped ? 1 : 0);
+    head["sidxtext"] = (Json::Value::UInt)1;
+    /* In text mode, when every integer tag follows the canonical narrowest-width
+       rule, the decoder can recover the original BAM subtype from the value; skip
+       the per-block type table/exception stream (SAM opt_strip carries no types). */
+    const bool useCanonicalTypes = canonicalTypes && !combUseTyped && !deriveActive;
+    if (useCanonicalTypes) {
+        head["canontype"] = (Json::Value::UInt)1;
+    } else {
+        if (!typeSeqs.empty()) {
+            std::string typeTable;
+            for (const std::string& ts : typeSeqs) {
+                typeTable += ts;
+                typeTable.push_back('\n');
+            }
+            head["opttypes"] = typeTable;
+            Json::Value defs(Json::arrayValue);
+            for (uint32_t d : seqDefs) {
+                defs.append((Json::Value::UInt)d);
+            }
+            head["optdef"] = defs;
+        }
+        if (!tidxs.empty()) {
+            if (commit(tidxBytes, tidxs, "TAGS_TIDX", "tag-tidx",
+                       (uint32_t)tidxs.size(), tidxDst, tidxCoder) < 0) {
+                return -1;
+            }
+        }
+    }
 
     if (useCombined) {
         if (commit(combUseTyped ? combBytes : combTextBytes,
@@ -1530,6 +1657,8 @@ private:
     std::map<uint32_t, std::map<uint32_t, uint32_t>> seqTypeCounts;
     std::vector<uint8_t> sidx;
     std::vector<uint8_t> tidxs;
+    std::vector<uint32_t> seqDefs;
+    bool canonicalTypes = true;
     std::map<std::string, TagCol> tagCols;
     PreprocessInfo* tagPre = nullptr;
     int32_t earlyLayout = -1;
@@ -3313,19 +3442,14 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<SeqConsensusWindo
     if (encodeConsensusWindows(windows, streamMeta) != 0) {
         return -1;
     }
-    uint64_t insBases = 0, alignedBases = 0;
-    countSeqConsensusBases(insBases, alignedBases);
-
-    /* Long-read files have a file-level SAM trial verdict; honour it.  Short-read
-       files skip that trial, so fall back to the per-block I/S share. */
+    /* Long-read files have a file-level SAM trial verdict; honour it. */
     const PreprocessInfo* sPre =
         (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const int32_t fileSplit =
         (sPre != nullptr) ? sPre->seqSplitMode.load(std::memory_order_relaxed) : -1;
-    const bool splitIns = (fileSplit >= 0)
-                              ? (fileSplit == 1)
-                              : (insBases > 0 &&
-                                 (insBases * 100 >= (insBases + alignedBases)));
+    /* Match the SAM SEQ path: only the file-level split verdict enables the
+       insertion/soft-clip stream; otherwise keep the single SAM-style match stream. */
+    const bool splitIns = (fileSplit == 1);
     std::vector<uint8_t> matchDiff;
     std::vector<uint8_t> rawDiff;
     std::vector<uint8_t> insDiff;
@@ -4388,6 +4512,8 @@ private:
 
     bool tagStrip = false;
     bool tagTyped = false;
+    bool tagSidxText = false;
+    bool tagCanonicalTypes = false;
     std::vector<std::vector<std::pair<std::string, std::string>>> tagSeqs;
     std::vector<uint8_t> tagSidxRaw;
     std::vector<uint8_t> tagTidxRaw;
@@ -5628,6 +5754,8 @@ private:
             }
             tagSidxRaw.assign(raw.begin(), raw.end());
             tagTyped = sm.isMember("tagtyped") && sm["tagtyped"].asUInt() != 0;
+            tagSidxText = sm.isMember("sidxtext") && sm["sidxtext"].asUInt() != 0;
+            tagCanonicalTypes = sm.isMember("canontype") && sm["canontype"].asUInt() != 0;
             tagTypeSeqs.clear();
             if (sm.isMember("opttypes")) {
                 const std::string tt = sm["opttypes"].asString();
@@ -5870,16 +5998,21 @@ private:
                     }
                     const uint8_t dtype = (uint8_t)etype[0];
                     tagAll.insert(tagAll.end(), efirst.begin(), efirst.end());
-                    tagAll.push_back(dtype);
-                    if (dtype == 'Z' || dtype == 'H') {
-                        tagAll.insert(tagAll.end(), val.begin(), val.end());
-                        tagAll.push_back(0);
-                    } else {
+                    if (tagCanonicalTypes && dtype == 'i') {
                         const int64_t v = strtoll(val.c_str(), nullptr, 10);
-                        const size_t width =
-                            (dtype == 'c' || dtype == 'C') ? 1
-                                                           : (dtype == 's' || dtype == 'S') ? 2 : 4;
-                        appendLe(tagAll, (uint32_t)(uint64_t)v, width);
+                        appendCanonicalBamInt(tagAll, v);
+                    } else {
+                        tagAll.push_back(dtype);
+                        if (dtype == 'Z' || dtype == 'H') {
+                            tagAll.insert(tagAll.end(), val.begin(), val.end());
+                            tagAll.push_back(0);
+                        } else {
+                            const int64_t v = strtoll(val.c_str(), nullptr, 10);
+                            const size_t width =
+                                (dtype == 'c' || dtype == 'C') ? 1
+                                                               : (dtype == 's' || dtype == 'S') ? 2 : 4;
+                            appendLe(tagAll, (uint32_t)(uint64_t)v, width);
+                        }
                     }
                     return 0;
         return 0;
@@ -5892,7 +6025,10 @@ private:
                 tagAll.insert(tagAll.end(), efirst.begin(), efirst.end());
                 const uint8_t type = (uint8_t)etype[0];
                 const uint8_t* curTagBase = nullptr;
-                tagAll.push_back(type);
+                const bool canonicalInt = tagCanonicalTypes && type == 'i';
+                if (!canonicalInt) {
+                    tagAll.push_back(type);
+                }
                 if (!tagColVals.empty()) {
                     auto vit = tagColVals.find(vk);
                     if (vit == tagColVals.end()) {
@@ -5932,7 +6068,14 @@ private:
                         return 0;
                     }
                 }
-                if (curTyped) {
+                if (!curTyped && canonicalInt) {
+                    int64_t v = 0;
+                    if (!signedText(vp, ve, v) || !takeDelim(vp, ve)) {
+                        LOG_ERROR("BAM TAGS: bad canonical integer text value");
+                        return -1;
+                    }
+                    appendCanonicalBamInt(tagAll, v);
+                } else if (curTyped) {
                     switch (type) {
                         case 'c': case 's': case 'i': {
                             bool ok = false;
@@ -6066,8 +6209,28 @@ private:
         (void)se;
         (void)tie;
             uint64_t seqId = 0;
-            if (!readVarintPtr(sp, se, seqId) || seqId >= tagSeqs.size()) {
+            if (tagSidxText) {
+                bool anyDigit = false;
+                while (sp < se && *sp != '\n') {
+                    if (*sp < '0' || *sp > '9') {
+                        LOG_ERROR("BAM TAGS: malformed text sequence index at record %u", r);
+                        return -1;
+                    }
+                    seqId = seqId * 10 + (uint64_t)(*sp - '0');
+                    anyDigit = true;
+                    ++sp;
+                }
+                if (!anyDigit || sp >= se || *sp != '\n') {
+                    LOG_ERROR("BAM TAGS: truncated text sequence index at record %u", r);
+                    return -1;
+                }
+                ++sp;
+            } else if (!readVarintPtr(sp, se, seqId)) {
                 LOG_ERROR("BAM TAGS: sequence index truncated at record %u", r);
+                return -1;
+            }
+            if (seqId >= tagSeqs.size()) {
+                LOG_ERROR("BAM TAGS: sequence index out of range at record %u", r);
                 return -1;
             }
             uint64_t tid = 0;
