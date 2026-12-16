@@ -2,11 +2,12 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-|---------|--------------------|
-| 2.1     | ✅                 |
-| 2.0     | ✅                 |
-| < 2.0   | ❌                 |
+| Version | Supported |
+|---------|-----------|
+| 2.2 | Yes |
+| 2.1 | Yes |
+| 2.0 | Yes |
+| < 2.0 | No |
 
 ## Security Contact Information
 
@@ -120,18 +121,17 @@ To report a security vulnerability, please use the following channels:
 
 ## Security Related Documents
 
-For detailed technical security information, please refer to:
-- **[Security Analysis Report](security_analysis_report.md)**: Comprehensive security analysis
-- **[Threat Assessment](docs/threat_model.md)**: Threat model and analysis
-- **[Security Best Practices](docs/security_guide.md)**: Security configuration guide
-- **[Vulnerability Management](docs/vulnerability_process.md)**: Vulnerability handling process
+For additional project information, please refer to:
+- [LICENSE](LICENSE): Project license terms
+- [NOTICE.md](NOTICE.md): Third-party component attribution and licenses
+- [CHANGELOG.md](CHANGELOG.md): Release history and security-related fixes
 
-## Incidence Response
+## Incident Response
 
 ### Security Incident Categories
 - **Data Compromise**: Unauthorized access to sensitive genomic data
 - **Service Disruption**: Attacks affecting compression service availability
-- **_privilege Escalation**: Unauthorized elevation of system privileges
+- **Privilege Escalation**: Unauthorized elevation of system privileges
 - **Data Integrity**: Unauthorized modification of compressed data
 - **System Compromise**: Full system takeover or malware infection
 
@@ -172,33 +172,33 @@ For detailed technical security information, please refer to:
 
 We regularly audit and update dependencies:
 
-- 📅 **Regular Checks**: Monthly security advisory checks
-- 🔄 **Automatic Updates**: Critical security patches updated automatically
-- 🧪 **Test Verification**: Comprehensive testing after updates
+- **Regular Checks**: Monthly security advisory checks
+- **Automatic Updates**: Critical security patches updated automatically
+- **Test Verification**: Comprehensive testing after updates
 
 ## Threat Model
 
-### 🎯 Potential Threats
+### Potential Threats
 
 #### Data Integrity Threats
 
-- 🗂️ **File Tampering**: Malicious modification of compressed files
-- 🔍 **Index Corruption**: Index file corruption or tampering
-- 📊 **Data Leakage**: Sensitive data leakage through compressed files
+- **File Tampering**: Malicious modification of compressed files
+- **Index Corruption**: Index file corruption or tampering
+- **Data Leakage**: Sensitive data leakage through compressed files
 
 #### Availability Threats
 
-- 💥 **Denial of Service**: Program crashes through malicious input
-- 🔄 **Resource Exhaustion**: Resource exhaustion from large file processing
-- ⏰ **Performance Degradation**: Performance degradation through specially crafted input
+- **Denial of Service**: Program crashes through malicious input
+- **Resource Exhaustion**: Resource exhaustion from large file processing
+- **Performance Degradation**: Performance degradation through specially crafted input
 
 #### Configuration Threats
 
-- ⚙️ **Configuration Injection**: Malicious configuration files
-- 🏗️ **Build Attacks**: Security vulnerabilities in build process
-- 🔌 **Plugin Security**: Security risks from third-party plugins
+- **Configuration Injection**: Malicious configuration files
+- **Build Attacks**: Security vulnerabilities in build process
+- **Plugin Security**: Security risks from third-party plugins
 
-### 🛡️ Mitigation Measures
+### Mitigation Measures
 
 #### Input Validation
 
@@ -239,7 +239,7 @@ try {
 
 ## Security Testing
 
-### 🧪 Testing Strategy
+### Testing Strategy
 
 #### Unit Testing
 
@@ -259,16 +259,16 @@ try {
 - Boundary scanning
 - Code audit
 
-### 📊 Security Metrics
+### Security Metrics
 
-- 🐛 Vulnerability density
-- ⏱️ Mean time to fix
-- 📈 Security coverage rate
-- ✅ Compliance checks
+- Vulnerability density
+- Mean time to fix
+- Security coverage rate
+- Compliance checks
 
 ## Compliance
 
-### 📋 Regulatory Compliance
+### Regulatory Compliance
 
 PBGZ follows relevant security regulations and standards:
 
@@ -276,55 +276,55 @@ PBGZ follows relevant security regulations and standards:
 - **Export Control**: Comply with relevant export control regulations
 - **License**: See [LICENSE](LICENSE) file for license information
 
-### 🔍 Audit and Certification
+### Audit and Certification
 
-- 📊 **Code Audits**: Regular code security audits
-- 🏆 **Security Certification**: Plan to obtain relevant security certifications
-- 📝 **Compliance Reports**: Regular publication of compliance reports
+- **Code Audits**: Regular code security audits
+- **Security Certification**: Plan to obtain relevant security certifications
+- **Compliance Reports**: Regular publication of compliance reports
 
 ## Community Security
 
-### 👥 Security Team
+### Security Team
 
 Our security team is responsible for:
 
-- 🔍 Vulnerability assessment and remediation
-- 📋 Security policy development
-- 🛠️ Security tool development
-- 📚 Security awareness training
+- Vulnerability assessment and remediation
+- Security policy development
+- Security tool development
+- Security awareness training
 
-### 🤝 Community Participation
+### Community Participation
 
 We encourage community participation in security work:
 
-- 🐛 Report potential security issues
-- 💡 Propose security improvements
-- 🔬 Participate in security testing
-- 📖 Contribute security documentation
+- Report potential security issues
+- Propose security improvements
+- Participate in security testing
+- Contribute security documentation
 
 ## Contact Information
 
-### 🆘 Emergency Contact
+### Emergency Contact
 
 If you need to report urgent security issues:
 
-- 📧 **Security Email**: wenjinyang2729@phytium.com.cn
-- 🔑 **PGP Key**: C586 BCF9 3221 374E 77C7 333B A5F1 2E20 9F96 F119
+- **Security Email**: wenjinyang2729@phytium.com.cn
+- **PGP Key**: 642C 2089 D438 0E27 E045 59D2 6068 D10B AF91 9AA7
 
-### 📞 General Inquiries
+### General Inquiries
 
 For general security-related questions:
 
-- 💬 **GitHub Discussions**: Discuss in security channel
-- 📧 **Project Email**: wenjinyang2729@phytium.com.cn
+- **GitHub Discussions**: Discuss in security channel
+- **Project Email**: wenjinyang2729@phytium.com.cn
 
 ## Acknowledgments
 
 We thank the following individuals and organizations for their contributions to PBGZ security:
 
-- 🌟 **Security Researchers**: Researchers who reported vulnerabilities
-- 🏢 **Organizations**: Supporting institutions
-- 👥 **Community Members**: Community members who participated in security testing
+- **Security Researchers**: Researchers who reported vulnerabilities
+- **Organizations**: Supporting institutions
+- **Community Members**: Community members who participated in security testing
 
 ## Changelog
 
@@ -332,13 +332,12 @@ We thank the following individuals and organizations for their contributions to 
 
 | Date | Version | Update Type | Description |
 |------|---------|-------------|-------------|
-| 2026-1-26 | v2.1.0 | 🛡️ Security Enhancement | Initial security framework |
-| | | | |
+| 2026-01-26 | v2.1.0 | Security Enhancement | Initial security framework |
 
 ---
 
-**Security is everyone's responsibility**. If you discover any security issues or have suggestions for improvement, please let us know. Together, let's maintain the security of the PBGZ project! 🔒
+Security is a shared responsibility. Please report potential security issues and suggestions for improvement through the channels listed above.
 
 ---
 
-*Last updated: January 2026*
+*Last updated: December 2026*

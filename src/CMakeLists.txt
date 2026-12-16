@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(pbgz VERSION 2.0.0 LANGUAGES C CXX)
+project(pbgz VERSION 2.2.0 LANGUAGES C CXX)
 
 # Add cmake directory to module path
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")

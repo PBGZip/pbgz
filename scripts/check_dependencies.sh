@@ -33,7 +33,7 @@ done
 
 if [ $MISSING_LIBS -eq 1 ]; then
     echo "Error: Some dependency libraries are missing."
-    echo "Please run '$ROOT_DIR/3rdparty/build.intel.sh' to build required third-party libraries."
+    echo "Please run '$ROOT_DIR/3rd_party/build.all.gcc.sh' to build required third-party libraries."
     exit 1
 else
     echo "All dependency libraries verified."

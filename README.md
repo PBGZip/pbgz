@@ -11,7 +11,7 @@
 - **Extreme compression/decompression speed**: Up to 13 times that of gzip  
 - **Advanced algorithm**: Uses the FC high-efficiency compression algorithm from Phytium ResearchLab, which ranked 2nd in the balanced category of the 2021 Global Compression Championship
 - **Multi-platform support**: Efficiently runs on Intel/AMD x86_64 and Phytium ARMv8 architecture CPUs; supports Linux (Kylin, Ubuntu, etc.) and macOS operating systems
-- **Multiple data support**: Specifically optimized for genomic data, but also supports compression of any binary files
+- **Multiple data support**: Specifically optimized for FASTQ, SAM and BAM genomic data, and also supports compression of arbitrary binary files
 - **Completely free and open**: Open source under MIT License, allowing anyone and any organization to use, modify, and distribute
 
 ![alt text](images/gdcc2021.png)
@@ -30,6 +30,18 @@
 | **Supports MD5 verification**         |           | No            | Yes                                           | Yes                              |
 | **Supports direct merging of multiple compressed packages** |         | Yes           | No                                            | Yes                             |
 
+## Supported Data and Subcommands
+
+- **Input data**: FASTQ (plain or `.gz`), SAM (plain or `.gz`), BAM (BGZF or `.bam.gz`), and arbitrary binary files. Reference genomes are FASTA or `.gz` FASTA files.
+- **Subcommands**:
+  - `compress` – compress a file into a PBGZ archive
+  - `decompress` – restore the original file (including decompression to gzip or BAM)
+  - `index` – create a `.pbgzi` alignment index for a SAM/BAM PBGZ archive
+  - `sort` – sort a SAM file
+  - `makeref` – build a reusable `.ni` reference index from a FASTA file
+
+> **Index restrictions:** The `-i (index)` option of `compress` and the `-p (position)` option of `decompress` are only valid for SAM/BAM files/archives. The `index` command is only valid for SAM/BAM PBGZ archives. Using them with FASTQ or other non-SAM/BAM data returns a non-zero exit code and an error message without creating an output file.
+
 ## Installation Instructions
 
 ### System Requirements
@@ -42,15 +54,26 @@
 
 ### Dependency Libraries
 
-PBGZ requires the following third-party libraries:
+PBGZ uses the following third-party libraries. Full attribution, license terms and source locations are documented in [NOTICE.md](NOTICE.md).
 
-- **Intel ISA-L**: For optimizing compression algorithms
-- **libdeflate**: High-performance compression library
-- **HTSlib**: Genomic data processing library
-- **JSONCPP**: JSON processing library
-- **Zstd**: Zstandard compression library
-- **Bzip2**: bzip2 compression library
-- **Zlib**: zlib compression library
+Built from the source archives under `3rd_party/`:
+
+- **Intel ISA-L** (2.32.1, BSD-3-Clause): ISA-L inflate support
+- **libdeflate** (1.26, MIT): high-performance DEFLATE compression/decompression
+- **HTSlib** (1.25, MIT/Expat; bundled `cram/` and `htscodecs` components use BSD-3-Clause/Public Domain): genomic data processing and BGZF support
+- **JsonCpp** (1.9.8, Public Domain / MIT): JSON parsing and generation
+- **Zstandard** (1.5.7, BSD-3-Clause OR GPLv2; this project uses the BSD-3-Clause option): Zstandard compression support
+- **bzip2** (1.0.8, bzip2 BSD-style license): bzip2 compression support
+- **zlib** (1.3.2, zlib license): zlib compression support
+
+Vendored in the source tree:
+
+- **FarmHash** and **CityHash** (MIT): hashing and checksum support
+- **libsais** (2.12.1, Apache-2.0 WITH LLVM Exceptions): suffix array and BWT construction
+- **libbsc-derived FC coder sources** (Apache-2.0): FC compression engine
+- **PPMd** (Public Domain): PPMd coding for packed references
+- **cfgpath** (Public Domain): configuration path helpers
+- **GoogleTest** (1.17.0, BSD-3-Clause, test-only): unit testing framework
 
 ### Quick Installation
 
@@ -78,6 +101,9 @@ cd ..
 
 # Or compile Debug version (for development and debugging)
 ./build-debug.sh
+
+# Optional: build a release with debug symbols
+./build-release-profile.sh
 ```
 
 #### 4. Verify Installation
@@ -86,8 +112,20 @@ cd ..
 # Check dependencies
 ./scripts/check_dependencies.sh
 
-# Run tests
-./test/pbgz_test
+# Run tests (after a debug build; replace the build directory name as needed)
+./build-x86_64-gcc-debug/test/pbgz_test
+```
+
+#### Optional: PGO Build (ARM64 Linux + GCC)
+
+```bash
+# Prepare training workloads and reference indexes
+./pgo_prepare.sh --out /path/to/pgo \
+    --pair reads.sam /path/to/ref.fa \
+    --pair reads.bam /path/to/ref.fa
+
+# Build with profile-guided optimization
+./build-release.sh --pgo --pgo-data=/path/to/pgo
 ```
 
 ### Precompiled Version
@@ -109,13 +147,16 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ### Basic Usage
 
-PBGZ uses a subcommand design, supporting three main operations: compression, decompression, and index creation.
+PBGZ uses a subcommand design with five main operations: compression, decompression, index creation, SAM sorting, and reference index creation.
 
 ```bash
 # View help
 pbgz help                    # Display general help
 pbgz help compress           # Display compression command help
 pbgz help decompress         # Display decompression command help
+pbgz help index              # Display index command help
+pbgz help sort               # Display sort command help
+pbgz help makeref            # Display makeref command help
 
 # View version
 pbgz version
@@ -130,12 +171,21 @@ pbgz compress input.fastq -o output.pbgz
 # Use reference genome (recommended for better compression ratio)
 pbgz compress input.fastq -o output.pbgz -r reference.fa
 
+# Reference-based SAM/BAM compression with creation of a .pbgzi index
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa -i
+pbgz compress input.bam -o input.bam.pbgz -r reference.fa -m fast
+
+# Reuse a reference index built by `pbgz makeref` (must still pass -r)
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
+
 # Specify output directory
 pbgz compress input.fastq -O /output/directory/
 
 # Specify thread count and compression level
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
+
+Compression modes: `-m archive` (default) keeps the highest compression ratio; `-m fast` uses the structured column path for BAM, which is quicker but slightly larger.
 
 #### Decompress Files
 
@@ -149,37 +199,130 @@ pbgz decompress input.pbgz -o output.fastq
 # Decompress to gzip format
 pbgz decompress input.pbgz -z
 
+# Decompress a SAM archive to BAM
+pbgz decompress input.sam.pbgz -b -o output.bam
+
+# Extract a SAM/BAM region (requires a .pbgzi index next to the archive)
+pbgz decompress input.sam.pbgz -p chr1:1000-2000 -o region.sam
+
 # Use reference genome (if needed)
-pbgz decompress input.pbgz -r reference.fa
+pbgz decompress input.pbgz -r reference.fa --ni reference.fa.ni
+```
+
+Region extraction with `-p` is only available for SAM/BAM archives and requires the `.pbgzi` index (created by `compress -i` or `pbgz index`). For non-SAM/BAM archives, `-p` returns a non-zero exit code with:
+
+```text
+The -p (position) parameter is only valid for SAM/BAM files.
+```
+
+#### Create SAM/BAM Index
+
+```bash
+# Creates input.sam.pbgz.pbgzi
+pbgz index input.sam.pbgz
+
+# Specify output directory or file
+pbgz index input.bam.pbgz -O /output
+pbgz index input.bam.pbgz -o /path/custom.pbgzi
+```
+
+`pbgz index` and `compress -i` generate the same `.pbgzi` index format. The `index` command fails for FASTQ or other non-SAM/BAM archives with:
+
+```text
+The index command is only valid for SAM/BAM pbgz files.
+```
+
+For FASTQ compression with `-i`, or non-SAM/BAM input to `compress -i`, the command fails with:
+
+```text
+The -i (index) parameter is only valid for SAM/BAM files.
+```
+
+#### Reference Index (`makeref`)
+
+`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. It is explicit: PBGZ never creates or picks up a reference index implicitly, and `--ni` does not replace `-r`.
+
+```bash
+# Build a reference index
+pbgz makeref reference.fa -o reference.fa.ni
+
+# Use it during compress or decompress
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
+pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sam
+```
+
+`-r` always specifies the reference in use. The `.ni` file only avoids parsing the FASTA again. If the index does not match the reference name or fails its checksum, PBGZ warns and falls back to reading the FASTA. `makeref` uses a two-pass streaming implementation so large references do not need to be held entirely in memory.
+
+#### Sort SAM Files
+
+```bash
+# Sort a SAM file
+pbgz sort input.sam -o sorted.sam
+
+# Write to an output directory (produces input.sort.sam)
+pbgz sort input.sam -O /output
 ```
 
 ### Command Line Parameters
 
-PBGZ uses subcommand format with the following main parameters:
-
 #### Compression Parameters (compress)
-- `-o, --outfile`: Specify output filename
+- `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
-- `-r, --reference`: Specify reference genome file (FASTA format, recommended for genomic data compression)
-- `-t, --threads`: Specify thread count (default is number of CPU cores)
+- `-r, --reference`: Specify reference genome file (FASTA/FASTA.gz, recommended for genomic data compression)
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required
+- `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
+- `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
 - `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
+- `-m, --mode`: Compression mode: `archive` (default, highest ratio) or `fast` (structured column path for BAM)
 - `-e, --remove`: Delete original file after successful compression
 - `-f, --force`: Force overwrite output file
-- `-i, --index`: Create index file during compression
+- `-i, --index`: Create a `.pbgzi` index during compression (SAM/BAM only)
+- `-s, --stat`: Show statistics
+- `-v, --verbose`: Show codec selection per field and compression speed
+- `-g, --loglevel`: Log level 1-6 (debug=1 ... off=6)
+- `-G, --logfile`: Specify log file
 
 #### Decompression Parameters (decompress)
-- `-o, --outfile`: Specify output filename
+- `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (some compressed files require this)
-- `-p, --position`: Specify genomic position range (e.g., chr1:1000-2000)
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required
+- `-p, --position`: Specify genomic position range (e.g., `chr1:1000-2000`; SAM/BAM archives only, requires `.pbgzi` index)
 - `-z, --gz`: Decompress to gzip format
+- `-b, --bam`: Decompress SAM archive to BAM format
+- `-e, --remove`: Delete original archive after successful decompression
+- `-t, --threads`: Specify thread count
 - `-f, --force`: Force overwrite output file
+- `-v, --verbose`: Show codec selection and statistics
+- `-g, --loglevel`, `-G, --logfile`: Logging options
+
+#### Index Parameters (index)
+- `-o, --outfile`: Specify index output filename
+- `-O, --outdir`: Specify output directory
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: Output and logging options
+
+#### Sort Parameters (sort)
+- `-o, --outfile`: Specify output filename
+- `-O, --outdir`: Specify output directory
+- `-z, --gz`: Write gzip-compressed output
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: Output and logging options
+
+#### Reference Index Parameters (makeref)
+- `-o, --outfile`: Specify output `.ni` filename
+- `-O, --outdir`: Specify output directory
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-g, --loglevel`, `-G, --logfile`: Logging options
 
 ### Environment Variables
 
 - `PBGZ_PROF`: set to `1` (or `on`) to run with the built-in pipeline profiler. It times the phases of
   the read → parallel compress → write pipeline — the reader, worker and writer threads, and the
-  per-column cost inside the SAM actuator — with only a couple of clock reads per block, and prints a
+  per-column cost inside the SAM/BAM actuator — with only a couple of clock reads per block, and prints a
   table of total time, call count and share of wall time to **stderr** when the run ends. When the
   variable is unset the timers are not read at all, so an unprofiled run is unaffected. The categories
   are documented in `src/profile_stats.h`.
@@ -187,6 +330,8 @@ PBGZ uses subcommand format with the following main parameters:
 ```bash
 PBGZ_PROF=1 pbgz compress sample.bam -r hg38.fa -o sample.pbgz -t 16 -l 9
 ```
+
+- `PBGZ_PGO` / `PBGZ_PGO_DATA`: equivalent to `build-release.sh --pgo` / `--pgo-data=DIR` for PGO builds.
 
 ### Usage Examples
 
@@ -205,17 +350,38 @@ pbgz compress sample_NovaSeq.fastq -o sample_NovaSeq.pbgz -r hg38.fa -l 9 -t 16
 pbgz decompress sample_NovaSeq.pbgz -o sample_NovaSeq.fastq -t 16
 ```
 
+#### Example 3: SAM/BAM Compression, Indexing and Region Extraction
+
+```bash
+# Compress SAM with reference and generate sample.sam.pbgz.pbgzi
+pbgz compress sample.sam -o sample.sam.pbgz -r hg38.fa -i -t 16
+
+# Build or rebuild the index separately (same .pbgzi format)
+pbgz index sample.sam.pbgz
+
+# Extract a region (writes BAM if -b is given, otherwise SAM)
+pbgz decompress sample.sam.pbgz -p chr20:1000000-2000000 -o region.sam -t 16
+```
+
+#### Example 4: Reference Index
+
+```bash
+pbgz makeref hg38.fa -o hg38.fa.ni -t 16
+pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
+```
+
 ### Performance Optimization Tips
 
 #### Compression Optimization
 
 1. **Use reference genome**: For genomic data, using a reference genome can significantly improve compression ratio
-2. **Choose appropriate compression level**: 
+2. **Choose appropriate compression level**:
    - Level 1-3: Fast speed, general compression ratio
    - Level 4-6: Balance speed and compression ratio (recommended)
    - Level 7-9: Highest compression ratio, slower speed
 3. **Multi-threading**: Set appropriate thread count based on number of CPU cores
-4. **Block size**: For large files, you can increase block size to improve compression efficiency
+4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`
+5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker BAM compression
 
 #### Decompression Optimization
 
@@ -228,22 +394,22 @@ pbgz decompress sample_NovaSeq.pbgz -o sample_NovaSeq.fastq -t 16
 #### Common Issues
 
 1. **Missing dependencies**
-    ```bash
-    # Check dependencies
-    ./scripts/check_dependencies.sh
-    
-    # Rebuild dependencies
-    cd 3rd_party && ./build.intel.sh
-    ```
+   ```bash
+   # Check dependencies
+   ./scripts/check_dependencies.sh
+
+   # Rebuild dependencies
+   cd 3rd_party && ./build.all.gcc.sh
+   ```
 
 2. **Runtime errors**
-    ```bash
-    # Check library file path
-    export LD_LIBRARY_PATH=/path/to/pbgz/3rd_party/release/lib:$LD_LIBRARY_PATH
-    
-    # Use log mode to view error messages
-    pbgz compress input.txt -o output.pbgz -g 2
-    ```
+   ```bash
+   # Check library file path
+   export LD_LIBRARY_PATH=/path/to/pbgz/3rd_party/release/lib:$LD_LIBRARY_PATH
+
+   # Use log mode to view error messages
+   pbgz compress input.txt -o output.pbgz -g 2
+   ```
 
 
 #### Debug Mode
@@ -270,16 +436,18 @@ pbgz decompress compressed.pbgz -o - | grep "sequence"
 
 ## Contributing Guide
 
-We welcome community contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+Contributions are welcome. Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## License
 
 This project is open source under the MIT License. See [LICENSE](LICENSE) file for details.
+Third-party component attribution and license information are listed in [NOTICE.md](NOTICE.md).
 
 ## Acknowledgments
 
 - Intel ISA-L library for compression algorithm optimization
 - HTSlib library for genomic data processing
+- libsais, libbsc/FC coder sources, FarmHash, CityHash, libdeflate, Zstandard, bzip2, zlib, JsonCpp, PPMd and other third-party components listed in [NOTICE.md](NOTICE.md)
 - FC algorithm, which ranked 2nd in the balanced category of the 2021 Global Compression Championship
 
 ## Contact Us

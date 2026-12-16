@@ -2,6 +2,87 @@
 
 This document records important changes to the PBGZ project.
 
+## [2.2.0] - 2026-12-16
+
+### Major Features
+- Added comprehensive SAM and BAM compression support, including reference-based
+  compression, structured column compression, BAM reading/writing, and the
+  `-m archive|fast` compression mode (`archive` is the default highest-ratio
+  path; `fast` uses the structured column path for BAM).
+- Added SAM/BAM index creation through both `compress -i` and `pbgz index`
+  (generates `.pbgzi` index files), plus region decompression with
+  `decompress -p chr:start-end`.
+- Added BAM output support for decompression (`decompress -b`).
+- Added the `pbgz sort` subcommand for sorting SAM files.
+- Added the `pbgz makeref` subcommand for building reusable `.ni` reference
+  indexes, and the `-N/--ni` option for explicitly reusing them during
+  compression and decompression.
+- Added `-v/--verbose` output for codec selection per field and compression
+  speed, and `-s/--stat` statistics output.
+- Added new codec selection and quality coding improvements (including the FCV2
+  quality coder on supported paths) and improved compression efficiency for
+  SAM/BAM files.
+- Added ARM64 performance and build improvements, including optional
+  profile-guided optimization (PGO) for ARM64 Linux with GCC.
+
+### Index and parameter constraints
+- `compress -i` now rejects FASTQ and other non-SAM/BAM inputs instead of only
+  printing a warning and continuing. It exits with a non-zero status and prints
+  `The -i (index) parameter is only valid for SAM/BAM files.` without creating
+  an output archive or index.
+- `pbgz index` now rejects FASTQ and other non-SAM/BAM PBGZ archives with a
+  non-zero exit status and the message:
+  `The index command is only valid for SAM/BAM pbgz files.`
+- `decompress -p` now rejects non-SAM/BAM archives with a non-zero exit status
+  and prints:
+  `The -p (position) parameter is only valid for SAM/BAM files.`
+  It produces no output file in that case.
+- `decompress -p` requires the `.pbgzi` index alongside the archive and works for
+  both SAM and BAM archives, including valid BAM header generation for region
+  output.
+- Updated `compress` and `decompress` FASTA/reference handling with explicit
+  reference indexes: indexes are never created or picked up implicitly, and a
+  mismatched or invalid `.ni` file warns and falls back to reading the FASTA.
+
+### Performance and Memory Improvements
+- Reimplemented `makeref` with a two-pass streaming algorithm that writes the
+  `.ni` file directly instead of buffering the full squash in memory, greatly
+  reducing peak memory usage on large references.
+- Enabled reference metadata inspection without loading the entire `.ni`
+  reference into memory; mapped reference blocks are loaded on demand.
+- Improved SAM/BAM chunking, column coding, and BAM structured-column/fallback
+  handling.
+- Fixed BAM archive SEQ and OPTION compression regressions:
+  - aligned the SEQ layout and I/S split behavior with the SAM path;
+  - restored FC/BWT coder selection and match-stream handling;
+  - added per-tag value trials and RNEXT representation trials;
+  - restored canonical BAM auxiliary tag types from canonical integer widths;
+  - preserved compatibility with legacy varint `TAGS_SIDX` archives.
+
+### Important Fixes
+- Fixed `.pbgzi` index generation so `compress -i` and `pbgz index` produce
+  identical indexes, with block-order streaming and deterministic sorting by
+  block, chromosome, and reference position.
+- Fixed `SamIndex::getSamBlockByRef()` out-of-bounds access when the lower bound
+  equals `end()`, and added synchronization protection for index generation.
+- Fixed region decompression and BAM/SAM index handling for auxiliary blocks and
+  package-relative block offsets.
+- Fixed decompression issues including buffer-size failures, QUAL frequency
+  table integer overflow, and missing QUAL/quality bytes in BAM output.
+- Fixed write-path error propagation so system call failures are reported
+  instead of silently losing data.
+- Fixed various SAM/BAM parsing, reference handling, and multi-threaded
+  compression/decompression crash and corruption issues.
+- Fixed release/debug hash consistency and several build warnings.
+
+### Documentation and Compliance
+- Updated README (English and Chinese), CONTRIBUTING, SECURITY, NOTICE, and
+  CHANGELOG for the 2.2.0 CLI, index constraints, reference index workflow, and
+  dependency versions.
+- Completed third-party attribution and license details in NOTICE, including
+  omitted components (Intel ISA-L, libbsc/FC coder sources, CityHash, PPMd,
+  cfgpath) and corrected license information for HTSlib and other components.
+
 ## [2.1.0] - 2026-01-26
 
 ### Major Features
