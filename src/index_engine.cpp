@@ -26,6 +26,7 @@
 
 #include "index_engine.h"
 #include "index_actuator.h"
+#include "block_wrapper.h"
 #include "pbgz_index.h"
 #include "utils/memory_util.h"
 #include "log/logger.h"
@@ -51,7 +52,17 @@ BlockReader* IndexEngine::createBlockReader() {
         return v.isMember("srcFileType") &&
                v["srcFileType"].asUInt() == (uint32_t)BAM;
     };
+    auto isFastqMeta = [](const Json::Value& v) {
+        return v.isMember("srcFileType") &&
+               BlockUtil::isFastqBlock((BlockType)v["srcFileType"].asUInt());
+    };
     archiveIsBam = isBamMeta(baseMeta) || isBamMeta(dyn);
+    archiveIsFastq = isFastqMeta(baseMeta) || isFastqMeta(dyn);
+    if (archiveIsFastq) {
+        fprintf(stderr, "The index command is only valid for SAM/BAM pbgz files.\n");
+        MemoryUtil::safeDeleteClass(pbgzReader);
+        return nullptr;
+    }
 
     /* coder_arith POS delta streams start from the prior stored in the dynamic file meta. */
     PbgzFileMeta dynamicMeta = pbgzReader->getDynamicFileMeta();
@@ -125,6 +136,10 @@ void IndexEngine::readBlockPreProc(BlockReader* /*blockReader*/) {
 
 PbgzEngine::BlockIntake IndexEngine::intakeBlock(BlockReader* /*blockReader*/, RoughIOBlock* blockPtr) {
     const BlockType type = blockPtr->getBlockType();
+    if (archiveIsFastq || BlockUtil::isFastqBlock(type)) {
+        fprintf(stderr, "The index command is only valid for SAM/BAM pbgz files.\n");
+        return BlockIntake::ABORT;
+    }
     if (!IndexActuator::supports(type) && !(archiveIsBam && type == BINARY)) {
         fprintf(stderr, "The index command is only valid for SAM/BAM pbgz files.\n");
         return BlockIntake::ABORT;

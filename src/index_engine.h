@@ -62,6 +62,7 @@ protected:
 
 private:
     bool archiveIsBam = false;
+    bool archiveIsFastq = false;
     bool streamingIndex = false;
     std::map<uint32_t, int64_t> blockFileOffset;
 

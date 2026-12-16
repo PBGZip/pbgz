@@ -45,6 +45,23 @@ BlockReader* DecompressEngine::createBlockReader() {
         fileBlockSize = baseFileMeta.getMetaData("block_size").asUInt();
     }
     dynamicFileMeta = pbgzReader->getDynamicFileMeta();
+    if (!parameter.refeGenePos.empty()) {
+        auto srcTypeOf = [](const Json::Value& m) -> BlockType {
+            if (m.isMember("srcFileType")) {
+                return (BlockType)m["srcFileType"].asUInt();
+            }
+            return TYPE_UNKNOW;
+        };
+        BlockType srcType = srcTypeOf(baseFileMeta.getMetaData());
+        if (srcType == TYPE_UNKNOW) {
+            srcType = srcTypeOf(dynamicFileMeta.getMetaData());
+        }
+        if (srcType != SAM && srcType != BAM) {
+            fprintf(stderr, "The -p (position) parameter is only valid for SAM/BAM files.\n");
+            MemoryUtil::safeDeleteClass(pbgzReader);
+            return nullptr;
+        }
+    }
     if (dynamicFileMeta.getMetaData().isMember("qual_prior")) {
         (void)unpackQualPrior(pbgzReader, dynamicFileMeta.getMetaData("qual_prior"));
     }

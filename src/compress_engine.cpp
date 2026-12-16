@@ -943,6 +943,11 @@ void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
 
 
 int32_t CompressEngine::startEnginePreProc() {
+    if (parameter.isMakeIndex && parameter.inputFile != STDIN &&
+        BlockUtil::isFastqBlock(BlockUtil::detectInputFileType(parameter.inputFile))) {
+        fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
+        return -1;
+    }
     if (parameter.isMakeIndex) {
         SamIndex::getInstance().beginBuild();
     }
@@ -1226,8 +1231,10 @@ Actuator* CompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBlock*
     Actuator* pActuator = nullptr;
     if (BlockUtil::isFastqBlock(inBlockPtr->getBlockType())) {
         if (parameter.isMakeIndex) {
-            fprintf(stderr, "Fastq file will not make index.");
-            parameter.isMakeIndex = false;
+            /* FASTQ has no alignment columns (RNAME/POS) to index; fail instead of
+               silently producing an archive without the requested index. */
+            fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
+            return nullptr;
         }
         pActuator = MemoryUtil::safeNewClass<FastqCompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
     } else if (inBlockPtr->getBamColumns() != nullptr) {

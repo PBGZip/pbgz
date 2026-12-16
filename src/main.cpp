@@ -30,6 +30,7 @@
 #include "pbgz_engine.h"
 #include "pbgz_types.h"
 #include "pbgz_manager.h"
+#include "block_wrapper.h"
 #include "utils/path_util.h"
 #include "utils/memory_util.h"
 #include "config_manager.h"
@@ -334,6 +335,12 @@ public:
 
     virtual int32_t checkProc() override {
         if (0 != CommandProc::checkProc()) {
+            return -1;
+        }
+
+        if (parameter.isMakeIndex && parameter.inputFile != STDIN &&
+            BlockUtil::isFastqBlock(BlockUtil::detectInputFileType(parameter.inputFile))) {
+            fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
             return -1;
         }
 
