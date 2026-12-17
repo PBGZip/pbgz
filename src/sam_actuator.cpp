@@ -3335,14 +3335,11 @@ bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool prefer
     }
     const std::vector<SeqConsensusWindow>& built = builder.windows();
     /* Only keep consensus squash windows when enough records can actually use them;
-       long reads wider than a dense window cannot use it and the packed windows would
-       be pure overhead (mirrors the BAM structured-column path). */
+       long reads wider than a dense window cannot use it.  Do not reject on raw squash
+       length: sparse wide windows hold mostly empty bases that compress to near nothing
+       (mirrors the BAM structured-column path). */
     uint64_t usableBases = 0;
     uint64_t totalBases = 0;
-    uint64_t squashBytes = 0;
-    for (const SeqConsensusWindow& w : built) {
-        squashBytes += w.squash.size();
-    }
     for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
         const uint32_t lineStart = (lineIdx == 0) ? 0 : (uint32_t)npos[lineIdx - 1] + 1;
         const uint32_t lineEnd = (uint32_t)npos[lineIdx] - lineStart;
@@ -3380,8 +3377,7 @@ bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool prefer
             usableBases += seqLength;
         }
     }
-    if (usableBases == 0 || usableBases * 2 < totalBases ||
-        squashBytes * 8 > usableBases) {
+    if (usableBases == 0 || usableBases * 2 < totalBases) {
         return false;
     }
     out.windows = built;

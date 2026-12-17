@@ -3245,9 +3245,10 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
         }
         const std::vector<SeqConsensusWindow>& built = builder.windows();
         /* Only emit consensus squash windows when a meaningful share of the block's
-           records can actually be coded against them.  Long reads that span wider than
-           a dense window cannot use it at all; writing the packed windows anyway costs
-           ~0.8 bytes per window base and can be larger than the SEQ column itself. */
+           records can actually be coded against them.  Long reads wider than a dense
+           window cannot use it at all.  Do not reject on raw squash length: short-read
+           blocks over wide, sparse genomic spans have mostly empty window bases that
+           compress to almost nothing, and self-consensus still beats the raw SEQ path. */
         uint64_t usableBases = 0;
         cOff = 0;
         for (uint32_t r = 0; r < cols->nRecords; ++r) {
@@ -3269,13 +3270,8 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
                 usableBases += len;
             }
         }
-        uint64_t squashBytes = 0;
-        for (const SeqConsensusWindow& w : built) {
-            squashBytes += w.squash.size();
-        }
         const uint64_t totalBases = (uint64_t)cols->seq.size();
-        if (usableBases == 0 || usableBases * 2 < totalBases ||
-            squashBytes * 8 > usableBases) {
+        if (usableBases == 0 || usableBases * 2 < totalBases) {
             return false;
         }
         out = built;
