@@ -903,6 +903,24 @@ Actuator* DecompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBloc
         sam->getCodecActuator()->setMeta(std::move(blockMeta));
         return sam;
     } else if (type == BINARY) {
+        /* BAM raw-record blocks use the BAM-specific binary codec when their
+           meta carries the record transform.  Legacy BINARY blocks have no
+           marker and keep the original generic BinaryDecompressActuator path. */
+        Json::Value blockMeta;
+        if (BamRawBinaryCodecActuator::blockHasBamXform(inBlockPtr, &blockMeta)) {
+            auto* bamRaw = MemoryUtil::safeNewClass<BamRawBinaryDecompressActuator>(
+                inBlockPtr, outBlockPtr, this);
+            if (bamRaw == nullptr) {
+                return nullptr;
+            }
+            if (bamRaw->initial() != 0) {
+                LOG_ERROR("actuator initial failed");
+                MemoryUtil::safeDeleteClass(bamRaw);
+                return nullptr;
+            }
+            bamRaw->getCodecActuator()->setMeta(std::move(blockMeta));
+            return bamRaw;
+        }
         pActuator = MemoryUtil::safeNewClass<BinaryDecompressActuator>(inBlockPtr, outBlockPtr, this);
     }
 

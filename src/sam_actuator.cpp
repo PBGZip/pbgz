@@ -3333,7 +3333,58 @@ bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool prefer
     if (!builder.finish()) {
         return false;
     }
-    out.windows = builder.windows();
+    const std::vector<SeqConsensusWindow>& built = builder.windows();
+    /* Only keep consensus squash windows when enough records can actually use them;
+       long reads wider than a dense window cannot use it and the packed windows would
+       be pure overhead (mirrors the BAM structured-column path). */
+    uint64_t usableBases = 0;
+    uint64_t totalBases = 0;
+    uint64_t squashBytes = 0;
+    for (const SeqConsensusWindow& w : built) {
+        squashBytes += w.squash.size();
+    }
+    for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
+        const uint32_t lineStart = (lineIdx == 0) ? 0 : (uint32_t)npos[lineIdx - 1] + 1;
+        const uint32_t lineEnd = (uint32_t)npos[lineIdx] - lineStart;
+        uint8_t* line = buffer + lineStart;
+        if (*line == '@') {
+            continue;
+        }
+        const uint32_t contentIdx = lineIdx - headEndLine;
+        const SamFieldRange seq = samFieldRange(line, contentPos[contentIdx], fieldIdx, lineEnd);
+        const uint32_t seqLength = seq.lengthWithoutTab();
+        totalBases += seqLength;
+        if (seqLength == 0) {
+            continue;
+        }
+        const uint16_t chrId = mappedChr.find(lineIdx) == mappedChr.end() ? 0xFFFF : mappedChr[lineIdx];
+        if (chrId == 0xFFFF || chrId == 0xFFFE) {
+            continue;
+        }
+        const uint16_t flag = mappedFlag.find(lineIdx) == mappedFlag.end() ? 4 : mappedFlag[lineIdx];
+        if (flag & 0x04) {
+            continue;
+        }
+        const auto posIt = mappedPos.find(lineIdx);
+        if (posIt == mappedPos.end()) {
+            continue;
+        }
+        const auto crlIt = cigarReadLen.find(lineIdx);
+        const uint32_t refConsumed = (crlIt != cigarReadLen.end()) ? crlIt->second : 0;
+        if (refConsumed == 0) {
+            continue;
+        }
+        int64_t relPos = 0;
+        if (seqConsensusWindowForRecord(built, chrId, flag, (uint64_t)posIt->second,
+                                        refConsumed, relPos) >= 0) {
+            usableBases += seqLength;
+        }
+    }
+    if (usableBases == 0 || usableBases * 2 < totalBases ||
+        squashBytes * 8 > usableBases) {
+        return false;
+    }
+    out.windows = built;
     return !out.windows.empty();
 }
 

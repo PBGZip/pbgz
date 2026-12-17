@@ -39,12 +39,50 @@
    (the binary fallback is skipped) so structured-only sizes can be measured. */
 static constexpr bool kBamStructuredOnly = false;
 
-/* Raw-BAM whole-block FC fallback is only worthwhile on blocks with many missing-SEQ
-   records; trialling it on every block costs ~75% more compression time for a small
-   size gain.  Trigger it on high missing-SEQ blocks, plus a deterministic periodic
-   sample to catch an isolated profitable block. */
+/* Raw-BAM whole-block FC fallback is only worthwhile on selected missing-SEQ blocks;
+   trialling it on every missing block costs too much compression time.  Keep the
+   original warm-up/high-missing rules and sample every 16th block. */
 static constexpr uint32_t kBamFallbackHighMissingPct = 50;
 static constexpr uint32_t kBamFallbackSampleEvery = 16;
+
+/* Count records and records with l_seq == 0 (SEQ '*') in a structured BAM block. */
+static void bamStructuredBlockMissingCounts(const RoughIOBlock* blockPtr,
+                                            uint32_t& records, uint32_t& missing)
+{
+    records = 0;
+    missing = 0;
+    if (blockPtr == nullptr) {
+        return;
+    }
+    const std::shared_ptr<BamColumns> cols = blockPtr->getBamColumns();
+    if (cols == nullptr) {
+        return;
+    }
+    const size_t off = (size_t)cols->recordStreamOffset;
+    const size_t len = (size_t)blockPtr->getDataLen();
+    if (off > len) {
+        return;
+    }
+    const uint8_t* p = blockPtr->getBuffer() + off;
+    size_t rem = len - off;
+    while (rem >= 4) {
+        int32_t recSize = 0;
+        memcpy(&recSize, p, 4);
+        p += 4;
+        rem -= 4;
+        if (recSize < 32 || (size_t)recSize > rem) {
+            return;
+        }
+        int32_t lSeq = 0;
+        memcpy(&lSeq, p + 16, 4);
+        ++records;
+        if (lSeq == 0) {
+            ++missing;
+        }
+        p += (size_t)recSize;
+        rem -= (size_t)recSize;
+    }
+}
 
 #include <bzlib.h>
 
@@ -214,28 +252,36 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
-        if (parameter.isMakeIndex) {
-            const auto cols = inBlockPtr->getBamColumns();
-            const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
-            const size_t dataLen = (size_t)inBlockPtr->getDataLen();
-            if (offset <= dataLen &&
-                buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
-                                            dataLen - offset,
-                                            (uint32_t)inBlockPtr->getBlockId(),
-                                            this) != 0) {
-                LOG_ERROR("Build BAM index failed for raw fallback block %ld",
-                          (long)inBlockPtr->getBlockId());
+        uint32_t scanRecords = 0, scanMissing = 0;
+        bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+        const bool scanHighMissing =
+            scanRecords > 0 &&
+            (uint64_t)scanMissing * 100 >= (uint64_t)scanRecords * kBamFallbackHighMissingPct;
+        const bool scanPeriodic = (bamBlockId % kBamFallbackSampleEvery) == 0;
+        if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic))) {
+            if (parameter.isMakeIndex) {
+                const auto cols = inBlockPtr->getBamColumns();
+                const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+                const size_t dataLen = (size_t)inBlockPtr->getDataLen();
+                if (offset <= dataLen &&
+                    buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
+                                                dataLen - offset,
+                                                (uint32_t)inBlockPtr->getBlockId(),
+                                                this) != 0) {
+                    LOG_ERROR("Build BAM index failed for raw fallback block %ld",
+                              (long)inBlockPtr->getBlockId());
+                }
             }
+            MemoryUtil::safeDeleteClass(bamActuator);
+            inBlockPtr->setBlockType(BINARY);
+            BamRawBinaryCompressActuator* binaryActuator =
+                MemoryUtil::safeNewClass<BamRawBinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+            if (binaryActuator == nullptr) {
+                return nullptr;
+            }
+            binaryActuator->initial();
+            return binaryActuator;
         }
-        MemoryUtil::safeDeleteClass(bamActuator);
-        inBlockPtr->setBlockType(BINARY);
-        BinaryCompressActuator* binaryActuator =
-            MemoryUtil::safeNewClass<BinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
-        if (binaryActuator == nullptr) {
-            return nullptr;
-        }
-        binaryActuator->initial();
-        return binaryActuator;
     }
 
     SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
@@ -295,8 +341,15 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
             return;
         }
         const BlockType originalType = inBlockPtr->getBlockType();
-        BinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
-        if (binary.initial() != 0 || binary.process() != 0) {
+        bool binaryOk = false;
+        if (bam) {
+            BamRawBinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
+            binaryOk = (binary.initial() == 0 && binary.process() == 0);
+        } else {
+            BinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
+            binaryOk = (binary.initial() == 0 && binary.process() == 0);
+        }
+        if (!binaryOk) {
             inBlockPtr->setBlockType(originalType);
             return;
         }

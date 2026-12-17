@@ -3243,7 +3243,42 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
         if (!builder.finish()) {
             return false;
         }
-        out = builder.windows();
+        const std::vector<SeqConsensusWindow>& built = builder.windows();
+        /* Only emit consensus squash windows when a meaningful share of the block's
+           records can actually be coded against them.  Long reads that span wider than
+           a dense window cannot use it at all; writing the packed windows anyway costs
+           ~0.8 bytes per window base and can be larger than the SEQ column itself. */
+        uint64_t usableBases = 0;
+        cOff = 0;
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            const uint32_t nOps = cols->cigarLen[r];
+            const uint32_t* ops = cols->cigar.data() + cOff;
+            cOff += nOps;
+            const uint32_t len = cols->lSeq[r];
+            if (len == 0 || nOps == 0 || cols->refId[r] < 0 ||
+                (cols->flag[r] & 0x4u) || cols->pos[r] < 0) {
+                continue;
+            }
+            const uint32_t refConsumed = bamCigRefSpan(ops, nOps);
+            if (refConsumed == 0) {
+                continue;
+            }
+            int64_t relPos = 0;
+            if (seqConsensusWindowForRecord(built, (uint16_t)cols->refId[r], cols->flag[r],
+                                            cols->pos[r] + 1, refConsumed, relPos) >= 0) {
+                usableBases += len;
+            }
+        }
+        uint64_t squashBytes = 0;
+        for (const SeqConsensusWindow& w : built) {
+            squashBytes += w.squash.size();
+        }
+        const uint64_t totalBases = (uint64_t)cols->seq.size();
+        if (usableBases == 0 || usableBases * 2 < totalBases ||
+            squashBytes * 8 > usableBases) {
+            return false;
+        }
+        out = built;
         return !out.empty();
     };
 
@@ -3486,14 +3521,29 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
         for (uint8_t ch : cols->qual) {
             counts[ch]++;
         }
+        /* Seed coder_qual's context models from this block's quality histogram instead
+           of starting uniform over every present symbol.  The weights travel in the
+           existing qual_freq meta pairs, which the decoder already reads, so old
+           archives keep weight=1 and decode unchanged. */
+        static constexpr uint32_t kQualInitTotal = 16;
+        const uint64_t qualTotalBytes = cols->qual.size();
         std::vector<std::pair<uint16_t, uint16_t>> freq;
         for (uint32_t b = 0; b < 256; ++b) {
             if (counts[b] != 0) {
-                freq.emplace_back((uint16_t)(b - '!'), (uint16_t)1);
+                uint32_t weight = 1;
+                if (kQualInitTotal > 0 && qualTotalBytes > 0) {
+                    uint64_t scaled = (uint64_t)counts[b] * kQualInitTotal / qualTotalBytes;
+                    if (scaled < 1) scaled = 1;
+                    if (scaled > 65535) scaled = 65535;
+                    weight = (uint32_t)scaled;
+                }
+                freq.emplace_back((uint16_t)(b - '!'), (uint16_t)weight);
             }
         }
         std::sort(freq.begin(), freq.end(), [&](const auto& a, const auto& b) {
-            return counts[(uint8_t)('!' + a.first)] > counts[(uint8_t)('!' + b.first)];
+            const uint32_t ca = counts[(uint8_t)('!' + a.first)];
+            const uint32_t cb = counts[(uint8_t)('!' + b.first)];
+            return (ca != cb) ? (ca > cb) : (a.first < b.first);
         });
 
         CoderType picked = pickedCoder(SAM_QUAL, CoderType::QUAL, PBGZ_MODE_ARCHIVE);

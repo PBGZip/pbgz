@@ -25,6 +25,7 @@ class PbgzEngine;
 
 #include "actuator.h"
 #include "binary_actuator.h"
+#include "bam_raw_actuator.h"
 #include "fastq_actuator.h"
 #include "sam_actuator.h"
 #include "bam_actuator.h"
@@ -105,6 +106,85 @@ public:
 
 protected:
     BinaryCodecActuator* codecActuator;
+};
+
+/* BAM-specific wrapper around the generic binary codec.  Keeps BAM record
+   knowledge out of BinaryCodecActuator while preserving the BINARY block type
+   and archive metadata so older archives decode through the generic path. */
+class BamRawBinaryCompressActuator : public Actuator {
+public:
+    BamRawBinaryCompressActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr) : Actuator(inPtr, outPtr, engine) {
+        codecActuator = nullptr;
+    }
+
+    virtual ~BamRawBinaryCompressActuator() {
+        MemoryUtil::safeDeleteClass(codecActuator);
+    }
+
+    int32_t process() override {
+        if (codecActuator != nullptr) {
+            return codecActuator->compress();
+        }
+
+        return -1;
+    }
+
+    int32_t initial() override {
+        codecActuator = MemoryUtil::safeNewClass<BamRawBinaryCodecActuator>(inBlockPtr, outBlockPtr, pbgzEngine);
+        if (codecActuator == nullptr) {
+            return -1;
+        }
+        return 0;
+    }
+
+    BamRawBinaryCodecActuator* getCodecActuator() {
+        return codecActuator;
+    }
+
+    const coder_err_sink& ioError() const override {
+        return codecActuator != nullptr ? codecActuator->ioError() : Actuator::ioError();
+    }
+
+protected:
+    BamRawBinaryCodecActuator* codecActuator;
+};
+
+class BamRawBinaryDecompressActuator : public Actuator {
+public:
+    BamRawBinaryDecompressActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr) : Actuator(inPtr, outPtr, engine) {
+        codecActuator = nullptr;
+    }
+
+    virtual ~BamRawBinaryDecompressActuator() {
+        MemoryUtil::safeDeleteClass(codecActuator);
+    }
+
+    int32_t process() override {
+        if (codecActuator != nullptr) {
+            return codecActuator->decompress();
+        }
+
+        return -1;
+    }
+
+    int32_t initial() override {
+        codecActuator = MemoryUtil::safeNewClass<BamRawBinaryCodecActuator>(inBlockPtr, outBlockPtr, pbgzEngine);
+        if (codecActuator == nullptr) {
+            return -1;
+        }
+        return 0;
+    }
+
+    BamRawBinaryCodecActuator* getCodecActuator() {
+        return codecActuator;
+    }
+
+    const coder_err_sink& ioError() const override {
+        return codecActuator != nullptr ? codecActuator->ioError() : Actuator::ioError();
+    }
+
+protected:
+    BamRawBinaryCodecActuator* codecActuator;
 };
 
 template <typename T>
