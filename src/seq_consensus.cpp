@@ -29,10 +29,11 @@ void SeqConsensusBuilder::addRun(int64_t refStart, uint32_t refConsumed)
     runs_.push_back({refStart, refConsumed});
 }
 
-bool SeqConsensusBuilder::selectWindows()
+bool SeqConsensusBuilder::selectWindows(bool allocateVoteCounters)
 {
     windows_.clear();
     counters_.clear();
+    lastWholeSpan_ = false;
     if (runs_.empty()) {
         return false;
     }
@@ -60,6 +61,12 @@ bool SeqConsensusBuilder::selectWindows()
        l8 blocks whose span is under maxWindowBases but already ~10x the l5 span -- uses
        the dense-window search instead of one mostly-empty window. */
     if (opt_.preferWholeSpan && span <= opt_.maxWindowBases) {
+        lastWholeSpan_ = true;
+        /* The whole-span window can pass finish() only when its covered positions
+           reach ceil(span/8); coverage cannot exceed the aligned bases added. */
+        if (alignedBases < (span + 7) / 8) {
+            return false;
+        }
         SeqConsensusWindow w;
         w.windowStart = winStart;
         w.windowBases = span;
@@ -77,25 +84,26 @@ bool SeqConsensusBuilder::selectWindows()
                 hist[(size_t)b] += r.len;
             }
         }
+        std::vector<uint64_t> histPref(nbins + 1, 0);
+        for (size_t i = 0; i < nbins; ++i) {
+            histPref[i + 1] = histPref[i] + hist[i];
+        }
         const size_t winBins = (size_t)((W + BIN - 1) / BIN);
         std::vector<char> used(nbins, 0);
+        std::vector<uint32_t> usedPref(nbins + 1, 0);
         for (uint32_t k = 0; k < opt_.maxWindows && winBins <= nbins; ++k) {
             uint64_t best = 0;
             size_t bestIdx = 0;
             bool found = false;
+            usedPref[0] = 0;
+            for (size_t i = 0; i < nbins; ++i) {
+                usedPref[i + 1] = usedPref[i] + (used[i] ? 1u : 0u);
+            }
             for (size_t i = 0; i + winBins <= nbins; ++i) {
-                bool free = true;
-                uint64_t sum = 0;
-                for (size_t j = i; j < i + winBins; ++j) {
-                    if (used[j]) {
-                        free = false;
-                        break;
-                    }
-                    sum += hist[j];
-                }
-                if (!free) {
+                if (usedPref[i + winBins] != usedPref[i]) {
                     continue;
                 }
+                const uint64_t sum = histPref[i + winBins] - histPref[i];
                 if (!found || sum > best) {
                     best = sum;
                     bestIdx = i;
@@ -126,12 +134,8 @@ bool SeqConsensusBuilder::selectWindows()
               });
 
     int64_t totalWindow = 0;
-    counters_.resize(windows_.size());
     for (size_t i = 0; i < windows_.size(); ++i) {
         totalWindow += windows_[i].windowBases;
-        for (int k = 0; k < 4; ++k) {
-            counters_[i].c[k].assign((size_t)windows_[i].windowBases, 0);
-        }
     }
 
     /* Only bound the vote pass, not the window sizes: a base needs far fewer than one
@@ -144,7 +148,20 @@ bool SeqConsensusBuilder::selectWindows()
         }
     }
     voteIndex_ = 0;
+    if (allocateVoteCounters) {
+        allocateCounters();
+    }
     return true;
+}
+
+void SeqConsensusBuilder::allocateCounters()
+{
+    counters_.resize(windows_.size());
+    for (size_t i = 0; i < windows_.size(); ++i) {
+        for (int k = 0; k < 4; ++k) {
+            counters_[i].c[k].assign((size_t)windows_[i].windowBases, 0);
+        }
+    }
 }
 
 bool SeqConsensusBuilder::beginRecordVote()

@@ -91,6 +91,13 @@ private:
                          Json::Value& streamMeta, const char* name, const char* mode,
                          uint32_t statFieldIdx = UINT32_MAX);
 
+    /* Commit already-encoded BWT stream bytes/meta (same metadata/checksum/stat layout as
+       encodeColumn) so a trial can be reused instead of encoding the winner twice. */
+    int32_t encodeColumnFromBytes(uint32_t fieldIdx, const uint8_t* data, size_t size,
+                                  const std::vector<uint8_t>& bytes, const Json::Value& coderMeta,
+                                  Json::Value& streamMeta, const char* name, const char* mode,
+                                  uint32_t statFieldIdx = UINT32_MAX);
+
     /* QNAME must be fed line by line, or the prefix/suffix-matching coder degrades to a context model. */
     int32_t encodeQnameColumn(const uint8_t* qnameStream, size_t qnameStreamSize,
                               uint32_t nRecords, Json::Value& streamMeta);

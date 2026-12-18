@@ -764,9 +764,7 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
     bool havePrev = false;
     bool havePrevPrev = false;
 
-    /* Walk the ladder lazily: a rung is trialled only if the one before it did not settle. */
-    for (size_t i = 0; i < probes.size(); i++) {
-        const uint32_t probe = probes[i];
+    auto runProbe = [&](uint32_t probe) -> QualRoundResult {
         const size_t count = recordsForBudget(records, probe);
         RoundSlots slot;
         slot.fcv2Ok.assign(cfgs.size(), false);
@@ -803,8 +801,28 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
             });
         }
         runInParallel(tasks);
+        return assembleRound(slot, cfgs);
+    };
 
-        QualRoundResult r = assembleRound(slot, cfgs);
+    /* The first rung (below MIN_SETTLE_PROBE) can never settle by itself; its result is
+       only used as history when a later rung reaches the plateau rule.  Speculatively run
+       the first two rungs concurrently so a sample that settles at the 1MB rung does not
+       pay their latency serially; the loop below consumes the results in the original
+       order and applies the exact same break/settle rules. */
+    std::vector<QualRoundResult> preRounds;
+    bool precomputed = probes.size() >= 2 && probes[0] < MIN_SETTLE_PROBE;
+    if (precomputed) {
+        preRounds.resize(2);
+        std::vector<std::function<void()>> preTasks;
+        preTasks.push_back([&]() { preRounds[0] = runProbe(probes[0]); });
+        preTasks.push_back([&]() { preRounds[1] = runProbe(probes[1]); });
+        runInParallel(preTasks);
+    }
+
+    /* Walk the ladder lazily: a rung is trialled only if the one before it did not settle. */
+    for (size_t i = 0; i < probes.size(); i++) {
+        const uint32_t probe = probes[i];
+        QualRoundResult r = (precomputed && i < 2) ? preRounds[i] : runProbe(probe);
         final = r;
         finalSet = true;
         settleProbe = probe;

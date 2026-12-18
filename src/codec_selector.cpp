@@ -1583,10 +1583,17 @@ bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
         return false;
     }
 
-    /* Run the candidate encoders as the block pass does, into a throwaway scratch block. */
-    RoughIOBlock scratch(block->getBufferSize());
-    scratch.setBlockType(block->getBlockType());
-    coder_err_sink sink;
+    /* Run the candidate encoders as the block pass does, into throwaway scratch blocks.
+       The three layouts only read the shared QnameColumnInput/analysis, so run them in
+       parallel; each keeps its own scratch buffer/sink/meta. */
+    const size_t scratchSize = block->getBufferSize();
+    RoughIOBlock scratchAffix(scratchSize);
+    RoughIOBlock scratchQname(scratchSize);
+    RoughIOBlock scratchDedup(scratchSize);
+    scratchAffix.setBlockType(block->getBlockType());
+    scratchQname.setBlockType(block->getBlockType());
+    scratchDedup.setBlockType(block->getBlockType());
+    coder_err_sink sinkAffix, sinkQname, sinkDedup;
 
     QnameColumnInput in;
     in.buffer = buffer;
@@ -1600,24 +1607,36 @@ bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
     uint32_t srcAffix = 0;
     uint32_t srcQname = 0;
     uint32_t srcDedup = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    const int32_t lenAffix = encodeQnameSplit(in, analysis, &scratch, &sink, QNAME_TRIAL_LINES,
-                                              metaAffix, srcAffix);
-    const uint32_t affixUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
-                                 std::chrono::steady_clock::now() - t0).count();
-    scratch.setDataLen(0);
-    const auto t1 = std::chrono::steady_clock::now();
-    const int32_t lenQname = encodeQnameByQname(in, &scratch, &sink, QNAME_TRIAL_LINES, metaQname,
-                                                srcQname);
-    const uint32_t qnameUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
-                                 std::chrono::steady_clock::now() - t1).count();
-    scratch.setDataLen(0);
-    const auto t2 = std::chrono::steady_clock::now();
-    const int32_t lenDedup = encodeQnameDedup(in, analysis, &scratch, &sink, QNAME_TRIAL_LINES,
-                                              metaDedup, srcDedup);
-    const uint32_t dedupUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
-                                 std::chrono::steady_clock::now() - t2).count();
-    scratch.setDataLen(0);
+    int32_t lenAffix = -1;
+    int32_t lenQname = -1;
+    int32_t lenDedup = -1;
+    uint32_t affixUs = 0;
+    uint32_t qnameUs = 0;
+    uint32_t dedupUs = 0;
+    std::vector<std::function<void()>> layoutTrials;
+    layoutTrials.reserve(3);
+    layoutTrials.push_back([&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        lenAffix = encodeQnameSplit(in, analysis, &scratchAffix, &sinkAffix, QNAME_TRIAL_LINES,
+                                    metaAffix, srcAffix);
+        affixUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+    });
+    layoutTrials.push_back([&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        lenQname = encodeQnameByQname(in, &scratchQname, &sinkQname, QNAME_TRIAL_LINES,
+                                      metaQname, srcQname);
+        qnameUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+    });
+    layoutTrials.push_back([&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        lenDedup = encodeQnameDedup(in, analysis, &scratchDedup, &sinkDedup,
+                                    QNAME_TRIAL_LINES, metaDedup, srcDedup);
+        dedupUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+    });
+    runTrialsInParallel(layoutTrials);
 
     /* The smallest of affix / qname / dedup; a failure of one leaves the others. */
     int32_t bestLen = -1;

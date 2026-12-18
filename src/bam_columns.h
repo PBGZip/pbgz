@@ -157,15 +157,23 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
                              ((uint32_t)op[2] << 16) | ((uint32_t)op[3] << 24));
     }
 
-    const size_t packedLen = (size_t)((lSeq > 0 ? lSeq : 0) + 1) / 2;
+    const int32_t seqLen = (lSeq > 0) ? lSeq : 0;
+    const size_t packedLen = (size_t)(seqLen + 1) / 2;
     const size_t seqBase = cols.seq.size();
-    cols.seq.resize(seqBase + (size_t)(lSeq > 0 ? lSeq : 0));
-    for (int32_t b = 0; b < lSeq; ++b) {
-        const uint8_t byte = p[(size_t)(b >> 1)];
-        const uint8_t nib = (b & 1) ? (byte & 0x0f) : (uint8_t)((byte >> 4) & 0x0f);
-        cols.seq[seqBase + (size_t)b] = (uint8_t)kBaseMap[nib];
+    cols.seq.resize(seqBase + (size_t)seqLen);
+    if (seqLen > 0) {
+        uint8_t *dst = cols.seq.data() + seqBase;
+        const int32_t pairs = seqLen >> 1;
+        for (int32_t i = 0; i < pairs; ++i) {
+            const uint8_t byte = p[(size_t)i];
+            dst[(size_t)i * 2] = (uint8_t)kBaseMap[byte >> 4];
+            dst[(size_t)i * 2 + 1] = (uint8_t)kBaseMap[byte & 0x0f];
+        }
+        if (seqLen & 1) {
+            dst[(size_t)pairs * 2] = (uint8_t)kBaseMap[p[(size_t)pairs] >> 4];
+        }
     }
-    cols.seqLen.push_back((uint32_t)(lSeq > 0 ? lSeq : 0));
+    cols.seqLen.push_back((uint32_t)seqLen);
     cols.lSeq.push_back(lSeq);
     p += packedLen;
 

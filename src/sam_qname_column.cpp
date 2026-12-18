@@ -26,6 +26,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 #include "coder/coder_affix_match.h"
@@ -1260,10 +1261,17 @@ int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& anal
     const uint32_t headEndLine = (uint32_t)in.headEndLine;
 
     /* classify each record line: first occurrence, or an exact repeat of an earlier one */
-    std::unordered_map<std::string, uint32_t> last;
+    std::unordered_map<std::string_view, uint32_t> last;
+    const size_t bodyLines = (headEndLine < lineNum) ? (size_t)(lineNum - headEndLine) : 0;
+    const size_t maxRecs = (trialLines != 0)
+                               ? std::min<size_t>(bodyLines, trialLines)
+                               : bodyLines;
+    last.reserve(maxRecs);
     std::vector<uint8_t> keep(in.fieldTabs->size(), 0);
     std::vector<uint8_t> flags;
     std::vector<uint32_t> dists;
+    flags.reserve(maxRecs);
+    dists.reserve(maxRecs);
     fieldSrcLen = 0;
     uint32_t rec = 0;
     for (uint32_t lineIdx = headEndLine; lineIdx < lineNum; ++lineIdx) {
@@ -1279,7 +1287,7 @@ int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& anal
             break;
         }
         const uint32_t nameLen = (uint32_t)(*in.fieldTabs)[contentId][0];
-        const std::string key((const char*)buffer + lineStart, nameLen);
+        const std::string_view key((const char*)buffer + lineStart, nameLen);
         const auto it = last.find(key);
         if (it == last.end()) {
             keep[contentId] = 1;

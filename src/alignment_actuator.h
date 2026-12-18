@@ -154,17 +154,40 @@ protected:
         return (CoderType)chosen;
     }
 
-    /* Cached check: the loaded reference matches the header's @SQ layout. */
+    /* Cached check: the loaded reference matches the header's @SQ layout. The result
+       depends only on the file's reference and @SQ table, so share it through
+       PreprocessInfo across all block actuators instead of rebuilding the reference
+       contig maps once per block. */
     bool referenceUsableForSeq() {
         if (pRefeGene == nullptr) {
             return false;
         }
-        if (!refeUsableChecked) {
-            refeUsableChecked = true;
-            refeUsableForSeq = referenceLinesUpWithHeader(pRefeGene);
-            if (!refeUsableForSeq) {
-                warnReferenceNotUsableForSeq();
+        if (refeUsableChecked) {
+            return refeUsableForSeq;
+        }
+        PreprocessInfo* pre = preprocessInfoMut();
+        if (pre != nullptr) {
+            int32_t cached = pre->refUsableForSeq.load(std::memory_order_acquire);
+            if (cached < 0) {
+                std::lock_guard<std::mutex> lock(pre->refUsableMutex);
+                cached = pre->refUsableForSeq.load(std::memory_order_relaxed);
+                if (cached < 0) {
+                    const bool usable = referenceLinesUpWithHeader(pRefeGene);
+                    cached = usable ? 1 : 0;
+                    pre->refUsableForSeq.store(cached, std::memory_order_release);
+                    if (!usable) {
+                        warnReferenceNotUsableForSeq();
+                    }
+                }
             }
+            refeUsableChecked = true;
+            refeUsableForSeq = (cached == 1);
+            return refeUsableForSeq;
+        }
+        refeUsableChecked = true;
+        refeUsableForSeq = referenceLinesUpWithHeader(pRefeGene);
+        if (!refeUsableForSeq) {
+            warnReferenceNotUsableForSeq();
         }
         return refeUsableForSeq;
     }

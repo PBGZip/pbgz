@@ -38,8 +38,15 @@ public:
     /* Phase A: every mapped record that could be walked against a reference. */
     void addRun(int64_t refStart, uint32_t refConsumed);
 
-    /* Pick the windows and size their counters.  False when there is nothing to build. */
-    bool selectWindows();
+    /* Pick the windows and optionally size their counters.  False when there is nothing to build. */
+    bool selectWindows(bool allocateVoteCounters = true);
+
+    /* Allocate the vote counters after the caller has checked that the selected
+       windows can actually cover enough records. */
+    void allocateCounters();
+
+    /* True when the last selectWindows() call used the whole-span branch. */
+    bool lastSelectionWholeSpan() const { return lastWholeSpan_; }
 
     /* Phase B: true when this record should contribute votes (bounds the counter pass). */
     bool beginRecordVote();
@@ -68,6 +75,7 @@ private:
     std::vector<Counter> counters_;
     uint32_t voteStride_ = 1;
     uint32_t voteIndex_ = 0;
+    bool lastWholeSpan_ = false;
 };
 
 /* Pick the window a record uses for its aligned bases.  Windows are sorted and disjoint,

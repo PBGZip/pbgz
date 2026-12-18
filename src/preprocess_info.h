@@ -334,6 +334,12 @@ struct PreprocessInfo {
     uint32_t seqProbeNextBlock = UINT32_MAX;
     bool seqProbeDone = false;
 
+    /* File-level cache for referenceLinesUpWithHeader(): the check only depends on the
+       loaded reference and the file's @SQ table, so compute it once per file instead of
+       rebuilding the contig maps for every block/actuator. -1 unknown, 0 no, 1 yes. */
+    std::atomic<int32_t> refUsableForSeq{-1};
+    std::mutex refUsableMutex;
+
     /* Input file size in bytes (0 when unknown, e.g. a pipe). Used by the SEQ coder
        decision as the speed-sensitivity guard for very large files. */
     uint64_t inputTotalBytes = 0;
@@ -404,6 +410,7 @@ struct PreprocessInfo {
         }
         seqFastEligible.store(-1, std::memory_order_relaxed);
         seqChosenCoder.store(-1, std::memory_order_relaxed);
+        refUsableForSeq.store(-1, std::memory_order_relaxed);
         seqProbeFcSize = seqProbeCtxSize = seqProbeAkSize = 0;
         seqProbeFcUs = seqProbeCtxUs = seqProbeAkUs = 0;
         seqProbeSamples = 0;

@@ -209,7 +209,7 @@ private:
 
         inline void bump(_pair &p, int bit) const
         {
-            if ((uint32_t)p.a + (uint32_t)p.b >= (uint32_t)QCM_CAP) {
+            if (__builtin_expect((uint32_t)p.a + (uint32_t)p.b >= (uint32_t)QCM_CAP, 0)) {
                 p.a = (uint16_t)((p.a + 1) >> 1);
                 p.b = (uint16_t)((p.b + 1) >> 1);
             }
@@ -229,43 +229,69 @@ private:
         /* P(bit == 1) in 1 << 16, interpolating order 2 towards order 1 towards
            order 0; an empty context reduces to the estimate below it. */
         template <bool ORDER2>
-        inline uint32_t prob(const _pair &p0, const _pair &p1, const _pair &p2) const
+        inline uint32_t prob(const _pair &p0, const _pair &p1, const _pair &p2,
+                             const uint32_t *rec) const
         {
             const uint32_t n0 = (uint32_t)p0.a + (uint32_t)p0.b;
-            uint32_t pr = div_fixed(((uint64_t)p0.b + 1u) << 16, n0 + 2u);
+            /* ((b << 16) * rec) >> 32 == (b * rec) >> 16; keep the intermediate 32-bit. */
+            uint32_t pr = (uint32_t)(((uint64_t)((uint32_t)p0.b + 1u) * (uint64_t)rec[n0 + 2u]) >> 16);
             const uint32_t n1 = (uint32_t)p1.a + (uint32_t)p1.b;
-            pr = div_fixed(((uint64_t)p1.b << 16) + (uint64_t)QCM_THETA * (uint64_t)pr,
-                           n1 + (uint32_t)QCM_THETA);
+            const uint32_t num1 = ((uint32_t)p1.b << 16) + (uint32_t)QCM_THETA * pr;
+            pr = (uint32_t)(((uint64_t)num1 * (uint64_t)rec[n1 + (uint32_t)QCM_THETA]) >> 32);
             if (ORDER2) {
                 const uint32_t n2 = (uint32_t)p2.a + (uint32_t)p2.b;
-                pr = div_fixed(((uint64_t)p2.b << 16) + (uint64_t)QCM_THETA * (uint64_t)pr,
-                               n2 + (uint32_t)QCM_THETA);
+                const uint32_t num2 = ((uint32_t)p2.b << 16) + (uint32_t)QCM_THETA * pr;
+                pr = (uint32_t)(((uint64_t)num2 * (uint64_t)rec[n2 + (uint32_t)QCM_THETA]) >> 32);
             }
             return pr;
         }
 
-        template <bool ORDER2>
-        inline void encode_symbol(_range_enc &rc, uint32_t ctx1, uint32_t ctx2, int32_t sym)
+        template <bool ORDER2, int BITS>
+        inline void encode_symbol_bits(_range_enc &rc, uint32_t ctx1, uint32_t ctx2, int32_t sym)
         {
             _pair *r0 = t0.data();
-            _pair *r1 = t1.data() + (size_t)ctx1 * (size_t)nodes;
-            _pair *r2 = ORDER2 ? (t2.data() + (size_t)ctx2 * (size_t)nodes) : t0.data();
+            /* nodes == 1 << bits, and BITS == bits in this specialization. */
+            _pair *r1 = t1.data() + ((size_t)ctx1 << BITS);
+            _pair *r2 = ORDER2 ? (t2.data() + ((size_t)ctx2 << BITS)) : t0.data();
+            const uint32_t *const rec = recip;
+            uint32_t p[BITS];
             uint32_t node = 1;
-            for (int32_t b = bits - 1; b >= 0; --b) {
+            for (int32_t b = BITS - 1; b >= 0; --b) {
                 const int bit = (sym >> b) & 1;
-                uint32_t p = prob<ORDER2>(r0[node], r1[node], r2[node]) >> 4;
-                if (p < 1) {
-                    p = 1;
-                } else if (p > 4095) {
-                    p = 4095;
+                uint32_t v = prob<ORDER2>(r0[node], r1[node], r2[node], rec) >> 4;
+                if (__builtin_expect(v < 1, 0)) {
+                    v = 1;
+                } else if (__builtin_expect(v > 4095, 0)) {
+                    v = 4095;
                 }
-                rc.encode_bit(bit, p);
+                p[b] = v;
+                node = node * 2 + (uint32_t)bit;
+            }
+            node = 1;
+            for (int32_t b = BITS - 1; b >= 0; --b) {
+                const int bit = (sym >> b) & 1;
+                rc.encode_bit(bit, p[b]);
                 bump(r0[node], bit);
                 bump(r1[node], bit);
                 if (ORDER2) {
                     bump(r2[node], bit);
                 }
                 node = node * 2 + (uint32_t)bit;
+            }
+        }
+        template <bool ORDER2>
+        inline void encode_symbol(_range_enc &rc, uint32_t ctx1, uint32_t ctx2, int32_t sym)
+        {
+            switch (bits) {
+                case 1: encode_symbol_bits<ORDER2,1>(rc,ctx1,ctx2,sym); break;
+                case 2: encode_symbol_bits<ORDER2,2>(rc,ctx1,ctx2,sym); break;
+                case 3: encode_symbol_bits<ORDER2,3>(rc,ctx1,ctx2,sym); break;
+                case 4: encode_symbol_bits<ORDER2,4>(rc,ctx1,ctx2,sym); break;
+                case 5: encode_symbol_bits<ORDER2,5>(rc,ctx1,ctx2,sym); break;
+                case 6: encode_symbol_bits<ORDER2,6>(rc,ctx1,ctx2,sym); break;
+                case 7: encode_symbol_bits<ORDER2,7>(rc,ctx1,ctx2,sym); break;
+                case 8: encode_symbol_bits<ORDER2,8>(rc,ctx1,ctx2,sym); break;
+                default: break;
             }
         }
 
@@ -279,7 +305,7 @@ private:
             uint32_t node = 1;
             int32_t sym = 0;
             for (int32_t b = 0; b < bits; ++b) {
-                uint32_t p = (order2 ? prob<true>(r0[node], r1[node], r2[node]) : prob<false>(r0[node], r1[node], r2[node])) >> 4;
+                uint32_t p = (order2 ? prob<true>(r0[node], r1[node], r2[node], recip) : prob<false>(r0[node], r1[node], r2[node], recip)) >> 4;
                 if (p < 1) {
                     p = 1;
                 } else if (p > 4095) {
@@ -432,6 +458,33 @@ public:
     }
 
 private:
+    template <bool ORDER2, int BITS>
+    inline void encode_symbols(_range_enc &rc, const int32_t *index)
+    {
+        for (int32_t i = 0; i < buff_len; ++i) {
+            const int32_t sym = index[coder_buff[i]];
+            model.template encode_symbol_bits<ORDER2, BITS>(rc, ctx1(), ctx2(), sym);
+            advance(sym);
+        }
+    }
+
+    template <bool ORDER2>
+    inline void encode_symbols_dispatch(_range_enc &rc, const int32_t *index)
+    {
+        /* Dispatch on the alphabet bit width once per block instead of per symbol. */
+        switch (model.bits) {
+            case 1: encode_symbols<ORDER2, 1>(rc, index); break;
+            case 2: encode_symbols<ORDER2, 2>(rc, index); break;
+            case 3: encode_symbols<ORDER2, 3>(rc, index); break;
+            case 4: encode_symbols<ORDER2, 4>(rc, index); break;
+            case 5: encode_symbols<ORDER2, 5>(rc, index); break;
+            case 6: encode_symbols<ORDER2, 6>(rc, index); break;
+            case 7: encode_symbols<ORDER2, 7>(rc, index); break;
+            case 8: encode_symbols<ORDER2, 8>(rc, index); break;
+            default: break;
+        }
+    }
+
     void encode_block()
     {
         uint8_t present[256];
@@ -464,14 +517,10 @@ private:
         rc.init(io);
         prev1 = -1;
         prev2 = -1;
-        for (int32_t i = 0; i < buff_len; ++i) {
-            const int32_t sym = index[coder_buff[i]];
-            if (model.order2) {
-                model.template encode_symbol<true>(rc, ctx1(), ctx2(), sym);
-            } else {
-                model.template encode_symbol<false>(rc, ctx1(), ctx2(), sym);
-            }
-            advance(sym);
+        if (model.order2) {
+            encode_symbols_dispatch<true>(rc, index);
+        } else {
+            encode_symbols_dispatch<false>(rc, index);
         }
         rc.flush();
 

@@ -33,6 +33,7 @@
 #include "bam_record.h"
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "coder/coder_fc.h"
@@ -616,6 +617,18 @@ static inline bool bamIsActg(uint8_t ch)
 
 static inline uint32_t cigLen(uint32_t v) { return v >> 4; }
 static inline uint32_t cigOp(uint32_t v) { return v & 0xf; }
+static inline void appendDecimalU32(std::string& out, uint32_t v)
+{
+    char buf[10];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0);
+    while (n > 0) {
+        out.push_back(buf[--n]);
+    }
+}
 
 /* coder_fc rejects some very small inputs even above its advertised FC_MIN_LEN
    (fc_encode fails on e.g. 34 bytes); BAM streams use this safer floor. */
@@ -768,6 +781,36 @@ void BamCodecActuator::putSvarint(std::vector<uint8_t>& out, int64_t v)
 {
     const uint64_t zz = (v < 0) ? (~((uint64_t)v) << 1) | 1u : ((uint64_t)v << 1);
     putUvarint(out, zz);
+}
+
+int32_t BamCodecActuator::encodeColumnFromBytes(uint32_t fieldIdx, const uint8_t* data, size_t size,
+                                                const std::vector<uint8_t>& bytes,
+                                                const Json::Value& coderMeta,
+                                                Json::Value& streamMeta, const char* name,
+                                                const char* mode, uint32_t statFieldIdx)
+{
+    if (size == 0) {
+        return 0;
+    }
+    if (bytes.size() > (size_t)outBlockPtr->getRemain()) {
+        LOG_ERROR("BAM column %s: encode overflow", name);
+        return -1;
+    }
+    const size_t at = (size_t)outBlockPtr->getDataLen();
+    memcpy(outBlockPtr->getBuffer() + at, bytes.data(), bytes.size());
+    outBlockPtr->setDataLen((int64_t)(at + bytes.size()));
+
+    Json::Value m;
+    m["name"] = name;
+    m["mode"] = mode;
+    m["srclen"] = (Json::Value::UInt)size;
+    m["dstlen"] = (Json::Value::UInt)bytes.size();
+    m["coder"] = coderMeta;
+    appendColumnChecksum(columnChecksums_, name, data, size, (int64_t)bytes.size());
+    streamMeta.append(m);
+    recordBamFieldStats(pbgzEngine, (statFieldIdx == UINT32_MAX) ? fieldIdx : statFieldIdx,
+                        (uint32_t)size, (uint32_t)bytes.size());
+    return (int32_t)bytes.size();
 }
 
 int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, const uint8_t* data,
@@ -1572,31 +1615,47 @@ private:
     /* Also build the raw candidate: either layout can win depending on how
        constant the tag set is, and the per-block choice keeps both safe.  (A file-level
        latch would be faster, but the block that reaches the comparison first depends on
-       worker scheduling, which made the archive size thread-count dependent.) */
-    std::vector<uint8_t> rawLens;
-    rawLens.reserve(cols->nRecords * 2);
-    for (size_t i = 0; i < cols->tagsLen.size(); ++i) {
-        owner_.putUvarint(rawLens, cols->tagsLen[i]);
-    }
-    std::vector<uint8_t> rawLensBytes, rawBytesEnc;
-    Json::Value rawLensCoder, rawCoderMeta;
-    const uint32_t rawLensDst =
-        encodeBlob(rawLens, CoderType::BWT_CM, rawLensBytes, rawLensCoder);
-    const uint32_t rawDst = encodeBlob(cols->tags, CoderType::BWT_CM, rawBytesEnc,
-                                       rawCoderMeta);
+       worker scheduling, which made the archive size thread-count dependent.)
+       Without a derived MD/NM layout the strip encoding is a single combined typed
+       stream.  Two dense-tag cases are known to lose the raw trial on every block
+       while paying for two full BWT_CM encodes:
+       - moderate tag density (20..48 B/record, e.g. ctvt_17T3/5T1: 10 compact
+         tags/record, 38..42 B/record): skip at every level;
+       - huge tag payload (>=256 B/record) at l5: skip only at l5, because l8 blocks
+         are large enough that raw can win (SRR37234016: l5 0/705 wins, l8 32 blocks
+         win). */
     const uint64_t stripDst = (uint64_t)sidxDst + tagValueDst + derivedDstTotal;
-    if (rawDst > 0 && rawDst + rawLensDst <= stripDst) {
-        if (commit(rawLensBytes, rawLens, "TAGS_N", "varint", (uint32_t)rawLens.size(),
-                   rawLensDst, rawLensCoder) < 0) {
-            return -1;
+    const bool skipRawTrial =
+        !deriveActive && cols->nRecords > 0 &&
+        ((owner_.engineCompressLevel() < 8 &&
+          cols->tags.size() >= (size_t)256 * (size_t)cols->nRecords) ||
+         (cols->tags.size() >= (size_t)20 * (size_t)cols->nRecords &&
+          cols->tags.size() < (size_t)48 * (size_t)cols->nRecords));
+    if (!skipRawTrial) {
+        std::vector<uint8_t> rawLens;
+        rawLens.reserve(cols->nRecords * 2);
+        for (size_t i = 0; i < cols->tagsLen.size(); ++i) {
+            owner_.putUvarint(rawLens, cols->tagsLen[i]);
         }
-        if (commit(rawBytesEnc, cols->tags, "TAGS", "bytes",
-                   (uint32_t)cols->tags.size(), rawDst, rawCoderMeta) < 0) {
-            return -1;
+        std::vector<uint8_t> rawLensBytes, rawBytesEnc;
+        Json::Value rawLensCoder, rawCoderMeta;
+        const uint32_t rawLensDst =
+            encodeBlob(rawLens, CoderType::BWT_CM, rawLensBytes, rawLensCoder);
+        const uint32_t rawDst = encodeBlob(cols->tags, CoderType::BWT_CM, rawBytesEnc,
+                                           rawCoderMeta);
+        if (rawDst > 0 && rawDst + rawLensDst <= stripDst) {
+            if (commit(rawLensBytes, rawLens, "TAGS_N", "varint", (uint32_t)rawLens.size(),
+                       rawLensDst, rawLensCoder) < 0) {
+                return -1;
+            }
+            if (commit(rawBytesEnc, cols->tags, "TAGS", "bytes",
+                       (uint32_t)cols->tags.size(), rawDst, rawCoderMeta) < 0) {
+                return -1;
+            }
+            recordBamFieldStats(owner_.pbgzEngine, SAM_FIELD_COUNT, (uint32_t)cols->tags.size(),
+                                rawLensDst + rawDst);
+            return 0;
         }
-        recordBamFieldStats(owner_.pbgzEngine, SAM_FIELD_COUNT, (uint32_t)cols->tags.size(),
-                            rawLensDst + rawDst);
-        return 0;
     }
 
     if (commit(sidxBytes, sidx, "TAGS_SIDX", "tag-sidx", (uint32_t)sidx.size(), sidxDst,
@@ -2158,13 +2217,13 @@ int32_t BamCodecActuator::encodePnextColumn(Json::Value& streamMeta)
         return cols->qname.data() + qoff[r];
     };
 
-    std::unordered_map<std::string, PnGroup> groups;
+    std::unordered_map<std::string_view, PnGroup> groups;
     groups.reserve(cols->nRecords);
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
         if (!validPair(r)) {
             continue;
         }
-        std::string key((const char*)nameOf(r), cols->qnameLen[r]);
+        const std::string_view key((const char*)nameOf(r), cols->qnameLen[r]);
         PnGroup& g = groups[key];
         if (g.count < 2) {
             g.line[g.count] = r;
@@ -2179,7 +2238,7 @@ int32_t BamCodecActuator::encodePnextColumn(Json::Value& streamMeta)
         const bool valid = validPair(r);
         bool rebuildable = false;
         if (valid && hasPnext && cols->qnameLen[r] != 0) {
-            std::string key((const char*)nameOf(r), cols->qnameLen[r]);
+            const std::string_view key((const char*)nameOf(r), cols->qnameLen[r]);
             const auto it = groups.find(key);
             if (it != groups.end() && it->second.count == 2) {
                 const uint32_t mate = (it->second.line[0] == r) ? it->second.line[1]
@@ -2284,22 +2343,30 @@ int32_t BamCodecActuator::encodeTlenColumn(Json::Value& streamMeta)
         if (p >= 0 && np >= 0)
             mateMap[{p, np}] = r;
     }
-    auto mateOf = [&](uint32_t r) -> uint32_t {
+    std::vector<uint32_t> mateIdx(cols->nRecords, cols->nRecords);
+    for (uint32_t r = 0; r < cols->nRecords; ++r) {
         auto it = mateMap.find({cols->nextPos[r], cols->pos[r]});
-        return (it != mateMap.end()) ? it->second : cols->nRecords;
-    };
+        if (it != mateMap.end()) {
+            mateIdx[r] = it->second;
+        }
+    }
     auto computeFor = [&](uint32_t r, bool minusOne) -> int32_t {
-        const uint32_t m = mateOf(r);
+        const uint32_t m = mateIdx[r];
         const uint32_t ms = (m < cols->nRecords) ? span[m] : 0;
         return bamTlenCompute(cols->flag[r], cols->refId[r], cols->pos[r],
                               cols->nextRefId[r], cols->nextPos[r],
                               span[r], ms, minusOne);
     };
+    std::vector<int32_t> calcM1(cols->nRecords), calcP(cols->nRecords);
     uint64_t convM1 = 0, convP = 0;
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
         const int32_t v = cols->tlen[r];
-        if (computeFor(r, true) == v) convM1++;
-        if (computeFor(r, false) == v) convP++;
+        const int32_t a = computeFor(r, true);
+        const int32_t b = computeFor(r, false);
+        calcM1[r] = a;
+        calcP[r] = b;
+        if (a == v) convM1++;
+        if (b == v) convP++;
     }
     const bool minusOne = (convM1 >= convP);
 
@@ -2307,7 +2374,7 @@ int32_t BamCodecActuator::encodeTlenColumn(Json::Value& streamMeta)
     std::vector<int32_t> excVals;
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
         const int32_t v = cols->tlen[r];
-        if (computeFor(r, minusOne) != v) {
+        if ((minusOne ? calcM1[r] : calcP[r]) != v) {
             excLines.push_back(r);
             excVals.push_back(v);
         }
@@ -2363,18 +2430,21 @@ int32_t BamCodecActuator::encodeCigarText(Json::Value& streamMeta)
         makeFieldEncoder(SAM_CIGAR, CoderType::BWT_CM, io.get(), true);
 
     std::vector<uint8_t> allText;
+    allText.reserve((size_t)cols->cigar.size() * 5 + cols->nRecords);
     size_t cOff = 0;
+    std::string line;
+    line.reserve(128);
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
         const uint32_t nOps = cols->cigarLen[r];
-        std::string line;
+        line.clear();
         for (uint32_t k = 0; k < nOps; ++k) {
             const uint32_t v = cols->cigar[cOff + k];
-            line += std::to_string(cigLen(v));
+            appendDecimalU32(line, cigLen(v));
             line.push_back(opChar(cigOp(v)));
         }
         cOff += nOps;
         if (line.empty()) {
-            line = "*";
+            line.push_back('*');
         }
         line.push_back('\t');
         allText.insert(allText.end(), line.begin(), line.end());
@@ -2895,6 +2965,15 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
     const bool noRef = !referenceUsableForSeq();
     const int64_t refMaxBase = noRef ? 0 : ((int64_t)pRefeGene->getSquashLength() << 2);
     const bool anyRef = blockCanUseReference(noRef, refMaxBase);
+    /* Once this block can no longer reach selectNoRefLayout(), release higher-id blocks
+       waiting for the file-level SEQ layout decision.  Waiting for the whole block kept
+       the last block's layout trial behind the other blocks' QUAL/OPTION work. */
+    auto markSeqLayoutSettled = [this]() {
+        PreprocessInfo* pre = preprocessInfoMut();
+        if (pre != nullptr && inBlockPtr != nullptr && inBlockPtr->getBlockId() >= 0) {
+            pre->markSeqNoRefBlockDone((uint32_t)inBlockPtr->getBlockId());
+        }
+    };
 
     if (!anyRef) {
         if (compressMode() == PBGZ_MODE_ARCHIVE) {
@@ -2904,16 +2983,21 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
                 const bool haveCons = buildBamConsensus(windows);
                 pbgzprof::addSince(pbgzprof::SEQ_MATCH_CONSENSUS, consT0);
                 if (haveCons) {
+                    markSeqLayoutSettled();
                     LOG_INFO("BAM SEQ block %lld coded against %zu own-consensus window(s)",
                              (long long)inBlockPtr->getBlockId(), windows.size());
                     return encodeSeqConsensus(windows, streamMeta);
                 }
             }
-            return encodeSeqNoRefRaw(streamMeta);
+            const int32_t rc = encodeSeqNoRefRaw(streamMeta);
+            markSeqLayoutSettled();
+            return rc;
         }
+        markSeqLayoutSettled();
         return encodeRawBwtColumn(SAM_SEQ, cols->seq.data(), cols->seq.size(),
                                   streamMeta, "SEQ");
     }
+    markSeqLayoutSettled();
     if (pbgzEngine != nullptr) {
         pbgzEngine->markReferenceUsed();
     }
@@ -3253,6 +3337,7 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
                        std::vector<SeqConsensusWindow>& out)
 {
     const BamColumns* cols = &colsRef;
+    bool wholeTried = false;
     auto attempt = [&](bool preferWholeSpan) -> bool {
         SeqConsensusOptions opt;
         opt.maxWindowBases = (level >= 8) ? (32LL << 20) : (4LL << 20);
@@ -3283,9 +3368,44 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
             }
             builder.addRun(chrStart + cols->pos[r], refConsumed);
         }
-        if (!builder.selectWindows()) {
+        const bool windowsOk = builder.selectWindows(false);
+        wholeTried = builder.lastSelectionWholeSpan();
+        if (!windowsOk) {
             return false;
         }
+
+        /* If even the unfiltered windows can cover less than half the block's bases,
+           finish() can only drop windows, so the consensus would be rejected anyway.
+           Avoid allocating the vote counters and running the vote/finish passes. */
+        const uint64_t totalBases = (uint64_t)cols->seq.size();
+        {
+            uint64_t upperUsable = 0;
+            cOff = 0;
+            for (uint32_t r = 0; r < cols->nRecords; ++r) {
+                const uint32_t nOps = cols->cigarLen[r];
+                const uint32_t* ops = cols->cigar.data() + cOff;
+                cOff += nOps;
+                const uint32_t len = cols->lSeq[r];
+                if (len == 0 || nOps == 0 || cols->refId[r] < 0 ||
+                    (cols->flag[r] & 0x4u) || cols->pos[r] < 0) {
+                    continue;
+                }
+                const uint32_t refConsumed = bamCigRefSpan(ops, nOps);
+                if (refConsumed == 0) {
+                    continue;
+                }
+                int64_t relPos = 0;
+                if (seqConsensusWindowForRecord(builder.windows(), (uint16_t)cols->refId[r],
+                                                cols->flag[r], cols->pos[r] + 1, refConsumed,
+                                                relPos) >= 0) {
+                    upperUsable += len;
+                }
+            }
+            if (upperUsable == 0 || upperUsable * 2 < totalBases) {
+                return false;
+            }
+        }
+        builder.allocateCounters();
 
         /* Phase B: vote the aligned bases into the chosen windows. */
         cOff = 0;
@@ -3359,7 +3479,6 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
                 usableBases += len;
             }
         }
-        const uint64_t totalBases = (uint64_t)cols->seq.size();
         if (usableBases == 0 || usableBases * 2 < totalBases) {
             return false;
         }
@@ -3369,6 +3488,11 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
 
     if (attempt(true)) {
         return true;
+    }
+    /* If no whole-span window was attempted (span already forced dense selection),
+       the dense selection would be identical; do not repeat a failed dense attempt. */
+    if (!wholeTried) {
+        return false;
     }
     return attempt(false);
 }
@@ -3603,8 +3727,24 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
            that SamActuator uses for its archive QUAL column. */
         const auto qualT0 = pbgzprof::nowOrZero();
         std::vector<uint32_t> counts(256, 0);
-        for (uint8_t ch : cols->qual) {
-            counts[ch]++;
+        {
+            /* Four independent histograms avoid the per-byte count dependency; same counts. */
+            uint32_t c0[256] = {0}, c1[256] = {0}, c2[256] = {0}, c3[256] = {0};
+            const uint8_t* q = cols->qual.data();
+            const size_t qn = cols->qual.size();
+            size_t i = 0;
+            for (; i + 4 <= qn; i += 4) {
+                ++c0[q[i]];
+                ++c1[q[i + 1]];
+                ++c2[q[i + 2]];
+                ++c3[q[i + 3]];
+            }
+            for (; i < qn; ++i) {
+                ++c0[q[i]];
+            }
+            for (uint32_t b = 0; b < 256; ++b) {
+                counts[b] = c0[b] + c1[b] + c2[b] + c3[b];
+            }
         }
         /* Seed coder_qual's context models from this block's quality histogram instead
            of starting uniform over every present symbol.  The weights travel in the
@@ -4038,7 +4178,8 @@ int32_t BamCodecActuator::encodeFlagColumn(Json::Value& streamMeta)
         for (uint32_t i = 0; i < cols->nRecords; ++i) {
             vals[i] = cols->flag[i];
         }
-        auto trialBwt = [&](const std::vector<uint8_t>& b) -> uint32_t {
+        auto trialBwt = [&](const std::vector<uint8_t>& b, std::vector<uint8_t>& bytes,
+                            Json::Value& coderMeta) -> uint32_t {
             if (b.empty()) return UINT32_MAX;
             std::vector<uint8_t> out(b.size() * 2 + 1024);
             coder_err_sink sink;
@@ -4048,7 +4189,18 @@ int32_t BamCodecActuator::encodeFlagColumn(Json::Value& streamMeta)
             if (!c) return UINT32_MAX;
             c->encode_line(b.data(), (uint32_t)b.size());
             c->encode_flush();
-            return sink.ok() ? (uint32_t)io.data_len : UINT32_MAX;
+            if (!sink.ok()) return UINT32_MAX;
+            bytes.assign(out.data(), out.data() + io.data_len);
+            coderMeta = io.meta;
+            return (uint32_t)io.data_len;
+        };
+        auto canReuseTrial = [&](size_t sz) -> bool {
+            if (compressMode() != PBGZ_MODE_ARCHIVE) return false;
+            CoderType picked = pickedCoder(SAM_FLAG, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            if (picked == CoderType::FC && (sz <= kBamFcMin || sz >= FC_MAX_LEN)) {
+                picked = CoderType::BWT_CM;
+            }
+            return picked == CoderType::BWT_CM;
         };
         std::vector<uint8_t> raw;
         raw.reserve(cols->nRecords * 2);
@@ -4078,11 +4230,18 @@ int32_t BamCodecActuator::encodeFlagColumn(Json::Value& streamMeta)
             while (bits >= 8) { packed.push_back((uint8_t)(acc & 0xff)); acc >>= 8; bits -= 8; }
         }
         if (bits) packed.push_back((uint8_t)(acc & 0xff));
-        const uint32_t rawDst = trialBwt(raw);
-        const uint32_t dictDst = trialBwt(packed);
+        std::vector<uint8_t> rawBytes, dictBytes;
+        Json::Value rawCoder, dictCoder;
+        const uint32_t rawDst = trialBwt(raw, rawBytes, rawCoder);
+        const uint32_t dictDst = trialBwt(packed, dictBytes, dictCoder);
         if (dictDst != UINT32_MAX && dictDst + 8 < rawDst) {
-            if (encodeColumn(SAM_FLAG, CoderType::BWT_CM, packed.data(), packed.size(), streamMeta,
-                             "FLAG", "dictpack") < 0) {
+            const int32_t encRc = canReuseTrial(packed.size())
+                                      ? encodeColumnFromBytes(SAM_FLAG, packed.data(), packed.size(),
+                                                              dictBytes, dictCoder, streamMeta,
+                                                              "FLAG", "dictpack")
+                                      : encodeColumn(SAM_FLAG, CoderType::BWT_CM, packed.data(),
+                                                     packed.size(), streamMeta, "FLAG", "dictpack");
+            if (encRc < 0) {
                 return -1;
             }
             Json::Value& fm = streamMeta[streamMeta.size() - 1];
@@ -4093,8 +4252,13 @@ int32_t BamCodecActuator::encodeFlagColumn(Json::Value& streamMeta)
             }
             fm["table"] = tab;
         } else {
-            if (encodeColumn(SAM_FLAG, CoderType::BWT_CM, raw.data(), raw.size(), streamMeta,
-                             "FLAG", "u16") < 0) {
+            const int32_t encRc = (rawDst != UINT32_MAX && canReuseTrial(raw.size()))
+                                      ? encodeColumnFromBytes(SAM_FLAG, raw.data(), raw.size(),
+                                                              rawBytes, rawCoder, streamMeta,
+                                                              "FLAG", "u16")
+                                      : encodeColumn(SAM_FLAG, CoderType::BWT_CM, raw.data(),
+                                                     raw.size(), streamMeta, "FLAG", "u16");
+            if (encRc < 0) {
                 return -1;
             }
         }
@@ -4233,7 +4397,8 @@ int32_t BamCodecActuator::encodeMapqColumn(Json::Value& streamMeta)
     /* MAPQ: dictionary + bit-packed indices when smaller than the u8 column. */
     const auto tMapq = pbgzprof::nowOrZero();
     {
-        auto trialBwt = [&](const std::vector<uint8_t>& b) -> uint32_t {
+        auto trialBwt = [&](const std::vector<uint8_t>& b, std::vector<uint8_t>& bytes,
+                            Json::Value& coderMeta) -> uint32_t {
             if (b.empty()) return UINT32_MAX;
             std::vector<uint8_t> out(b.size() * 2 + 1024);
             coder_err_sink sink;
@@ -4243,7 +4408,18 @@ int32_t BamCodecActuator::encodeMapqColumn(Json::Value& streamMeta)
             if (!c) return UINT32_MAX;
             c->encode_line(b.data(), (uint32_t)b.size());
             c->encode_flush();
-            return sink.ok() ? (uint32_t)io.data_len : UINT32_MAX;
+            if (!sink.ok()) return UINT32_MAX;
+            bytes.assign(out.data(), out.data() + io.data_len);
+            coderMeta = io.meta;
+            return (uint32_t)io.data_len;
+        };
+        auto canReuseTrial = [&](size_t sz) -> bool {
+            if (compressMode() != PBGZ_MODE_ARCHIVE) return false;
+            CoderType picked = pickedCoder(SAM_MAPQ, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            if (picked == CoderType::FC && (sz <= kBamFcMin || sz >= FC_MAX_LEN)) {
+                picked = CoderType::BWT_CM;
+            }
+            return picked == CoderType::BWT_CM;
         };
         std::vector<uint8_t> table;
         std::vector<uint32_t> idx(cols->nRecords);
@@ -4270,11 +4446,18 @@ int32_t BamCodecActuator::encodeMapqColumn(Json::Value& streamMeta)
             while (bits >= 8) { packed.push_back((uint8_t)(acc & 0xff)); acc >>= 8; bits -= 8; }
         }
         if (bits) packed.push_back((uint8_t)(acc & 0xff));
-        const uint32_t rawDst = trialBwt(cols->mapq);
-        const uint32_t dictDst = trialBwt(packed);
+        std::vector<uint8_t> rawBytes, dictBytes;
+        Json::Value rawCoder, dictCoder;
+        const uint32_t rawDst = trialBwt(cols->mapq, rawBytes, rawCoder);
+        const uint32_t dictDst = trialBwt(packed, dictBytes, dictCoder);
         if (dictDst != UINT32_MAX && dictDst + 8 < rawDst) {
-            if (encodeColumn(SAM_MAPQ, CoderType::BWT_CM, packed.data(), packed.size(), streamMeta,
-                             "MAPQ", "dictpack") < 0) {
+            const int32_t encRc = canReuseTrial(packed.size())
+                                      ? encodeColumnFromBytes(SAM_MAPQ, packed.data(), packed.size(),
+                                                              dictBytes, dictCoder, streamMeta,
+                                                              "MAPQ", "dictpack")
+                                      : encodeColumn(SAM_MAPQ, CoderType::BWT_CM, packed.data(),
+                                                     packed.size(), streamMeta, "MAPQ", "dictpack");
+            if (encRc < 0) {
                 return -1;
             }
             Json::Value& mm = streamMeta[streamMeta.size() - 1];
@@ -4283,8 +4466,13 @@ int32_t BamCodecActuator::encodeMapqColumn(Json::Value& streamMeta)
             for (uint32_t i = 0; i < nvals; ++i) tab.append((Json::Value::UInt)table[i]);
             mm["table"] = tab;
         } else {
-            if (encodeColumn(SAM_MAPQ, CoderType::BWT_CM, cols->mapq.data(), cols->mapq.size(),
-                             streamMeta, "MAPQ", "u8") < 0) {
+            const int32_t encRc = (rawDst != UINT32_MAX && canReuseTrial(cols->mapq.size()))
+                                      ? encodeColumnFromBytes(SAM_MAPQ, cols->mapq.data(),
+                                                              cols->mapq.size(), rawBytes, rawCoder,
+                                                              streamMeta, "MAPQ", "u8")
+                                      : encodeColumn(SAM_MAPQ, CoderType::BWT_CM, cols->mapq.data(),
+                                                     cols->mapq.size(), streamMeta, "MAPQ", "u8");
+            if (encRc < 0) {
                 return -1;
             }
         }
