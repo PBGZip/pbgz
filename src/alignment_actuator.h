@@ -66,7 +66,7 @@ protected:
      */
     CoderType chooseSeqMatchCoder(const uint8_t* buf, uint32_t len, uint8_t level,
                                   bool fastCandidate, uint64_t blockId, bool& noPack,
-                                  bool logProbe = true) {
+                                  bool logProbe = true, uint64_t fileBytesOverride = 0) {
         PreprocessInfo* pre = preprocessInfoMut();
         if (pre == nullptr) {
             uint32_t fc = 0, ctx = 0, ak = 0;
@@ -80,7 +80,7 @@ protected:
             }
             if (!okFc) { fc = ak; }
             if (!okCtx) { ctx = ak; }
-            const CoderType c = seqDecideCoder(fc, ctx, ak, 0);
+            const CoderType c = seqDecideCoder(fc, ctx, ak, fileBytesOverride);
             noPack = fastCandidate && c == CoderType::ARITH_K;
             return c;
         }
@@ -122,15 +122,17 @@ protected:
         pre->seqProbeAkUs += aku;
         ++pre->seqProbeSamples;
 
+        const uint64_t decisionBytes =
+            (fileBytesOverride != 0) ? fileBytesOverride : pre->inputTotalBytes;
         if (first) {
             chosen = (int32_t)seqDecideCoder(pre->seqProbeFcSize, pre->seqProbeCtxSize,
-                                             pre->seqProbeAkSize, pre->inputTotalBytes);
+                                             pre->seqProbeAkSize, decisionBytes);
             pre->seqChosenCoder.store(chosen, std::memory_order_relaxed);
             pre->seqProbeFirstBlock = (uint32_t)blockId;
             pre->seqProbeNextBlock = (uint32_t)blockId + 8;
         } else {
             chosen = (int32_t)seqDecideCoder(pre->seqProbeFcSize, pre->seqProbeCtxSize,
-                                             pre->seqProbeAkSize, pre->inputTotalBytes);
+                                             pre->seqProbeAkSize, decisionBytes);
             pre->seqChosenCoder.store(chosen, std::memory_order_relaxed);
             if (pre->seqProbeSamples >= 4) {
                 pre->seqProbeDone = true;

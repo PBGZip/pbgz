@@ -621,6 +621,11 @@ static inline uint32_t cigOp(uint32_t v) { return v & 0xf; }
    (fc_encode fails on e.g. 34 bytes); BAM streams use this safer floor. */
 static constexpr size_t kBamFcMin = 256;
 
+/* BAM is BGZF-compressed binary data: the same records as SAM text are about half
+   the byte size.  Scale BAM input bytes before applying SAM's 8 GiB large-file tier
+   in seqDecideCoder so both formats use the same effective data-size threshold. */
+static constexpr uint64_t kBamToSamSizeScale = 2;
+
 /* Byte length of one BAM aux value at p, or false when the type/length is bad. */
 static bool bamAuxValueLen(const uint8_t* p, const uint8_t* end, uint8_t type, size_t& len)
 {
@@ -842,6 +847,10 @@ public:
     }
 
 private:
+    struct SeqEntry {
+        uint8_t tag[2];
+        uint8_t type;
+    };
     struct TagCol {
         std::vector<uint8_t> typed;
         std::vector<uint8_t> text;
@@ -972,8 +981,7 @@ private:
             key.append((const char*)p, 2);
             key.push_back(seqType);
             typeKey.push_back((char)type);
-            entries.emplace_back(std::string((const char*)p, 2),
-                                 std::string(1, seqType));
+            entries.push_back(SeqEntry{{p[0], p[1]}, (uint8_t)seqType});
 
             const bool isMdTag = (type == 'Z' && p[0] == 'M' && p[1] == 'D');
             const bool isNmTag =
@@ -1035,7 +1043,7 @@ private:
                     dc.exc.push_back('\n');
                 }
             } else {
-                const std::string colKey((const char*)p, 3);
+                const uint32_t colKey = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
                 TagCol& col = tagCols[colKey];
                 /* Scenario gate: only take this shortcut when the file-level verdict
                    says the typed layout wins by >=5% (tagTextSkip == 1, e.g. ctvt_5T1's
@@ -1057,8 +1065,10 @@ private:
                         memcpy(&v, p + 3, 1);
                         noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1068,8 +1078,10 @@ private:
                         const uint8_t v = p[3];
                         noteIntType(v);
                         owner_.putUvarint(col.typed, v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1080,8 +1092,10 @@ private:
                         memcpy(&v, p + 3, 2);
                         noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1092,8 +1106,10 @@ private:
                         memcpy(&v, p + 3, 2);
                         noteIntType(v);
                         owner_.putUvarint(col.typed, v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1104,8 +1120,10 @@ private:
                         memcpy(&v, p + 3, 4);
                         noteIntType(v);
                         owner_.putSvarint(col.typed, (int64_t)v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1116,8 +1134,10 @@ private:
                         memcpy(&v, p + 3, 4);
                         noteIntType((int64_t)v);
                         owner_.putUvarint(col.typed, v);
-                        owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
-                        col.prev = (int64_t)v;
+                        if (wantPerTag) {
+                            owner_.putSvarint(col.dvarint, (int64_t)v - col.prev);
+                            col.prev = (int64_t)v;
+                        }
                         if (col.textOk) {
                             appendDecimal(col.text, (int64_t)v);
                         }
@@ -1251,9 +1271,16 @@ private:
         if (blob.empty()) {
             return 0;
         }
-        std::vector<uint8_t> buf(blob.size() * 2 + (1u << 20));
+        struct TagBlobScratch {
+            std::vector<uint8_t> buf;
+        };
+        static thread_local TagBlobScratch tls;
+        const size_t cap = blob.size() * 2 + (1u << 20);
+        if (tls.buf.size() < cap) {
+            tls.buf.resize(cap);
+        }
         std::shared_ptr<coder_io> io =
-            std::make_shared<coder_io>(buf.data(), (int32_t)buf.size(), &owner_.ioErrSink, "OPTION");
+            std::make_shared<coder_io>(tls.buf.data(), (int32_t)tls.buf.size(), &owner_.ioErrSink, "OPTION");
         std::shared_ptr<coder> c = CoderFactory::makeProfileEncoder(
             SAM_FIELD_COUNT, owner_.compressMode(), io.get(), type, false, /*level=*/0);
         if (c == nullptr) {
@@ -1264,7 +1291,7 @@ private:
         if (io->err != coder_io::IO_OK) {
             return 0;
         }
-        out.assign(buf.data(), buf.data() + io->data_len);
+        out.assign(tls.buf.data(), tls.buf.data() + io->data_len);
         coderMeta = io->meta;
         return (uint32_t)io->data_len;
     }
@@ -1365,10 +1392,15 @@ private:
     if (wantPerTag)
     for (auto& kv : tagCols) {
         TagCol& col = kv.second;
+        const uint32_t k = kv.first;
+        std::string keyStr(3, '\0');
+        keyStr[0] = (char)(k >> 16);
+        keyStr[1] = (char)(k >> 8);
+        keyStr[2] = (char)k;
         uint8_t planned = 255;
         if (tagPre != nullptr) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
-            auto it = tagPre->tagPlan.find(kv.first);
+            auto it = tagPre->tagPlan.find(keyStr);
             if (it != tagPre->tagPlan.end()) {
                 planned = it->second;
             }
@@ -1390,7 +1422,7 @@ private:
             return rawFallback();
         }
         EncTag et;
-        et.key = kv.first;
+        et.key = keyStr;
         et.dst = UINT32_MAX;
         uint8_t chosen = 0;
         if (typedDst > 0) {
@@ -1434,7 +1466,7 @@ private:
         }
         if (planned == 255 && tagPre != nullptr) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
-            tagPre->tagPlan.emplace(kv.first, chosen);
+            tagPre->tagPlan.emplace(keyStr, chosen);
         }
         tagValsDstTotal += et.dst;
         encTags.push_back(std::move(et));
@@ -1575,9 +1607,10 @@ private:
     /* Compact table: every entry is "TTt" (tag+type), sequences end with '\n'. */
     std::string seqTable;
     for (const auto& seq : seqs) {
-        for (const auto& e : seq) {
-            seqTable += e.first;
-            seqTable += e.second;
+        for (const SeqEntry& e : seq) {
+            seqTable.push_back((char)e.tag[0]);
+            seqTable.push_back((char)e.tag[1]);
+            seqTable.push_back((char)e.type);
         }
         seqTable.push_back('\n');
     }
@@ -1649,7 +1682,7 @@ private:
 
     bool deriveActive = false;
     std::unordered_map<std::string, uint32_t> seqMap;
-    std::vector<std::vector<std::pair<std::string, std::string>>> seqs;
+    std::vector<std::vector<SeqEntry>> seqs;
     std::unordered_map<std::string, uint32_t> typeMap;
     std::vector<std::string> typeSeqs;
     std::vector<uint32_t> recSeqIds;
@@ -1659,7 +1692,7 @@ private:
     std::vector<uint8_t> tidxs;
     std::vector<uint32_t> seqDefs;
     bool canonicalTypes = true;
-    std::map<std::string, TagCol> tagCols;
+    std::map<uint32_t, TagCol> tagCols;
     PreprocessInfo* tagPre = nullptr;
     int32_t earlyLayout = -1;
     uint32_t tagBlockId = 0;
@@ -1688,7 +1721,7 @@ private:
     const uint8_t* recSeq = nullptr;
     bool derivedTried = false;
     bool derivedOk = false;
-    std::vector<std::pair<std::string, std::string>> entries;
+    std::vector<SeqEntry> entries;
 
     std::vector<uint8_t> sidxBytes;
     std::vector<uint8_t> tidxBytes;
@@ -1973,9 +2006,12 @@ int32_t BamCodecActuator::encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* d
 int32_t BamCodecActuator::encodeTypedColumn(uint32_t fieldIdx, CoderType type,
                                             const uint8_t* data, size_t size,
                                             Json::Value& streamMeta, const char* name,
-                                            const char* mode)
+                                            const char* mode, bool akNoPack)
 {
     std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), name);
+    if (akNoPack) {
+        io->meta["aknopack"] = 1;
+    }
     std::shared_ptr<coder> coder = makeEncoderOfType(type, io.get(), false, CoderType::BWT_CM);
     coder->encode_line(data, (uint32_t)size);
     coder->encode_flush();
@@ -2585,34 +2621,87 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
 {
                 seqExcPos_.clear();
                 seqExcCh_.clear();
-                std::vector<uint8_t> codes;
-                codes.reserve(cols->seq.size());
-                for (size_t i = 0; i < cols->seq.size(); ++i) {
-                    const uint8_t ch = cols->seq[i];
-                    if (bamIsActg(ch)) {
-                        codes.push_back(bamActgCode(ch));
-                    } else {
-                        seqExcPos_.push_back((uint32_t)i);
-                        seqExcCh_.push_back(ch);
-                        codes.push_back(0);
+                /* Most BAM blocks are pure ACGT.  Do not allocate/copy a full codes
+                   vector before knowing an exception exists; the empty-case path
+                   still calls selectNoRefLayout to publish the file-level layout. */
+                bool hasExc = false;
+                bool hasN = false;
+                for (uint8_t ch : cols->seq) {
+                    if (ch == (uint8_t)'N' || ch == (uint8_t)'n') {
+                        hasExc = true;
+                        hasN = true;
+                        break;
+                    }
+                    if (!bamIsActg(ch)) {
+                        hasExc = true;
                     }
                 }
-                if (codes.empty()) {
+                uint32_t maxSeqLen = 0;
+                bool allUnmapped = true;
+                for (uint32_t r = 0; r < cols->nRecords; ++r) {
+                    const uint32_t l = (uint32_t)cols->lSeq[r];
+                    if (l > maxSeqLen) maxSeqLen = l;
+                    if ((cols->flag[r] & 0x4u) == 0) allUnmapped = false;
+                }
+                const bool shortReads = maxSeqLen > 0 && maxSeqLen <= 512;
+                const bool fastCandidate = shortReads && allUnmapped;
+                std::vector<uint8_t> codes;
+                if (hasExc) {
+                    codes.reserve(cols->seq.size());
+                    for (size_t i = 0; i < cols->seq.size(); ++i) {
+                        const uint8_t ch = cols->seq[i];
+                        if (bamIsActg(ch)) {
+                            codes.push_back(bamActgCode(ch));
+                        } else {
+                            seqExcPos_.push_back((uint32_t)i);
+                            seqExcCh_.push_back(ch);
+                            codes.push_back(0);
+                        }
+                    }
+                }
+                if (cols->seq.empty()) {
                     return 0;
                 }
                 CoderType rawCoder = CoderType::FC;
-                if (codes.size() <= kBamFcMin || codes.size() >= FC_MAX_LEN) {
+                bool noPack = false;
+                if (compressMode() == PBGZ_MODE_ARCHIVE && engineCompressLevel() < 9 &&
+                    !hasN) {
+                    /* BAM no-ref raw SEQ uses the same per-block probe as SAM.  BAM files
+                       are BGZF-compressed and roughly half the byte size of their SAM text,
+                       so scale the file size before applying SAM's 8 GiB large-file tier. */
+                    const PreprocessInfo* preInfo =
+                        (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
+                    uint64_t decisionBytes = 0;
+                    if (preInfo != nullptr) {
+                        const uint64_t rawBytes = preInfo->inputTotalBytes;
+                        decisionBytes = (rawBytes > (UINT64_MAX / kBamToSamSizeScale))
+                                            ? UINT64_MAX
+                                            : rawBytes * kBamToSamSizeScale;
+                    }
+                    rawCoder = chooseSeqMatchCoder(cols->seq.data(), (uint32_t)cols->seq.size(),
+                                                   engineCompressLevel(), fastCandidate,
+                                                   (uint64_t)inBlockPtr->getBlockId(), noPack,
+                                                   true, decisionBytes);
+                }
+                if (rawCoder == CoderType::FC &&
+                    (cols->seq.size() <= kBamFcMin || cols->seq.size() >= FC_MAX_LEN)) {
                     rawCoder = CoderType::BWT_CM;
                 }
-    int32_t noRefLayout = selectNoRefLayout(codes, rawCoder);
+                int32_t noRefLayout = selectNoRefLayout(codes, rawCoder);
                 const auto noRefEncT0 = pbgzprof::nowOrZero();
                 int32_t rc;
                 if (noRefLayout == 0) {
                     rc = encodeTypedColumn(SAM_SEQ, rawCoder, cols->seq.data(), cols->seq.size(),
-                                           meta, "SEQ", "bytes");
+                                           meta, "SEQ", "bytes", noPack);
                 } else {
+                    if (codes.empty() && !cols->seq.empty()) {
+                        codes.reserve(cols->seq.size());
+                        for (uint8_t ch : cols->seq) {
+                            codes.push_back(bamIsActg(ch) ? bamActgCode(ch) : 0);
+                        }
+                    }
                     rc = encodeTypedColumn(SAM_SEQ, rawCoder, codes.data(), codes.size(), meta,
-                                           "SEQ", "bytes");
+                                           "SEQ", "bytes", noPack);
                     if (rc >= 0) {
                         meta[meta.size() - 1]["codes"] = (Json::Value::UInt)1;
                         if (encodeSeqExceptions(meta) < 0) {

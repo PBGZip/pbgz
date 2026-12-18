@@ -83,12 +83,9 @@ private:
         inline void encode_bit(int bit, uint32_t p)
         {
             const uint32_t bound = (range >> 12) * (4096u - p);
-            if (bit) {
-                low += bound;
-                range -= bound;
-            } else {
-                range = bound;
-            }
+            const uint32_t mask = 0u - (uint32_t)bit;
+            low += (uint64_t)(bound & mask);
+            range = bound + ((range - bound - bound) & mask);
             /* Renormalize once: range stays in [2^24, 2^32), so one shift suffices. */
             if (range < (1u << 24)) {
                 range <<= 8;
@@ -216,11 +213,8 @@ private:
                 p.a = (uint16_t)((p.a + 1) >> 1);
                 p.b = (uint16_t)((p.b + 1) >> 1);
             }
-            if (bit) {
-                ++p.b;
-            } else {
-                ++p.a;
-            }
+            p.a = (uint16_t)(p.a + (bit ^ 1));
+            p.b = (uint16_t)(p.b + bit);
         }
 
         /*
@@ -234,6 +228,7 @@ private:
 
         /* P(bit == 1) in 1 << 16, interpolating order 2 towards order 1 towards
            order 0; an empty context reduces to the estimate below it. */
+        template <bool ORDER2>
         inline uint32_t prob(const _pair &p0, const _pair &p1, const _pair &p2) const
         {
             const uint32_t n0 = (uint32_t)p0.a + (uint32_t)p0.b;
@@ -241,7 +236,7 @@ private:
             const uint32_t n1 = (uint32_t)p1.a + (uint32_t)p1.b;
             pr = div_fixed(((uint64_t)p1.b << 16) + (uint64_t)QCM_THETA * (uint64_t)pr,
                            n1 + (uint32_t)QCM_THETA);
-            if (order2) {
+            if (ORDER2) {
                 const uint32_t n2 = (uint32_t)p2.a + (uint32_t)p2.b;
                 pr = div_fixed(((uint64_t)p2.b << 16) + (uint64_t)QCM_THETA * (uint64_t)pr,
                                n2 + (uint32_t)QCM_THETA);
@@ -249,15 +244,16 @@ private:
             return pr;
         }
 
+        template <bool ORDER2>
         inline void encode_symbol(_range_enc &rc, uint32_t ctx1, uint32_t ctx2, int32_t sym)
         {
             _pair *r0 = t0.data();
             _pair *r1 = t1.data() + (size_t)ctx1 * (size_t)nodes;
-            _pair *r2 = order2 ? (t2.data() + (size_t)ctx2 * (size_t)nodes) : t0.data();
+            _pair *r2 = ORDER2 ? (t2.data() + (size_t)ctx2 * (size_t)nodes) : t0.data();
             uint32_t node = 1;
             for (int32_t b = bits - 1; b >= 0; --b) {
                 const int bit = (sym >> b) & 1;
-                uint32_t p = prob(r0[node], r1[node], r2[node]) >> 4;
+                uint32_t p = prob<ORDER2>(r0[node], r1[node], r2[node]) >> 4;
                 if (p < 1) {
                     p = 1;
                 } else if (p > 4095) {
@@ -266,9 +262,7 @@ private:
                 rc.encode_bit(bit, p);
                 bump(r0[node], bit);
                 bump(r1[node], bit);
-                if (order2) {
-                    /* r2 already holds t2.data() + ctx2*nodes, so the per-bit bump reuses
-                       it instead of recomputing the ctx2*nodes+node index. */
+                if (ORDER2) {
                     bump(r2[node], bit);
                 }
                 node = node * 2 + (uint32_t)bit;
@@ -285,7 +279,7 @@ private:
             uint32_t node = 1;
             int32_t sym = 0;
             for (int32_t b = 0; b < bits; ++b) {
-                uint32_t p = prob(r0[node], r1[node], r2[node]) >> 4;
+                uint32_t p = (order2 ? prob<true>(r0[node], r1[node], r2[node]) : prob<false>(r0[node], r1[node], r2[node])) >> 4;
                 if (p < 1) {
                     p = 1;
                 } else if (p > 4095) {
@@ -472,7 +466,11 @@ private:
         prev2 = -1;
         for (int32_t i = 0; i < buff_len; ++i) {
             const int32_t sym = index[coder_buff[i]];
-            model.encode_symbol(rc, ctx1(), ctx2(), sym);
+            if (model.order2) {
+                model.template encode_symbol<true>(rc, ctx1(), ctx2(), sym);
+            } else {
+                model.template encode_symbol<false>(rc, ctx1(), ctx2(), sym);
+            }
             advance(sym);
         }
         rc.flush();
