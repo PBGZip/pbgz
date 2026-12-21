@@ -87,7 +87,7 @@ static PbgzArg pbgzArgs =
     {'O', "outdir", required_argument, "<outdir> specify output directory for compress/decompress"},
     {'f', "force", no_argument, "force overwrite of output file. use for compress/decompress"},
     {'r', "reference", required_argument, "<FASTA> specify reference gene file (it's not Mandatory). use for compress/decompress"},
-    {'N', "ni", required_argument, "<NI> use an index built by 'pbgz makeref' instead of re-reading the FASTA. -r is still required and decides which reference is used"},
+    {'N', "ni", required_argument, "<NI> use an index built by 'pbgz makeref' instead of re-reading the FASTA (default: sibling <reference>.ni if present). -r is still required and decides which reference is used"},
     {'n', "refunpack", no_argument, "unpack reference to pbgz file, so reference gene is needed when decompress"},
     {'t', "threads", required_argument, "<1-1024> specify number of threads, default is CPUS. use for compress/decompress"},
     {'l', "level", required_argument, "<1-9> specify compress level, default is 5, 1 is fast, 9 is best"},
@@ -188,6 +188,14 @@ public:
                 return -1;
             }
             parameter.referenceGenic = abspath;
+        }
+
+        /* If -N is omitted, use the sibling <reference>.ni when it exists.  -N always wins. */
+        if (!parameter.referenceGenic.empty() && parameter.niIndexFile.empty()) {
+            const std::string autoNi = parameter.referenceGenic + ".ni";
+            if (PathUtil::fileExists(autoNi)) {
+                parameter.niIndexFile = autoNi;
+            }
         }
 
         return 0;
@@ -770,10 +778,11 @@ void printUsage(const std::string& subCommandName = "") {
             fprintf(fp, "\nExample:\n");
             fprintf(fp, "  pbgz makeref ucsc.hg19.fa -o /path/ucsc.hg19.ni\n");
             fprintf(fp, "  pbgz compress input.sam -o out.pbgz -r ucsc.hg19.fa --ni /path/ucsc.hg19.ni\n\n");
-            fprintf(fp, "The index is never created or picked up implicitly, and it never replaces -r:\n");
-            fprintf(fp, "-r names the reference, --ni only saves parsing it again. The index must carry\n");
-            fprintf(fp, "that same file name and pass its own checksum, otherwise pbgz warns and builds\n");
-            fprintf(fp, "the index from the FASTA, so the reference in use is always the one you chose.\n\n");
+            fprintf(fp, "The index is never created implicitly, and it never replaces -r:\n");
+            fprintf(fp, "-r names the reference; if --ni is omitted, <reference>.ni is used when it\n");
+            fprintf(fp, "exists beside the FASTA, otherwise the FASTA is read directly. The index must\n");
+            fprintf(fp, "carry that same file name and pass its own checksum, otherwise pbgz warns and\n");
+            fprintf(fp, "builds the index from the FASTA, so the reference in use is always the one you chose.\n\n");
         }
     }
 }

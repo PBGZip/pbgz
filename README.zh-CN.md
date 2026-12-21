@@ -240,7 +240,7 @@ The -i (index) parameter is only valid for SAM/BAM files.
 
 #### 参考索引（`makeref`）
 
-`pbgz makeref` 从 FASTA/FASTA.gz 文件构建可复用的 `.ni` 参考索引。参考索引必须显式创建和指定：PBGZ 不会隐式创建或自动拾取参考索引，`--ni` 也不会替代 `-r`。
+`pbgz makeref` 从 FASTA/FASTA.gz 文件构建可复用的 `.ni` 参考索引。PBGZ 不会隐式创建参考索引，`--ni` 也不会替代 `-r`；但如果未指定 `--ni`，且 `-r` 指定 FASTA 的同目录下存在 `<reference>.ni`，PBGZ 会自动使用该同目录索引。显式指定的 `--ni` 始终优先。
 
 ```bash
 # 构建参考索引
@@ -269,7 +269,7 @@ pbgz sort input.sam -O /output
 - `-o, --outfile`: 指定输出文件名（`-` 表示输出到管道）
 - `-O, --outdir`: 指定输出目录
 - `-r, --reference`: 指定参考基因组文件（FASTA/FASTA.gz，基因数据压缩推荐）
-- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`
+- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`；省略时若参考同目录存在 `<reference>.ni` 会自动使用
 - `-n, --refunpack`: 不将压缩后的参考序列打包进归档；解压时需要提供参考基因组
 - `-t, --threads`: 指定线程数（1-1024，默认为CPU核心数）
 - `-l, --level`: 压缩级别（1-9，1最快，9压缩比最好，默认5）
@@ -286,7 +286,7 @@ pbgz sort input.sam -O /output
 - `-o, --outfile`: 指定输出文件名（`-` 表示输出到管道）
 - `-O, --outdir`: 指定输出目录
 - `-r, --reference`: 指定参考基因组文件（某些压缩文件需要）
-- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`
+- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`；省略时若参考同目录存在 `<reference>.ni` 会自动使用
 - `-p, --position`: 指定基因位置范围（如 `chr1:1000-2000`；仅 SAM/BAM 归档，需要 `.pbgzi` 索引）
 - `-z, --gz`: 解压为 gzip 格式
 - `-b, --bam`: 将 SAM 归档解压为 BAM 格式

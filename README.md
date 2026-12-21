@@ -240,7 +240,7 @@ The -i (index) parameter is only valid for SAM/BAM files.
 
 #### Reference Index (`makeref`)
 
-`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. It is explicit: PBGZ never creates or picks up a reference index implicitly, and `--ni` does not replace `-r`.
+`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. PBGZ never creates an index implicitly, and `--ni` does not replace `-r`; however, when `--ni` is omitted and `<reference>.ni` exists next to the FASTA given by `-r`, PBGZ uses that sibling index automatically. An explicit `--ni` always takes precedence.
 
 ```bash
 # Build a reference index
@@ -269,7 +269,7 @@ pbgz sort input.sam -O /output
 - `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (FASTA/FASTA.gz, recommended for genomic data compression)
-- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
 - `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
 - `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
 - `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
@@ -286,7 +286,7 @@ pbgz sort input.sam -O /output
 - `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (some compressed files require this)
-- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
 - `-p, --position`: Specify genomic position range (e.g., `chr1:1000-2000`; SAM/BAM archives only, requires `.pbgzi` index)
 - `-z, --gz`: Decompress to gzip format
 - `-b, --bam`: Decompress SAM archive to BAM format
