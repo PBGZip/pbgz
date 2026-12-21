@@ -203,5 +203,6 @@ test/bt_*
 test/a1.*
 test/.*
 
-# Local memorybank (kept out of version control)
+# Local memorybank / algorithm notes (kept out of version control)
 docs/MEMORYBANK.md
+docs/compression_algorithms.md
