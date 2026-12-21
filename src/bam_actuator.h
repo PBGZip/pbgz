@@ -34,16 +34,6 @@
 #include "reference.h"
 #include "seq_consensus.h"
 
-/* Build a SAM-text sample from one structured BAM block, for CodecSelector's
-   trial pass.  Returns the sample length written, or -1 on failure. */
-int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample,
-                          uint32_t maxRecords = 0);
-
-/* Build a QNAME-only SAM-text sample straight from a raw BAM record stream,
-   for the reader-thread QNAME layout confirmation.  Returns the sample length. */
-int32_t buildBamQnameSample(const uint8_t* recordStream, size_t len,
-                            RoughIOBlock& sample, uint32_t maxRecords);
-
 /* Index raw BAM record bytes ([u32 size][record]) into the shared SamIndex. */
 class PbgzEngine;
 int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t blockId,

@@ -81,6 +81,16 @@ protected:
         return buildFieldEncoder(modeFallback, fieldIdx, io, lineMode, mode);
     }
 
+    /* BAM counterpart of makeFieldEncoder; uses kBamFieldCoderConfig. */
+    std::shared_ptr<coder> makeBamFieldEncoder(uint32_t fieldIdx, CoderType fallback,
+                                               coder_io* io, bool lineMode)
+    {
+        const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
+                                                    : (uint8_t)PBGZ_MODE_ARCHIVE;
+        const CoderType modeFallback = bamFieldDefaultCoder(fieldIdx, mode, fallback);
+        return buildFieldEncoder(modeFallback, fieldIdx, io, lineMode, mode);
+    }
+
     /* FASTQ counterpart of makeFieldEncoder; uses kFastqFieldCoderConfig and
        FastqField indices (which overlap SAM's, so the tables must stay separate). */
     std::shared_ptr<coder> makeFastqFieldEncoder(uint32_t fieldIdx, CoderType fallback,

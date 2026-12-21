@@ -764,7 +764,7 @@ static inline int varintLenU(uint64_t v)
 
 BamCodecActuator::BamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine,
                                    Reference* pRef)
-    : AlignmentCodecActuator(inPtr, outPtr, engine, pRef), cols(nullptr)
+    : AlignmentCodecActuator(inPtr, outPtr, engine, pRef, /*bamConfig=*/true), cols(nullptr)
 {
 }
 
@@ -836,7 +836,7 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
             coder = makeEncoderOfType(picked, io.get(), false, CoderType::BWT_CM);
         }
     } else {
-        coder = makeFieldEncoder(fieldIdx, fallback, io.get(), false);
+        coder = makeBamFieldEncoder(fieldIdx, fallback, io.get(), false);
     }
     coder->encode_line(data, (uint32_t)size);
     coder->encode_flush();
@@ -1356,7 +1356,7 @@ private:
         }
         std::shared_ptr<coder_io> io =
             std::make_shared<coder_io>(tls.buf.data(), (int32_t)tls.buf.size(), &owner_.ioErrSink, "OPTION");
-        std::shared_ptr<coder> c = CoderFactory::makeProfileEncoder(
+        std::shared_ptr<coder> c = CoderFactory::makeBamProfileEncoder(
             SAM_FIELD_COUNT, owner_.compressMode(), io.get(), type, false, /*level=*/0);
         if (c == nullptr) {
             return 0;
@@ -1381,8 +1381,8 @@ private:
         const int64_t saved = owner_.outBlockPtr->getDataLen();
         std::shared_ptr<coder_io> io = owner_.makeCoderIo(
             owner_.outBlockPtr->getCurrent(), owner_.outBlockPtr->getRemain(), "OPTION");
-        std::shared_ptr<coder> c = owner_.makeFieldEncoder(
-            SAM_FIELD_COUNT, samFieldDefaultCoder(SAM_FIELD_COUNT, CoderType::BWT_CM),
+        std::shared_ptr<coder> c = owner_.makeBamFieldEncoder(
+            SAM_FIELD_COUNT, bamFieldDefaultCoder(SAM_FIELD_COUNT, CoderType::BWT_CM),
             io.get(), true);
         if (c == nullptr) {
             return 0;
@@ -2084,7 +2084,7 @@ int32_t BamCodecActuator::encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* d
         }
         coder = makeEncoderOfType(picked, io.get(), false, CoderType::BWT_CM);
     } else {
-        coder = makeFieldEncoder(fieldIdx, CoderType::BWT_CM, io.get(), false);
+        coder = makeBamFieldEncoder(fieldIdx, CoderType::BWT_CM, io.get(), false);
     }
     coder->encode_line(data, (uint32_t)size);
     coder->encode_flush();
@@ -2143,7 +2143,7 @@ int32_t BamCodecActuator::encodeQnameArchive(const uint8_t* qnameStream, size_t 
     std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), name);
     /* Mirror SamCodecActuator::compressIdFieldInAll exactly: the preprocessing verdict
        for QNAME, line-fed, with BWT_CM when the pick has no line mode. */
-    std::shared_ptr<coder> coder = makeFieldEncoder(SAM_QNAME, type, io.get(), true);
+    std::shared_ptr<coder> coder = makeBamFieldEncoder(SAM_QNAME, type, io.get(), true);
 
     /* coder_qname is line-based and expects the separator in the line.  The
        stream is already name + '\n' per record, which is exactly the shape the
@@ -2202,7 +2202,7 @@ int32_t BamCodecActuator::encodePosColumn(Json::Value& streamMeta)
     }
     std::shared_ptr<coder_io> io =
         makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "POS delta");
-    std::shared_ptr<coder> c = CoderFactory::makeProfileEncoder(
+    std::shared_ptr<coder> c = CoderFactory::makeBamProfileEncoder(
         SAM_POS, compressMode(), io.get(), coderType, true, /*level=*/0);
     if (c == nullptr) {
         return -1;
@@ -2471,7 +2471,7 @@ int32_t BamCodecActuator::encodeCigarText(Json::Value& streamMeta)
     std::shared_ptr<coder_io> io =
         makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "CIGAR");
     std::shared_ptr<coder> coder =
-        makeFieldEncoder(SAM_CIGAR, CoderType::BWT_CM, io.get(), true);
+        makeBamFieldEncoder(SAM_CIGAR, CoderType::BWT_CM, io.get(), true);
 
     std::vector<uint8_t> allText;
     allText.reserve((size_t)cols->cigar.size() * 5 + cols->nRecords);
@@ -4631,232 +4631,6 @@ inline int64_t readSvarint(const uint8_t*& p, const uint8_t* end, bool& ok)
     ok = readVarintPtr(p, end, zz);
     return (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
 }
-
-/* one BAM cigar op (len<<4 | code) -> "100M" */
-inline void cigarOpText(uint32_t op, std::string& out)
-{
-    static const char* kOps = "MIDNSHP=XB";
-    const uint32_t len = op >> 4;
-    const unsigned code = op & 0xf;
-    out += std::to_string(len);
-    out += (code < 11) ? kOps[code] : 'M';
-}
-
-/* Render raw BAM aux bytes into SAM tag text appended to 'line'. */
-void renderBamTags(const uint8_t* p, const uint8_t* end, std::string& line)
-{
-    while (p + 3 <= end) {
-        char tag[3] = {(char)p[0], (char)p[1], 0};
-        const char type = (char)p[2];
-        p += 3;
-        line += "\t";
-        line += tag;
-        line += ":";
-        line += 'i';            /* SAM integer subtypes are always printed as 'i' */
-        line += ":";
-        switch (type) {
-        case 'A':
-            line[line.size() - 2] = 'A';
-            line += (char)*p;
-            p += 1;
-            break;
-        case 'c':
-            line += std::to_string((int)(int8_t)*p);
-            p += 1;
-            break;
-        case 'C':
-            line += std::to_string((int)*p);
-            p += 1;
-            break;
-        case 's': { int16_t v; memcpy(&v, p, 2); line += std::to_string(v); p += 2; } break;
-        case 'S': { uint16_t v; memcpy(&v, p, 2); line += std::to_string(v); p += 2; } break;
-        case 'i': { int32_t v; memcpy(&v, p, 4); line += std::to_string(v); p += 4; } break;
-        case 'I': { uint32_t v; memcpy(&v, p, 4); line += std::to_string(v); p += 4; } break;
-        case 'f': { float v; memcpy(&v, p, 4); char bf[64]; line[line.size() - 2] = 'f'; snprintf(bf, sizeof(bf), "%g", (double)v); line += bf; p += 4; } break;
-        case 'Z':
-        case 'H': {
-            const size_t n = strnlen((const char*)p, end - p);
-            line[line.size() - 2] = type;
-            line.append((const char*)p, n);
-            p += n + 1;
-            break;
-        }
-        case 'B': {
-            const char sub = (char)*p++;
-            int32_t count = 0;
-            if (p + 4 <= end) {
-                memcpy(&count, p, 4);
-            }
-            p += 4;
-            line[line.size() - 2] = 'B';
-            line += sub;
-            for (int32_t i = 0; i < count && p + 1 <= end; ++i) {
-                line += ',';
-                switch (sub) {
-                case 'c': line += std::to_string((int)(int8_t)*p); p += 1; break;
-                case 'C': line += std::to_string((int)*p); p += 1; break;
-                case 's': { int16_t v; memcpy(&v, p, 2); line += std::to_string(v); p += 2; } break;
-                case 'S': { uint16_t v; memcpy(&v, p, 2); line += std::to_string(v); p += 2; } break;
-                case 'i': { int32_t v; memcpy(&v, p, 4); line += std::to_string(v); p += 4; } break;
-                case 'I': { uint32_t v; memcpy(&v, p, 4); line += std::to_string(v); p += 4; } break;
-                case 'f': { float v; memcpy(&v, p, 4); char bf[64]; snprintf(bf, sizeof(bf), "%g", (double)v); line += bf; p += 4; } break;
-                default: return;
-                }
-            }
-            break;
-        }
-        default:
-            return;
-        }
-    }
-}
-}  // namespace
-
-/* Build one SAM-text sample from a structured BAM block.  This is used only by
-   CodecSelector's trial pass; the real block keeps its column representation. */
-int32_t buildBamQnameSample(const uint8_t* recordStream, size_t len,
-                            RoughIOBlock& sample, uint32_t maxRecords)
-{
-    if (recordStream == nullptr || maxRecords == 0) {
-        return 0;
-    }
-    uint8_t* out = sample.getBuffer();
-    const size_t cap = sample.getBufferSize();
-    size_t off = 0;
-    size_t outLen = 0;
-    uint32_t n = 0;
-    uint32_t maxLine = 0;
-    while (off + 4 <= len && n < maxRecords) {
-        int32_t recSize = 0;
-        memcpy(&recSize, recordStream + off, sizeof(recSize));
-        if (recSize <= 0 || off + 4 + (size_t)recSize > len) {
-            break;
-        }
-        const uint8_t* rec = recordStream + off + 4;
-        if (recSize < 33) {
-            off += 4 + (size_t)recSize;
-            continue;
-        }
-        const uint8_t lReadName = rec[8];
-        if (lReadName > 1 && (size_t)lReadName <= (size_t)recSize - 32) {
-            const size_t qn = (size_t)lReadName - 1;   /* strip the trailing NUL */
-            if (outLen + qn + 2 > cap) {
-                break;
-            }
-            memcpy(out + outLen, rec + 32, qn);
-            outLen += qn;
-            out[outLen++] = '\t';
-            sample.getNpos().push_back(outLen);
-            out[outLen++] = '\n';
-            if (qn + 1 > maxLine) {
-                maxLine = (uint32_t)qn + 1;
-            }
-            ++n;
-        }
-        off += 4 + (size_t)recSize;
-    }
-    sample.setDataLen((int64_t)outLen);
-    sample.setBlockType(SAM);
-    if (maxLine > 0) {
-        sample.setMaxLineLen(maxLine);
-    }
-    return (int32_t)outLen;
-}
-
-int32_t buildBamSamSample(const BamColumns& cols, RoughIOBlock& sample,
-                          uint32_t maxRecords)
-{
-    uint8_t* out = sample.getBuffer();
-    const size_t cap = sample.getBufferSize();
-    size_t outLen = 0;
-    uint32_t maxLine = 0;
-    size_t qOff = 0, sOff = 0, qQualOff = 0, cOff = 0, tagOff = 0;
-    const auto& allChr = SamInfo::getInstance().getAllChromosomeInfo();
-    std::string line;
-    const uint32_t limit = (maxRecords == 0) ? cols.nRecords
-                                             : std::min(cols.nRecords, maxRecords);
-    for (uint32_t r = 0; r < limit; ++r) {
-        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
-        const uint32_t nQ = cols.qnameLen[r];
-        const uint32_t nOps = cols.cigarLen[r];
-        const uint32_t nTags = cols.tagsLen[r];
-        line.clear();
-        line.reserve(64 + 2 * lSeq + nTags);
-        line.append((const char*)cols.qname.data() + qOff, nQ);
-        qOff += nQ;
-        line += '\t';
-        line += std::to_string(cols.flag[r]);
-        line += '\t';
-        if (cols.refId[r] >= 0 && (size_t)cols.refId[r] < allChr.size()) {
-            line += allChr[cols.refId[r]].name;
-        } else {
-            line += '*';
-        }
-        line += '\t';
-        line += (cols.pos[r] < 0) ? "0" : std::to_string(cols.pos[r] + 1);
-        line += '\t';
-        line += std::to_string(cols.mapq[r]);
-        line += '\t';
-        if (nOps == 0) {
-            line += '*';
-        } else {
-            for (uint32_t i = 0; i < nOps; ++i) {
-                cigarOpText(cols.cigar[cOff + i], line);
-            }
-        }
-        cOff += nOps;
-        line += '\t';
-        if (cols.nextRefId[r] < 0) {
-            line += '*';
-        } else if (cols.nextRefId[r] == cols.refId[r]) {
-            line += '=';
-        } else if ((size_t)cols.nextRefId[r] < allChr.size()) {
-            line += allChr[cols.nextRefId[r]].name;
-        } else {
-            line += '*';
-        }
-        line += '\t';
-        line += (cols.nextPos[r] < 0) ? "0" : std::to_string(cols.nextPos[r] + 1);
-        line += '\t';
-        line += std::to_string(cols.tlen[r]);
-        line += '\t';
-        if (lSeq > 0) {
-            line.append((const char*)cols.seq.data() + sOff, lSeq);
-        } else {
-            line += '*';
-        }
-        sOff += lSeq;
-        line += '\t';
-        if (lSeq > 0) {
-            line.append((const char*)cols.qual.data() + qQualOff, lSeq);
-        } else {
-            line += '*';
-        }
-        qQualOff += lSeq;
-        if (nTags > 0) {
-            renderBamTags(cols.tags.data() + tagOff, cols.tags.data() + tagOff + nTags, line);
-        }
-        tagOff += nTags;
-        if (outLen + line.size() + 1 > cap) {
-            break;
-        }
-        memcpy(out + outLen, line.data(), line.size());
-        sample.getNpos().push_back(outLen + line.size());
-        outLen += line.size();
-        out[outLen++] = '\n';
-        if (line.size() > maxLine) {
-            maxLine = (uint32_t)line.size();
-        }
-    }
-    sample.setDataLen((int64_t)outLen);
-    sample.setBlockType(SAM);
-    if (maxLine > 0) {
-        sample.setMaxLineLen(maxLine);
-    }
-    return (int32_t)outLen;
-}
-
-namespace {
 
 /* Decodes one structured BAM block in single-purpose steps.  The stream loop and
    each column family live in their own method; per-record state is shared here. */

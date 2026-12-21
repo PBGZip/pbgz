@@ -30,6 +30,7 @@
 #include "pbgz_types.h"
 #include "preprocess_info.h"
 #include "qual_selector.h"
+#include "sam_seq_payload.h"
 
 class RoughIOBlock;
 class Reference;
@@ -39,6 +40,24 @@ class Reference;
 struct LineSample {
     const uint8_t* data;
     uint32_t len;
+};
+
+/* One record of the SEQ reference trial: its SEQ range in the sample plus either
+   views into a SAM text block or values resolved directly from BAM columns. */
+struct SeqRefRecord {
+    uint32_t seqBeg = 0;
+    uint32_t seqEnd = 0;
+    LineSample flag;
+    LineSample rname;
+    LineSample pos;
+    LineSample cigar;
+    /* BAM records are resolved from the columns directly, skipping the field text. */
+    bool resolved = false;
+    uint16_t flagVal = 0;
+    uint64_t posVal = 0;
+    uint16_t chrId = 0;
+    uint32_t refConsumed = 0;
+    std::vector<CigarOp> ops;
 };
 
 /*
@@ -63,6 +82,15 @@ public:
     static int32_t analyze(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                            uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_ARCHIVE,
                            Reference* reference = nullptr);
+
+    /*
+     * BAM-specific preprocessing: analyze structured BamColumns directly (no temporary
+     * SAM-text sample). Candidates and defaults come from kBamFieldCoderConfig, which
+     * currently mirrors the SAM table but is maintained independently.
+     */
+    static int32_t analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
+                              uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_ARCHIVE,
+                              Reference* reference = nullptr);
 
     /*
      * Trial-compress one byte stream with every candidate coder and return the result.
@@ -92,6 +120,11 @@ public:
        clearly smaller. Safe to call on every SAM-text block; it stops after the first
        decisive sample. */
     static bool confirmQnameLayout(RoughIOBlock* block, PreprocessInfo& info);
+
+    /* Structured-BAM counterpart of confirmQnameLayout: extracts the QNAME field from
+       the raw record stream directly (the QNAME-only block is not a SAM record render)
+       and runs the same second-stage confirmation. */
+    static bool confirmBamQnameLayout(RoughIOBlock* block, PreprocessInfo& info);
 
     /* Reader-thread QUAL coder confirmation: samples the middle of later blocks,
        trials the incumbent QCM/QUAL coder against the other, and publishes an
@@ -127,17 +160,6 @@ private:
        the run's mode and level. QUAL uses QualSelector's dedicated record-level path. */
     static int32_t analyzeFastq(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                                 uint8_t compressLevel, uint8_t mode);
-
-    /* One record of the SEQ reference trial: its SEQ range in the sample plus views of
-       FLAG/RNAME/POS/CIGAR into the block. */
-    struct SeqRefRecord {
-        uint32_t seqBeg = 0;
-        uint32_t seqEnd = 0;
-        LineSample flag;
-        LineSample rname;
-        LineSample pos;
-        LineSample cigar;
-    };
 
     /* Build the SEQ match payload, apply the same RLE split as the block pass, and trial
        the candidates; on success fills info.fields[SAM_SEQ] and pins

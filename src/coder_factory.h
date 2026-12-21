@@ -198,6 +198,12 @@ public:
                                                      CoderType archiveCoder, bool lineMode,
                                                      uint8_t compressLevel);
 
+    /* BAM twin of fieldCoderForMode()/makeProfileEncoder(), reading kBamFieldCoderConfig. */
+    static CoderType bamFieldCoderForMode(uint32_t fieldIdx, uint8_t mode, CoderType archiveCoder);
+    static std::shared_ptr<coder> makeBamProfileEncoder(uint32_t fieldIdx, uint8_t mode, coder_io* io,
+                                                        CoderType archiveCoder, bool lineMode,
+                                                        uint8_t compressLevel);
+
     /*
      * Decompression side: create a decoder by the magic recorded in the bitstream. Returns null
      * rather than a fallback on an unknown magic (the file is newer or corrupt); the caller must

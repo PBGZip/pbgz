@@ -32,6 +32,7 @@
 #include "io_block.h"
 #include "block_wrapper.h"
 #include "bam_columns.h"
+#include "bam_field_format.h"
 #include "log/logger.h"
 #include "safe_line_reader.h"
 #include "reference.h"
@@ -237,6 +238,19 @@ bool fieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
     return false;
 }
 
+/* BAM twin of fieldNeedsLineSample, read from kBamFieldCoderConfig. */
+bool bamFieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
+{
+    const std::vector<CoderType>& candidates = bamFieldCandidates(fieldIdx, mode);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const CoderDescriptor* d = CoderFactory::descriptor(candidates[i]);
+        if (d != nullptr && d->trialLineBased) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int CodecSelector::pickBwtLevel(uint32_t sampleLen)
@@ -412,14 +426,79 @@ FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len
     return selectCoder(data, len, lines, candidates);
 }
 
+static int bwtLevelForSample(uint32_t sampleLen)
+{
+    for (int lv = 1; lv <= 9; ++lv) {
+        if (BWT_LEVEL_SIZE[lv] >= sampleLen) {
+            return lv;
+        }
+    }
+    return 9;
+}
+
+/* Trial bwt_cm and coder_arith on a rebuilt POS delta-varint stream. */
+static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& varint)
+{
+    FieldCodecSelection sel;
+    sel.sampleLen = (uint32_t)varint.size();
+    if (varint.size() < MIN_POS_DELTA_SAMPLE) {
+        sel.status = FieldStatus::SKIPPED;
+        return sel;
+    }
+    sel.decidedLen = (uint32_t)varint.size();
+    sel.rounds = 1;
+
+    uint32_t bwtLen = 0, bwtUs = 0, arithLen = 0, arithUs = 0, outLen = 0, outUs = 0;
+    bool okBwt = trialEncode<coder_bwt_cm>(varint.data(), (uint32_t)varint.size(),
+                                           bwtLevelForSample((uint32_t)varint.size()), outLen, outUs);
+    if (okBwt) {
+        bwtLen = outLen;
+        bwtUs = outUs;
+    }
+    bool okArith = trialEncode<coder_arith>(varint.data(), (uint32_t)varint.size(), 0, outLen, outUs);
+    if (okArith) {
+        arithLen = outLen;
+        arithUs = outUs;
+    }
+
+    if (!okBwt && !okArith) {
+        sel.status = FieldStatus::FAILED;
+        return sel;
+    }
+
+    sel.selectedCoder = CoderType::BWT_CM;
+    sel.bestCompLen = bwtLen;
+    if (okArith && arithLen < bwtLen) {
+        sel.selectedCoder = CoderType::ARITH;
+        sel.bestCompLen = arithLen;
+    }
+    sel.status = FieldStatus::SELECTED;
+    sel.addTrial(CoderType::BWT_CM, bwtLen, bwtUs);
+    sel.addTrial(CoderType::ARITH, arithLen, arithUs);
+    return sel;
+}
+
+/* Append one unsigned LEB128 varint to the POS stream and its byte histogram. */
+static void appendPosVarint(std::vector<uint8_t>& varint, std::vector<uint64_t>* varintCounts,
+                            int64_t delta)
+{
+    uint64_t u = (uint64_t)delta;
+    do {
+        uint8_t b = (uint8_t)(u & 0x7f);
+        u >>= 7;
+        if (u) b |= 0x80;
+        varint.push_back(b);
+        if (varintCounts != nullptr)
+            (*varintCounts)[b]++;
+    } while (u);
+}
+
 /* Rebuild the LEB128 delta-varint stream that compressPosFieldDelta feeds the POS coder
    (baseline reset on RNAME change), then trial bwt_cm and coder_arith on it. */
 FieldCodecSelection CodecSelector::selectPosDeltaCoder(const std::vector<LineSample>& posLines,
                                                        const std::vector<LineSample>& chrLines,
                                                        std::vector<uint64_t>* varintCounts)
 {
-    FieldCodecSelection sel;
-
     if (varintCounts != nullptr) {
         varintCounts->assign(256, 0);
     }
@@ -457,53 +536,10 @@ FieldCodecSelection CodecSelector::selectPosDeltaCoder(const std::vector<LineSam
             delta = pos - prevPos;
             prevPos = pos;
         }
-        uint64_t u = (uint64_t)delta;
-        do {
-            uint8_t b = (uint8_t)(u & 0x7f);
-            u >>= 7;
-            if (u) b |= 0x80;
-            varint.push_back(b);
-            if (varintCounts != nullptr)
-                (*varintCounts)[b]++;
-        } while (u);
+        appendPosVarint(varint, varintCounts, delta);
     }
 
-    sel.sampleLen = (uint32_t)varint.size();
-    if (varint.size() < MIN_POS_DELTA_SAMPLE) {
-        sel.status = FieldStatus::SKIPPED;
-        return sel;
-    }
-    sel.decidedLen = (uint32_t)varint.size();
-    sel.rounds = 1;
-
-    uint32_t bwtLen = 0, bwtUs = 0, arithLen = 0, arithUs = 0, outLen = 0, outUs = 0;
-    bool okBwt = trialEncode<coder_bwt_cm>(varint.data(), (uint32_t)varint.size(),
-                                           pickBwtLevel((uint32_t)varint.size()), outLen, outUs);
-    if (okBwt) {
-        bwtLen = outLen;
-        bwtUs = outUs;
-    }
-    bool okArith = trialEncode<coder_arith>(varint.data(), (uint32_t)varint.size(), 0, outLen, outUs);
-    if (okArith) {
-        arithLen = outLen;
-        arithUs = outUs;
-    }
-
-    if (!okBwt && !okArith) {
-        sel.status = FieldStatus::FAILED;
-        return sel;
-    }
-
-    sel.selectedCoder = CoderType::BWT_CM;
-    sel.bestCompLen = bwtLen;
-    if (okArith && arithLen < bwtLen) {
-        sel.selectedCoder = CoderType::ARITH;
-        sel.bestCompLen = arithLen;
-    }
-    sel.status = FieldStatus::SELECTED;
-    sel.addTrial(CoderType::BWT_CM, bwtLen, bwtUs);
-    sel.addTrial(CoderType::ARITH, arithLen, arithUs);
-    return sel;
+    return finishPosDeltaSelection(varint);
 }
 
 namespace {
@@ -1104,6 +1140,25 @@ static std::vector<CoderType> eligibleCandidates(uint32_t fieldIdx, uint8_t mode
     return candidates;
 }
 
+/* BAM candidate list intersected with the registry's profile/level gate. */
+static std::vector<CoderType> eligibleBamCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
+{
+    std::vector<CoderType> configured = bamFieldCandidates(fieldIdx, mode);
+    const std::vector<CoderType> extra = bamFieldExtremeCandidates(fieldIdx, mode, level);
+    configured.insert(configured.end(), extra.begin(), extra.end());
+    std::vector<CoderType> candidates;
+    for (size_t c = 0; c < configured.size(); ++c) {
+        const CoderType type = configured[c];
+        const CoderDescriptor* desc = CoderFactory::descriptor(type);
+        if (desc == nullptr || !desc->trialCandidate || !CoderFactory::canMake(type) ||
+            !CoderFactory::eligible(type, mode, level)) {
+            continue;
+        }
+        candidates.push_back(type);
+    }
+    return candidates;
+}
+
 /* The same intersection for a FASTQ field, read off kFastqFieldCoderConfig. */
 static std::vector<CoderType> eligibleFastqCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
 {
@@ -1276,14 +1331,17 @@ uint32_t CodecSelector::extractSeqReferenceSamples(RoughIOBlock* block,
 
 /* Compressed size of one form of a class's N positions (0 if uncodable); only the size
    is wanted, so the bytes go to a scratch buffer. */
-static uint32_t nposFormSize(const uint8_t* data, uint32_t len, uint8_t level, uint8_t mode)
+static uint32_t nposFormSize(const uint8_t* data, uint32_t len, uint8_t level, uint8_t mode,
+                             bool useBamConfig = false)
 {
     if (len == 0) {
         return 0;
     }
     std::vector<uint8_t> scratch((size_t)len * 2 + 65536);
     coder_io trialIo(scratch.data(), (int32_t)scratch.size());
-    const CoderType type = CoderFactory::fieldCoderForMode(SAM_SEQ, mode, CoderType::BWT_CM);
+    const CoderType type = useBamConfig
+                               ? CoderFactory::bamFieldCoderForMode(SAM_SEQ, mode, CoderType::BWT_CM)
+                               : CoderFactory::fieldCoderForMode(SAM_SEQ, mode, CoderType::BWT_CM);
     CoderFactory::applyLevel(&trialIo, type, level);
     std::shared_ptr<coder> trialCoder = CoderFactory::makeEncoder(type, &trialIo);
     trialCoder->encode_line(data, len);
@@ -1293,17 +1351,21 @@ static uint32_t nposFormSize(const uint8_t* data, uint32_t len, uint8_t level, u
 
 /* Best of the three N-position forms (0 absolute, 1 deltas, 2 runs); ties keep the
    earlier form. `exc` must have keepForms set. */
-static int32_t pickSeqExcForm(SeqExceptionClass& exc, uint8_t level, uint8_t mode)
+static int32_t pickSeqExcForm(SeqExceptionClass& exc, uint8_t level, uint8_t mode,
+                              bool useBamConfig = false)
 {
     exc.closeRun();   /* close the open run so it is measurable */
 
     const uint32_t absSize = nposFormSize((const uint8_t*)exc.abs.data(),
-                                          (uint32_t)(exc.abs.size() * sizeof(uint32_t)), level, mode);
-    const uint32_t varSize = nposFormSize(exc.varint.data(), (uint32_t)exc.varint.size(), level, mode);
+                                          (uint32_t)(exc.abs.size() * sizeof(uint32_t)), level, mode,
+                                          useBamConfig);
+    const uint32_t varSize = nposFormSize(exc.varint.data(), (uint32_t)exc.varint.size(), level, mode,
+                                          useBamConfig);
     std::vector<uint8_t> runBuf;
     runBuf.reserve((exc.runGaps.size() << 1) + 16);
     buildRunForm(exc, runBuf);
-    const uint32_t runSize = nposFormSize(runBuf.data(), (uint32_t)runBuf.size(), level, mode);
+    const uint32_t runSize = nposFormSize(runBuf.data(), (uint32_t)runBuf.size(), level, mode,
+                                          useBamConfig);
 
     int32_t best = 0;
     uint32_t bestSize = absSize;
@@ -1317,25 +1379,14 @@ static int32_t pickSeqExcForm(SeqExceptionClass& exc, uint8_t level, uint8_t mod
     return best;
 }
 
-bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
-                                            uint8_t mode, PreprocessInfo& info)
+/* Shared verdict side of the SEQ reference trial: build the payload, choose the match
+   coder and split layout, and pick the N-position form. */
+static bool runSeqRefTrial(std::vector<SeqRefRecord>& records,
+                           const std::vector<uint8_t>& seq,
+                           const std::vector<uint32_t>& nPositions,
+                           Reference* reference, uint8_t level, uint8_t mode,
+                           PreprocessInfo& info, bool useBamConfig)
 {
-    if (block == nullptr || reference == nullptr) {
-        return false;
-    }
-
-    /* The @SQ lines RNAME resolves against; the reader thread usually already registered
-       them, and re-parsing is a no-op. */
-    SamUtil::prefetchHeaderChromosomes(block->getBuffer(), block->getDataLen(), block->getNpos());
-
-    std::vector<SeqRefRecord> records;
-    std::vector<uint8_t> seq;
-    std::vector<uint32_t> nPositions;
-    extractSeqReferenceSamples(block, records, seq, nPositions, kSeqRefSampleBytes);
-    if (seq.empty()) {
-        return false;
-    }
-
     std::vector<uint8_t> match;
     match.reserve(seq.size());
     /* The split layout's two halves, built alongside so the layout can be trialled. */
@@ -1346,20 +1397,35 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
     uint32_t maxSeqLen = 0;
     std::vector<uint8_t> ref2bit;
     std::vector<uint8_t> coded;
-    std::vector<CigarOp> ops;
+    std::vector<CigarOp> opsLocal;
     uint32_t refCoded = 0;
     for (size_t r = 0; r < records.size(); ++r) {
-        const SeqRefRecord& rec = records[r];
+        SeqRefRecord& rec = records[r];
         const uint32_t seqLength = rec.seqEnd - rec.seqBeg;
         if (seqLength == 0) {
             continue;
         }
         const uint8_t* seqStart = seq.data() + rec.seqBeg;
 
-        const uint16_t flag = (uint16_t)parseDecimalField(rec.flag);
-        const uint64_t startPos = parseDecimalField(rec.pos);
-        const uint16_t chrId = chrIndexOf(rec.rname);
-        const uint32_t refConsumed = parseCigarOps(rec.cigar.data, rec.cigar.len, ops);
+        uint16_t flag = 0;
+        uint64_t startPos = 0;
+        uint16_t chrId = 0;
+        uint32_t refConsumed = 0;
+        const std::vector<CigarOp>* opsPtr = &opsLocal;
+        if (rec.resolved) {
+            flag = rec.flagVal;
+            startPos = rec.posVal;
+            chrId = rec.chrId;
+            refConsumed = rec.refConsumed;
+            opsPtr = &rec.ops;
+        } else {
+            flag = (uint16_t)parseDecimalField(rec.flag);
+            startPos = parseDecimalField(rec.pos);
+            chrId = chrIndexOf(rec.rname);
+            opsLocal.clear();
+            refConsumed = parseCigarOps(rec.cigar.data, rec.cigar.len, opsLocal);
+        }
+        const std::vector<CigarOp>& ops = *opsPtr;
 
         /* Same payload branch as the block pass (buildSeqRecordPayload); N positions
            were counted over the whole sample. */
@@ -1472,7 +1538,7 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
         for (size_t i = 0; i < nPositions.size(); ++i) {
             exc.add(nPositions[i]);
         }
-        info.setNposForm(pickSeqExcForm(exc, level, mode));
+        info.setNposForm(pickSeqExcForm(exc, level, mode, useBamConfig));
     }
 
     LOG_DEBUG("SEQ payload: %u of %u records reference-coded, payload %u -> %s (match %u), "
@@ -1481,6 +1547,119 @@ bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* refe
               coderTypeToMagic(verdict.selectedCoder), (uint32_t)match.size(),
               info.nposForm.load(std::memory_order_relaxed));
     return true;
+}
+
+
+bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
+                                            uint8_t mode, PreprocessInfo& info)
+{
+    if (block == nullptr || reference == nullptr) {
+        return false;
+    }
+
+    /* The @SQ lines RNAME resolves against; the reader thread usually already registered
+       them, and re-parsing is a no-op. */
+    SamUtil::prefetchHeaderChromosomes(block->getBuffer(), block->getDataLen(), block->getNpos());
+
+    std::vector<SeqRefRecord> records;
+    std::vector<uint8_t> seq;
+    std::vector<uint32_t> nPositions;
+    extractSeqReferenceSamples(block, records, seq, nPositions, kSeqRefSampleBytes);
+    if (seq.empty()) {
+        return false;
+    }
+    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, false);
+}
+
+/* BAM counterpart of selectSeqReferenceCoder: build the same 2 MB SEQ sample straight
+   from the structured columns.  Rendered SAM fields are resolved numerically (FLAG, POS,
+   chromosome id) and the CIGAR is parsed through the same text form the old sample used,
+   so the coder/layout verdicts stay byte-identical. */
+static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t includedRecords,
+                                       Reference* reference, uint8_t level, uint8_t mode,
+                                       PreprocessInfo& info)
+{
+    if (reference == nullptr) {
+        return false;
+    }
+    const auto& allChr = SamInfo::getInstance().getAllChromosomeInfo();
+    std::vector<SeqRefRecord> records;
+    std::vector<uint8_t> seq;
+    std::vector<uint32_t> nPositions;
+    seq.reserve(kSeqRefSampleBytes);
+    size_t qOff = 0, sOff = 0, cOff = 0;
+    std::string cigarText;
+    std::vector<CigarOp> parsedOps;
+
+    for (uint32_t r = 0; r < includedRecords; ++r) {
+        if (seq.size() >= kSeqRefSampleBytes) {
+            break;
+        }
+        const uint32_t nQ = cols.qnameLen[r];
+        const bool headerLine = (nQ > 0 && cols.qname[qOff] == (uint8_t)'@');
+        qOff += nQ;
+        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
+        const uint32_t nOps = cols.cigarLen[r];
+        if (headerLine) {
+            sOff += lSeq;
+            cOff += nOps;
+            continue;
+        }
+
+        /* Rendered SEQ field is '*' when lSeq == 0, otherwise the lSeq bases. */
+        const uint32_t avail = (lSeq > 0) ? lSeq : 1u;
+        const size_t left = (size_t)kSeqRefSampleBytes - seq.size();
+        const uint32_t take = (avail < left) ? avail : (uint32_t)left;
+
+        SeqRefRecord rec;
+        rec.seqBeg = (uint32_t)seq.size();
+        rec.seqEnd = (uint32_t)(seq.size() + take);
+        for (uint32_t i = 0; i < take; ++i) {
+            const uint8_t ch = (lSeq > 0) ? cols.seq[sOff + i] : (uint8_t)'*';
+            if (ch == 'N') {
+                nPositions.push_back(rec.seqBeg + i);
+            }
+            seq.push_back(ch);
+        }
+
+        rec.resolved = true;
+        rec.flagVal = cols.flag[r];
+        rec.posVal = (cols.pos[r] < 0) ? 0 : ((uint64_t)cols.pos[r] + 1);
+
+        std::string rname;
+        if (cols.refId[r] >= 0 && (size_t)cols.refId[r] < allChr.size()) {
+            rname = allChr[cols.refId[r]].name;
+        } else {
+            rname = "*";
+        }
+        if (rname.empty() || (rname.size() == 1 && (rname[0] == '*' || rname[0] == '='))) {
+            rec.chrId = SEQ_CHR_ID_NONE;
+        } else {
+            const uint16_t idx = SamInfo::getInstance().getChrNameIndex(rname);
+            rec.chrId = (idx != 65535) ? idx : SEQ_CHR_ID_NONE;
+        }
+
+        cigarText.clear();
+        if (nOps == 0) {
+            cigarText.push_back('*');
+        } else {
+            for (uint32_t i = 0; i < nOps; ++i) {
+                bamfmt::cigarOpText(cols.cigar[cOff + i], cigarText);
+            }
+        }
+        parsedOps.clear();
+        rec.refConsumed = parseCigarOps((const uint8_t*)cigarText.data(),
+                                        (uint32_t)cigarText.size(), parsedOps);
+        rec.ops = parsedOps;
+        records.push_back(std::move(rec));
+
+        sOff += lSeq;
+        cOff += nOps;
+    }
+    if (seq.empty()) {
+        return false;
+    }
+    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, true);
 }
 
 /* Collect the QNAME column and its tab positions from a SAM-text block. Returns false
@@ -1527,30 +1706,24 @@ static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
     return analyzeQnameColumn(buffer, npos, fieldTabs, (int64_t)headEndLine, analysis);
 }
 
-bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
+/* Shared QNAME layout trial body: run affix/qname/dedup encoders on one QNAME column
+   and publish the winning layout plus the second-stage confirmation seed. */
+static bool selectQnameLayoutFromColumn(const uint8_t* buffer, const std::vector<size_t>& npos,
+                                        const IdSplitAnalysis& analysis,
+                                        const std::vector<LineTabs>& fieldTabs,
+                                        size_t headEndLine, size_t scratchSize,
+                                        BlockType scratchType, uint32_t initialBlockId,
+                                        PreprocessInfo& info)
 {
-    if (block == nullptr || block->getBuffer() == nullptr) {
-        return false;
-    }
-    const uint8_t* buffer = block->getBuffer();
-    const std::vector<size_t>& npos = block->getNpos();
-    IdSplitAnalysis analysis;
-    std::vector<LineTabs> fieldTabs;
-    size_t headEndLine = 0;
-    if (!collectQnameColumn(block, analysis, fieldTabs, headEndLine)) {
-        return false;
-    }
-
     /* Run the candidate encoders as the block pass does, into throwaway scratch blocks.
        The three layouts only read the shared QnameColumnInput/analysis, so run them in
        parallel; each keeps its own scratch buffer/sink/meta. */
-    const size_t scratchSize = block->getBufferSize();
     RoughIOBlock scratchAffix(scratchSize);
     RoughIOBlock scratchQname(scratchSize);
     RoughIOBlock scratchDedup(scratchSize);
-    scratchAffix.setBlockType(block->getBlockType());
-    scratchQname.setBlockType(block->getBlockType());
-    scratchDedup.setBlockType(block->getBlockType());
+    scratchAffix.setBlockType(scratchType);
+    scratchQname.setBlockType(scratchType);
+    scratchDedup.setBlockType(scratchType);
     coder_err_sink sinkAffix, sinkQname, sinkDedup;
 
     QnameColumnInput in;
@@ -1646,7 +1819,7 @@ bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
     info.qnameTrialBytes = srcAffix;
     info.qnameTrialLines = trialLines;
     info.qnameConfirmBlocks = 0;
-    info.qnameInitialBlockId = (uint32_t)block->getBlockId();
+    info.qnameInitialBlockId = initialBlockId;
     info.qnameConfirmed = (lenAffix < 0 || lenQname < 0 || lenDedup < 0 ||
                            trialLines >= QNAME_TRIAL_LINES);
 
@@ -1654,6 +1827,84 @@ bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
               lenAffix, lenQname, lenDedup, QNAME_TRIAL_LINES, (unsigned)fieldTabs.size(),
               layout == 1 ? "affix" : (layout == 2 ? "dedup" : "qname"));
     return true;
+}
+
+
+bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
+{
+    if (block == nullptr || block->getBuffer() == nullptr) {
+        return false;
+    }
+    IdSplitAnalysis analysis;
+    std::vector<LineTabs> fieldTabs;
+    size_t headEndLine = 0;
+    if (!collectQnameColumn(block, analysis, fieldTabs, headEndLine)) {
+        return false;
+    }
+    return selectQnameLayoutFromColumn(block->getBuffer(), block->getNpos(), analysis, fieldTabs,
+                                       headEndLine, block->getBufferSize(), block->getBlockType(),
+                                       (uint32_t)block->getBlockId(), info);
+}
+
+/* BAM counterpart of selectQnameLayout: build a QNAME-only line buffer (name + '\t' +
+   newline per record), analyze it with the same split layout code, and try the three
+   layouts.  The old rendered sample exposed a block id of -1 to this trial; keep that
+   so the reader-side confirmation runs on the same blocks as before. */
+static bool selectBamQnameLayout(const BamColumns& cols, uint32_t includedRecords,
+                                 PreprocessInfo& info)
+{
+    if (includedRecords == 0) {
+        return false;
+    }
+    std::vector<uint8_t> qbuf;
+    qbuf.reserve((size_t)includedRecords * 48);
+    std::vector<size_t> npos;
+    npos.reserve(includedRecords);
+    size_t qOff = 0;
+    for (uint32_t r = 0; r < includedRecords; ++r) {
+        const uint32_t nQ = cols.qnameLen[r];
+        qbuf.insert(qbuf.end(), cols.qname.begin() + qOff, cols.qname.begin() + qOff + nQ);
+        qOff += nQ;
+        qbuf.push_back('\t');
+        npos.push_back(qbuf.size());
+        qbuf.push_back('\n');
+    }
+
+    IdSplitAnalysis analysis;
+    std::vector<LineTabs> fieldTabs;
+    size_t headEndLine = 0;
+    while (headEndLine < npos.size()) {
+        const size_t lineStart = (headEndLine == 0) ? 0 : npos[headEndLine - 1] + 1;
+        if (lineStart >= npos[headEndLine] || qbuf[lineStart] != '@') {
+            break;
+        }
+        ++headEndLine;
+    }
+    for (size_t lineIdx = headEndLine; lineIdx < npos.size(); ++lineIdx) {
+        const size_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
+        const size_t lineEnd = npos[lineIdx];
+        if (lineStart >= lineEnd || qbuf[lineStart] == '@') {
+            fieldTabs.emplace_back();
+            continue;
+        }
+        LineTabs tabs;
+        for (size_t i = lineStart; i < lineEnd; ++i) {
+            if (qbuf[i] == '\t') {
+                tabs.push_back((int64_t)(i - lineStart));
+            }
+        }
+        if (tabs.empty()) {
+            return false;
+        }
+        fieldTabs.push_back(std::move(tabs));
+    }
+    if (!analyzeQnameColumn(qbuf.data(), npos, fieldTabs, (int64_t)headEndLine, analysis)) {
+        return false;
+    }
+    const size_t scratchSize = std::max<size_t>((size_t)2 << 20,
+                                                qbuf.size() * 2 + (1u << 20));
+    return selectQnameLayoutFromColumn(qbuf.data(), npos, analysis, fieldTabs, headEndLine,
+                                       scratchSize, SAM, UINT32_MAX, info);
 }
 
 /* Reader-thread second stage: try both layouts on a few lines from later blocks and
@@ -1749,6 +2000,75 @@ bool CodecSelector::confirmQnameLayout(RoughIOBlock* block, PreprocessInfo& info
              (long long)info.qnameDedupSize, kLayoutNames[shown]);
     info.qnameConfirmed = true;
     return true;
+}
+
+/* Structured-BAM QNAME confirmation: extract QNAME-only lines straight from the raw
+   record stream (the same QNAME-only sample the old reader-side helper built; no full
+   SAM record render), then run the regular second-stage layout confirmation. */
+bool CodecSelector::confirmBamQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
+{
+    if (block == nullptr || info.qnameConfirmed) {
+        return false;
+    }
+    const BamColumns* cols = block->getBamColumns().get();
+    const size_t off = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+    const size_t len = (size_t)block->getDataLen();
+    if (off > len) {
+        return false;
+    }
+    const uint8_t* recordStream = block->getBuffer() + off;
+    const size_t streamLen = len - off;
+    if (recordStream == nullptr || streamLen == 0) {
+        return false;
+    }
+
+    RoughIOBlock qnameSample((size_t)16 << 20);
+    uint8_t* out = qnameSample.getBuffer();
+    const size_t cap = qnameSample.getBufferSize();
+    size_t pos = 0;
+    size_t outLen = 0;
+    uint32_t n = 0;
+    uint32_t maxLine = 0;
+    const uint32_t maxRecords = 20000;
+    while (pos + 4 <= streamLen && n < maxRecords) {
+        int32_t recSize = 0;
+        memcpy(&recSize, recordStream + pos, sizeof(recSize));
+        if (recSize <= 0 || pos + 4 + (size_t)recSize > streamLen) {
+            break;
+        }
+        const uint8_t* rec = recordStream + pos + 4;
+        if (recSize < 33) {
+            pos += 4 + (size_t)recSize;
+            continue;
+        }
+        const uint8_t lReadName = rec[8];
+        if (lReadName > 1 && (size_t)lReadName <= (size_t)recSize - 32) {
+            const size_t qn = (size_t)lReadName - 1;   /* strip the trailing NUL */
+            if (outLen + qn + 2 > cap) {
+                break;
+            }
+            memcpy(out + outLen, rec + 32, qn);
+            outLen += qn;
+            out[outLen++] = '\t';
+            qnameSample.getNpos().push_back(outLen);
+            out[outLen++] = '\n';
+            if (qn + 1 > maxLine) {
+                maxLine = (uint32_t)qn + 1;
+            }
+            ++n;
+        }
+        pos += 4 + (size_t)recSize;
+    }
+    if (outLen == 0) {
+        return false;
+    }
+    qnameSample.setDataLen((int64_t)outLen);
+    qnameSample.setBlockType(SAM);
+    if (maxLine > 0) {
+        qnameSample.setMaxLineLen(maxLine);
+    }
+    qnameSample.setBlockId(block->getBlockId());
+    return confirmQnameLayout(&qnameSample, info);
 }
 
 /* Reader-thread QUAL confirmation. The first-block trial can settle on a coder that is
@@ -1864,6 +2184,370 @@ bool CodecSelector::confirmQualCoder(RoughIOBlock* block, PreprocessInfo& info,
     }
     return false;
 }
+
+
+namespace {
+
+/* One BAM record rendered as its SAM field texts, used only to build per-field trial
+   samples.  This is deliberately not one concatenated SAM record line: each field keeps
+   its own bytes and the line length is computed for the sampling cutoff. */
+struct BamFormattedRecord {
+    std::string field[SAM_FIELD_COUNT_SELECT];
+    std::string tags;       /* renderBamTags output: "\tTAG:TYPE:VALUE"... */
+    bool hasOption = false; /* true when at least one tag token was rendered */
+
+    void clear()
+    {
+        for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+            field[f].clear();
+        }
+        tags.clear();
+        hasOption = false;
+    }
+};
+
+/* Sequential formatter over BamColumns; the cursor advances with the record index, just
+   like the old rendered-sample offsets did. */
+class BamFieldFormatter {
+public:
+    explicit BamFieldFormatter(const BamColumns& cols)
+        : cols_(cols), allChr_(SamInfo::getInstance().getAllChromosomeInfo()) {}
+
+    void format(uint32_t r, BamFormattedRecord& out)
+    {
+        out.clear();
+        const uint32_t lSeq = (uint32_t)cols_.lSeq[r];
+        const uint32_t nQ = cols_.qnameLen[r];
+        const uint32_t nOps = cols_.cigarLen[r];
+        const uint32_t nTags = cols_.tagsLen[r];
+
+        out.field[SAM_QNAME].assign((const char*)cols_.qname.data() + qOff_, nQ);
+        qOff_ += nQ;
+        out.field[SAM_FLAG] = std::to_string(cols_.flag[r]);
+        if (cols_.refId[r] >= 0 && (size_t)cols_.refId[r] < allChr_.size()) {
+            out.field[SAM_RNAME] = allChr_[cols_.refId[r]].name;
+        } else {
+            out.field[SAM_RNAME] = "*";
+        }
+        out.field[SAM_POS] = (cols_.pos[r] < 0) ? "0" : std::to_string(cols_.pos[r] + 1);
+        out.field[SAM_MAPQ] = std::to_string(cols_.mapq[r]);
+        if (nOps == 0) {
+            out.field[SAM_CIGAR] = "*";
+        } else {
+            for (uint32_t i = 0; i < nOps; ++i) {
+                bamfmt::cigarOpText(cols_.cigar[cOff_ + i], out.field[SAM_CIGAR]);
+            }
+        }
+        cOff_ += nOps;
+        if (cols_.nextRefId[r] < 0) {
+            out.field[SAM_RNEXT] = "*";
+        } else if (cols_.nextRefId[r] == cols_.refId[r]) {
+            out.field[SAM_RNEXT] = "=";
+        } else if ((size_t)cols_.nextRefId[r] < allChr_.size()) {
+            out.field[SAM_RNEXT] = allChr_[cols_.nextRefId[r]].name;
+        } else {
+            out.field[SAM_RNEXT] = "*";
+        }
+        out.field[SAM_PNEXT] = (cols_.nextPos[r] < 0) ? "0" : std::to_string(cols_.nextPos[r] + 1);
+        out.field[SAM_TLEN] = std::to_string(cols_.tlen[r]);
+        if (lSeq > 0) {
+            out.field[SAM_SEQ].assign((const char*)cols_.seq.data() + sOff_, lSeq);
+        } else {
+            out.field[SAM_SEQ] = "*";
+        }
+        sOff_ += lSeq;
+        if (lSeq > 0) {
+            out.field[SAM_QUAL].assign((const char*)cols_.qual.data() + qQualOff_, lSeq);
+        } else {
+            out.field[SAM_QUAL] = "*";
+        }
+        qQualOff_ += lSeq;
+        if (nTags > 0) {
+            bamfmt::renderTags(cols_.tags.data() + tagOff_,
+                               cols_.tags.data() + tagOff_ + nTags, out.tags);
+            out.hasOption = !out.tags.empty();
+        }
+        tagOff_ += nTags;
+    }
+
+    uint32_t lineSize(const BamFormattedRecord& rec) const
+    {
+        size_t n = SAM_FIELD_COUNT - 1;   /* tab separators between the 11 mandatory fields */
+        for (uint32_t f = 0; f < SAM_FIELD_COUNT; ++f) {
+            n += rec.field[f].size();
+        }
+        n += rec.tags.size();
+        return (uint32_t)n;
+    }
+
+private:
+    const BamColumns& cols_;
+    const std::vector<ChromosomeInfo>& allChr_;
+    size_t qOff_ = 0, sOff_ = 0, qQualOff_ = 0, cOff_ = 0, tagOff_ = 0;
+};
+
+struct BamSampleInfo {
+    uint32_t records = 0;
+    uint64_t renderedLen = 0;   /* bytes with one '\n' per record, as the old sample block had */
+    std::vector<uint32_t> lineLens;   /* rendered line length excluding '\n' */
+};
+
+/* Reproduce the old BAM-to-SAM sample's cap cutoff and per-line lengths without
+   building the SAM text.  RoughIOBlock doubles its constructor argument, so the old sample's
+   buffer size was 2 * max(64 MB, rawBlockLen * 2 + 1 MB). */
+static BamSampleInfo computeBamSampleInfo(const BamColumns& cols, uint64_t rawBlockDataLen)
+{
+    BamSampleInfo sample;
+    const size_t argCap = std::max<size_t>((size_t)64 << 20,
+                                           (size_t)rawBlockDataLen * 2 + (1u << 20));
+    const size_t cap = argCap * 2;
+    BamFieldFormatter fmt(cols);
+    BamFormattedRecord rec;
+    size_t outLen = 0;
+    for (uint32_t r = 0; r < cols.nRecords; ++r) {
+        fmt.format(r, rec);
+        const size_t lineSize = fmt.lineSize(rec);
+        if (outLen + lineSize + 1 > cap) {
+            break;
+        }
+        sample.lineLens.push_back((uint32_t)lineSize);
+        outLen += lineSize + 1;
+        ++sample.records;
+    }
+    sample.renderedLen = outLen;
+    return sample;
+}
+
+struct BamFieldSamples {
+    std::vector<std::string> fieldBufs;
+    std::vector<std::string> lineBufs;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> lineRanges;
+    std::vector<std::vector<LineSample>> fieldLines;
+};
+
+/* Direct BAM twin of extractSamFieldSamples: build the same per-field byte streams and
+   line views from the columns, honoring the same 4 MB scanned-byte cutoff. */
+static uint32_t extractBamFieldSamples(const BamColumns& cols, const BamSampleInfo& sample,
+                                       uint8_t mode, uint32_t sampleBudget,
+                                       BamFieldSamples& out)
+{
+    out.fieldBufs.assign(SAM_FIELD_COUNT_SELECT, std::string());
+    out.lineBufs.assign(SAM_FIELD_COUNT_SELECT, std::string());
+    out.lineRanges.assign(SAM_FIELD_COUNT_SELECT,
+                          std::vector<std::pair<uint32_t, uint32_t>>());
+    out.fieldLines.assign(SAM_FIELD_COUNT_SELECT, std::vector<LineSample>());
+
+    bool needLine[SAM_FIELD_COUNT_SELECT];
+    for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+        needLine[f] = bamFieldNeedsLineSample(f, mode) ||
+                      f == (uint32_t)SAM_POS || f == (uint32_t)SAM_RNAME;
+    }
+
+    BamFieldFormatter fmt(cols);
+    BamFormattedRecord rec;
+    uint32_t scanned = 0;
+    for (uint32_t r = 0; r < sample.records; ++r) {
+        fmt.format(r, rec);
+        const uint32_t lineLen = sample.lineLens[r];
+        scanned += lineLen + 1;
+        if (scanned >= sampleBudget) {
+            break;
+        }
+        if (lineLen == 0 ||
+            (!rec.field[SAM_QNAME].empty() && rec.field[SAM_QNAME][0] == '@')) {
+            continue;
+        }
+
+        for (uint32_t f = 0; f < SAM_FIELD_COUNT; ++f) {
+            out.fieldBufs[f].append(rec.field[f]);
+            if (needLine[f]) {
+                const uint32_t off = (uint32_t)out.lineBufs[f].size();
+                out.lineBufs[f].append(rec.field[f]);
+                char delim = '\t';
+                if (f == (uint32_t)SAM_QUAL && !rec.hasOption) {
+                    delim = '\n';
+                }
+                out.lineBufs[f].push_back(delim);
+                out.lineRanges[f].emplace_back(off, (uint32_t)out.lineBufs[f].size() - off);
+            }
+        }
+        if (rec.hasOption) {
+            const size_t next = rec.tags.find('\t', 1);
+            const char* tok = rec.tags.data() + 1;
+            const uint32_t tokLen =
+                (uint32_t)((next == std::string::npos) ? rec.tags.size() - 1 : next - 1);
+            out.fieldBufs[SAM_FIELD_COUNT].append(tok, tokLen);
+            if (needLine[SAM_FIELD_COUNT]) {
+                const uint32_t off = (uint32_t)out.lineBufs[SAM_FIELD_COUNT].size();
+                out.lineBufs[SAM_FIELD_COUNT].append(tok, tokLen);
+                out.lineBufs[SAM_FIELD_COUNT].push_back(next == std::string::npos ? '\n' : '\t');
+                out.lineRanges[SAM_FIELD_COUNT].emplace_back(
+                    off, (uint32_t)out.lineBufs[SAM_FIELD_COUNT].size() - off);
+            }
+        }
+    }
+
+    for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+        out.fieldLines[f].reserve(out.lineRanges[f].size());
+        const uint8_t* base = (const uint8_t*)out.lineBufs[f].data();
+        for (const auto& range : out.lineRanges[f]) {
+            LineSample ls;
+            ls.data = base + range.first;
+            ls.len = range.second;
+            out.fieldLines[f].push_back(ls);
+        }
+    }
+    return scanned;
+}
+
+/* Direct BAM twin of samSampleTargetLike over the same rendered-line budget. */
+static bool bamSampleTargetLike(const BamColumns& cols, const BamSampleInfo& sample,
+                                uint32_t sampleBudget)
+{
+    uint64_t records = 0;
+    uint64_t unmapped = 0;
+    uint32_t maxSeq = 0;
+    uint64_t scanned = 0;
+    size_t qOff = 0;
+    for (uint32_t r = 0; r < sample.records; ++r) {
+        const uint32_t nQ = cols.qnameLen[r];
+        const bool header = (nQ > 0 && cols.qname[qOff] == (uint8_t)'@');
+        qOff += nQ;
+        scanned += (uint64_t)sample.lineLens[r] + 1;
+        if (scanned >= sampleBudget) {
+            break;
+        }
+        if (header) {
+            continue;
+        }
+        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
+        const uint32_t seqLen = (lSeq > 0) ? lSeq : 0;   /* rendered '*' parses as 0 */
+        if (seqLen == 0) {
+            continue;
+        }
+        ++records;
+        if ((cols.flag[r] & 4u) != 0) {
+            ++unmapped;
+        }
+        if (seqLen > maxSeq) {
+            maxSeq = seqLen;
+        }
+    }
+    return records > 0 && unmapped == records && maxSeq > 0 && maxSeq <= 512;
+}
+
+/* Direct BAM twin of the rendered-sample QUAL extractor used by analyzeSam's first
+   trial: sampleBudget is the full rendered sample length (so, as before, the final line
+   is skipped when the cumulative scan reaches it), qualBudget caps collected QUAL bytes. */
+static void extractBamInitialQualSamples(const BamColumns& cols, const BamSampleInfo& sample,
+                                         uint32_t sampleBudget, uint64_t qualBudget,
+                                         std::vector<QualSampleRecord>& records,
+                                         std::vector<uint32_t>& freqByByte)
+{
+    records.clear();
+    freqByByte.assign(256, 0);
+    uint64_t collected = 0;
+    uint64_t scanned = 0;
+    size_t qOff = 0, sOff = 0;
+    for (uint32_t r = 0; r < sample.records; ++r) {
+        const uint32_t nQ = cols.qnameLen[r];
+        const bool header = (nQ > 0 && cols.qname[qOff] == (uint8_t)'@');
+        qOff += nQ;
+        scanned += (uint64_t)sample.lineLens[r] + 1;
+        if (scanned >= sampleBudget) {
+            break;
+        }
+        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
+        if (header) {
+            sOff += lSeq;
+            continue;
+        }
+        if (lSeq == 0) {
+            continue;
+        }
+        const uint8_t* seq = cols.seq.data() + sOff;
+        const uint8_t* qual = cols.qual.data() + sOff;
+        sOff += lSeq;
+        /* A one-byte '*' in the rendered QUAL field means missing quality. */
+        if (lSeq == 1 && qual[0] == '*') {
+            continue;
+        }
+        if (collected + lSeq > qualBudget) {
+            continue;
+        }
+        for (uint32_t p = 0; p < lSeq; ++p) {
+            freqByByte[qual[p]]++;
+        }
+        QualSampleRecord rec;
+        rec.qual.assign((const char*)qual, lSeq);
+        rec.seq.assign((const char*)seq, lSeq);
+        rec.rev = (cols.flag[r] & 16u) != 0;
+        records.push_back(std::move(rec));
+        collected += lSeq;
+    }
+}
+
+/* Direct BAM twin of the POS trial: rebuild the same delta-varint samples as
+   extractPosDeltaSamples/fieldLines would have supplied, without materializing text. */
+static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
+                                                  const BamSampleInfo& sample,
+                                                  const BamFieldSamples& fields,
+                                                  uint32_t maxLines,
+                                                  std::vector<uint64_t>* varintCounts)
+{
+    if (varintCounts != nullptr) {
+        varintCounts->assign(256, 0);
+    }
+    const auto& allChr = SamInfo::getInstance().getAllChromosomeInfo();
+
+    uint32_t nonHeader = 0;
+    size_t qOff = 0;
+    for (uint32_t r = 0; r < sample.records; ++r) {
+        const uint32_t nQ = cols.qnameLen[r];
+        if (!(nQ > 0 && cols.qname[qOff] == (uint8_t)'@')) {
+            ++nonHeader;
+        }
+        qOff += nQ;
+    }
+    const uint32_t posLinesCount = std::min(maxLines, nonHeader);
+    const uint32_t fieldCount = (uint32_t)fields.fieldLines[SAM_POS].size();
+    uint32_t count = std::max(posLinesCount, fieldCount);
+    if (count > nonHeader) {
+        count = nonHeader;
+    }
+
+    std::vector<uint8_t> varint;
+    int64_t prevPos = 0;
+    std::string prevChr;
+    std::string chr;
+    uint32_t taken = 0;
+    qOff = 0;
+    for (uint32_t r = 0; r < sample.records && taken < count; ++r) {
+        const uint32_t nQ = cols.qnameLen[r];
+        const bool header = (nQ > 0 && cols.qname[qOff] == (uint8_t)'@');
+        qOff += nQ;
+        if (header) {
+            continue;
+        }
+        if (cols.refId[r] >= 0 && (size_t)cols.refId[r] < allChr.size()) {
+            chr = allChr[cols.refId[r]].name;
+        } else {
+            chr = "*";
+        }
+        if (taken > 0 && !prevChr.empty() && chr != prevChr) {
+            prevPos = 0;
+        }
+        prevChr = chr;
+        const int64_t pos = (cols.pos[r] < 0) ? 0 : (int64_t)cols.pos[r] + 1;
+        const int64_t delta = pos - prevPos;
+        prevPos = pos;
+        appendPosVarint(varint, varintCounts, delta);
+        ++taken;
+    }
+    return finishPosDeltaSelection(varint);
+}
+
+}  // namespace
 
 int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                                   uint8_t compressLevel, uint8_t mode, Reference* reference)
@@ -2083,6 +2767,212 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
     return 0;
 }
 
+int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
+                                  PreprocessInfo& info, uint8_t compressLevel, uint8_t mode,
+                                  Reference* reference)
+{
+    if (block == nullptr) {
+        return -1;
+    }
+    std::shared_ptr<BamColumns> colsPtr = block->getBamColumns();
+    if (colsPtr == nullptr) {
+        /* No structured columns: not a BAM column block. */
+        return analyze(block, inputTotalBytes, info, compressLevel, mode, reference);
+    }
+    BamColumns* cols = colsPtr.get();
+    if (!cols->columnsBuilt) {
+        const size_t off = (size_t)cols->recordStreamOffset;
+        const size_t len = (size_t)block->getDataLen();
+        if (off > len ||
+            bamcol::parseRecordStream(block->getBuffer() + off, len - off, *cols) != 0) {
+            cols->clear();
+        }
+    }
+
+    info.reset(BAM);
+    BamSampleInfo sample = computeBamSampleInfo(*cols, (uint64_t)block->getDataLen());
+    BamFieldSamples samples;
+    info.scannedBytes = extractBamFieldSamples(*cols, sample, mode, trialSampleTarget(), samples);
+    const std::vector<std::string>& fieldBufs = samples.fieldBufs;
+    const std::vector<std::vector<LineSample>>& fieldLines = samples.fieldLines;
+
+    /* Same pre-trial decisions as analyzeSam, now derived directly from the columns. */
+    const bool qualPriorExpected = qualPriorPaysOff(fieldBufs[SAM_QUAL].size(),
+                                                    info.scannedBytes, inputTotalBytes);
+    const bool bamTargetLike = bamSampleTargetLike(*cols, sample, trialSampleTarget());
+
+    info.fields.resize(SAM_FIELD_COUNT_SELECT);
+    uint64_t totalSample = 0;
+    std::vector<std::function<void()>> trials;
+    std::vector<uint64_t> posCounts;
+    uint64_t posSampleBytes = 0;
+    bool qualSelectedFcv2 = false;
+
+    for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+        const std::string& buf = fieldBufs[f];
+        totalSample += buf.size();
+
+        /* SEQ with a reference is trialled on the BAM-derived match payload. */
+        if (f == (uint32_t)SAM_SEQ && reference != nullptr) {
+            const uint8_t* sampleData = (const uint8_t*)buf.data();
+            const uint32_t sampleLen = (uint32_t)buf.size();
+            const std::vector<LineSample>* sampleLines = &fieldLines[f];
+            std::vector<CoderType> seqCandidates = eligibleBamCandidates(f, mode, compressLevel);
+            trials.push_back([cols, &sample, reference, compressLevel, mode, &info, f, sampleData,
+                              sampleLen, sampleLines, seqCandidates]() {
+                PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
+                if (selectBamSeqReferenceCoder(*cols, sample.records, reference, compressLevel,
+                                               mode, info)) {
+                    return;
+                }
+                if (seqCandidates.empty()) {
+                    info.fields[f].status = FieldStatus::SKIPPED;
+                    info.fields[f].sampleLen = sampleLen;
+                } else {
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, seqCandidates);
+                }
+            });
+            continue;
+        }
+
+        /* QNAME uses the same three-layout trial on a QNAME-only sample. */
+        if (f == (uint32_t)SAM_QNAME) {
+            const uint8_t* sampleData = (const uint8_t*)buf.data();
+            const uint32_t sampleLen = (uint32_t)buf.size();
+            const std::vector<LineSample>* sampleLines = &fieldLines[f];
+            std::vector<CoderType> qnameCandidates = eligibleBamCandidates(f, mode, compressLevel);
+            trials.push_back([cols, &sample, mode, &info, f, sampleData, sampleLen, sampleLines,
+                              qnameCandidates]() {
+                PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
+                if (mode == PBGZ_MODE_FAST) {
+                    info.fields[f] = fixedSelection(CoderType::RANS, sampleLen);
+                    info.setQnameUseAffix(0);
+                    return;
+                }
+                if (selectBamQnameLayout(*cols, sample.records, info)) {
+                    return;
+                }
+                if (qnameCandidates.empty()) {
+                    info.fields[f].status = FieldStatus::SKIPPED;
+                    info.fields[f].sampleLen = sampleLen;
+                } else {
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, qnameCandidates);
+                }
+            });
+            continue;
+        }
+
+        if (buf.size() < MIN_SELECT_SAMPLE && f != (uint32_t)SAM_POS) {
+            info.fields[f].status = FieldStatus::SKIPPED;
+            info.fields[f].sampleLen = (uint32_t)buf.size();
+            continue;
+        }
+
+        if (f == (uint32_t)SAM_QUAL) {
+            const uint32_t qualSampleBudget = (uint32_t)sample.renderedLen;
+            const uint64_t bufSize = buf.size();
+            trials.push_back([cols, &sample, qualSampleBudget, compressLevel, mode, &info,
+                              &qualSelectedFcv2, bufSize, qualPriorExpected, bamTargetLike]() {
+                PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + SAM_QUAL);
+                if (mode == PBGZ_MODE_FAST) {
+                    info.fields[SAM_QUAL] =
+                        fixedSelection(CoderType::RANS, (uint32_t)bufSize);
+                    qualSelectedFcv2 = false;
+                    return;
+                }
+                std::vector<QualSampleRecord> qualRecs;
+                std::vector<uint32_t> qualFreq;
+                {
+                    PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_QUAL_EXTRACT);
+                    extractBamInitialQualSamples(*cols, sample, qualSampleBudget, QUAL_TRIAL_MAX,
+                                                 qualRecs, qualFreq);
+                }
+                {
+                    PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_QUAL_SELECT);
+                    std::vector<CoderType> qualCandidates =
+                        bamFieldCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE);
+                    const std::vector<CoderType> qualExtra =
+                        bamFieldExtremeCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE, compressLevel);
+                    qualCandidates.insert(qualCandidates.end(), qualExtra.begin(), qualExtra.end());
+                    info.fields[SAM_QUAL] = QualSelector::select(qualRecs, qualFreq, compressLevel,
+                                                                 qualCandidates, qualPriorExpected,
+                                                                 bamTargetLike);
+                }
+                qualSelectedFcv2 = (info.fields[SAM_QUAL].status == FieldStatus::SELECTED &&
+                                    info.fields[SAM_QUAL].selectedCoder == CoderType::FCV2);
+            });
+            continue;
+        }
+
+        if (f == (uint32_t)SAM_POS) {
+            const uint32_t posSampleLen = (uint32_t)fieldBufs[SAM_POS].size();
+            trials.push_back([cols, &sample, &samples, compressLevel, mode, posSampleLen, &info,
+                              &posCounts, &posSampleBytes]() {
+                PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + SAM_POS);
+                if (mode == PBGZ_MODE_FAST) {
+                    info.fields[SAM_POS] = fixedSelection(CoderType::RANS, posSampleLen);
+                    posSampleBytes = posSampleLen;
+                    return;
+                }
+                uint32_t posTrialLines = BlockFactory::samReadsPerBlockOfLevel(compressLevel);
+                if (posTrialLines > POS_TRIAL_MAX_LINES) {
+                    posTrialLines = POS_TRIAL_MAX_LINES;
+                }
+                info.fields[SAM_POS] = selectBamPosDeltaCoder(
+                    *cols, sample, samples, posTrialLines, &posCounts);
+                posSampleBytes = info.fields[SAM_POS].sampleLen;
+            });
+            continue;
+        }
+
+        const std::vector<CoderType> trialCandidates =
+            eligibleBamCandidates(f, mode, compressLevel);
+        if (trialCandidates.empty()) {
+            info.fields[f].status = FieldStatus::SKIPPED;
+            info.fields[f].sampleLen = (uint32_t)buf.size();
+            continue;
+        }
+        const uint8_t* sampleData = (const uint8_t*)buf.data();
+        const uint32_t sampleLen = (uint32_t)buf.size();
+        const std::vector<LineSample>* sampleLines = &fieldLines[f];
+        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates]() {
+            PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
+            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates);
+        });
+    }
+
+    runTrialsInParallel(trials);
+
+    if (qualSelectedFcv2 && qualPriorExpected) {
+        info.setQualPriorRequested(true);
+    }
+
+    if (info.fields[SAM_POS].status == FieldStatus::SELECTED &&
+        info.fields[SAM_POS].selectedCoder == CoderType::ARITH && !posCounts.empty()) {
+        uint64_t estimated = 0;
+        if (inputTotalBytes > 0 && info.scannedBytes > 0) {
+            estimated = (posSampleBytes * inputTotalBytes) / info.scannedBytes;
+        } else {
+            estimated = posSampleBytes * 16;
+        }
+        if (estimated >= POS_PRIOR_MIN_ESTIMATED) {
+            info.setPosPrior(packPosPriorBlob(posCounts));
+            LOG_DEBUG("Preprocess BAM field %u: write POS prior (sample %llu varint bytes, est. total %llu)",
+                      (uint32_t)SAM_POS, (unsigned long long)posSampleBytes,
+                      (unsigned long long)estimated);
+        }
+    }
+
+    for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+        LOG_DEBUG("Preprocess BAM field %u: sample=%u, coder=%s, comp=%u (%.2f%%)",
+                  f, info.fields[f].sampleLen, coderTypeToMagic(info.fields[f].selectedCoder),
+                  info.fields[f].bestCompLen, info.fields[f].ratio() * 100.0);
+    }
+
+    info.sampleBytes = (uint32_t)totalSample;
+    return 0;
+}
+
 int32_t CodecSelector::analyzeFastq(RoughIOBlock* block, uint64_t inputTotalBytes,
                                     PreprocessInfo& info, uint8_t compressLevel, uint8_t mode)
 {
@@ -2184,6 +3074,9 @@ int32_t CodecSelector::analyze(RoughIOBlock* block, uint64_t inputTotalBytes, Pr
         return -1;
     }
     BlockType type = block->getBlockType();
+    if (block->getBamColumns() != nullptr) {
+        return analyzeBam(block, inputTotalBytes, info, compressLevel, mode, reference);
+    }
     info.reset(type);
 
     if (BlockUtil::isSAMBlock(type)) {

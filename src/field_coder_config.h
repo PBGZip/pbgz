@@ -76,6 +76,27 @@ inline const FieldCoderConfig kSamFieldCoderConfig[SAM_FIELD_COUNT_SELECT] = {
 };
 
 /*
+ * The BAM table: BAM has its own per-field candidate/fallback configuration even when
+ * its rows currently mirror SAM's.  Keeping the table separate lets BAM preprocessing
+ * and the structured-column actuator evolve independently of SAM; field indices are the
+ * same SamField values because BAM columns map one-to-one to the SAM field names.
+ */
+inline const FieldCoderConfig kBamFieldCoderConfig[SAM_FIELD_COUNT_SELECT] = {
+    /* QNAME */ {{CoderType::BWT_CM, CoderType::FC}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* FLAG  */ {{CoderType::BWT_CM, CoderType::FC, CoderType::AFFIX_MATCH}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* RNAME */ {{CoderType::BWT_CM, CoderType::FC}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* POS   */ {{CoderType::BWT_CM, CoderType::ARITH}, CoderType::BWT_CM, PBGZ_FQ_NONE, CoderType::RANS},
+    /* MAPQ  */ {{CoderType::BWT_CM, CoderType::FC, CoderType::AFFIX_MATCH}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* CIGAR */ {{CoderType::BWT_CM, CoderType::FC, CoderType::AFFIX_MATCH}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* RNEXT */ {{CoderType::BWT_CM, CoderType::FC}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+    /* PNEXT */ {{}, CoderType::BWT_CM, PBGZ_FQ_NONE, CoderType::RANS},
+    /* TLEN  */ {{}, CoderType::BWT_CM, PBGZ_FQ_NONE, CoderType::RANS},
+    /* SEQ   */ {{CoderType::FC, CoderType::ARITH_CTX}, CoderType::FC, PBGZ_FQ_RANS, CoderType::RANS},
+    /* QUAL  */ {{CoderType::QUAL, CoderType::FCV2, CoderType::QCM}, CoderType::QUAL, PBGZ_FQ_NONE, CoderType::RANS},
+    /* OPTION */ {{CoderType::BWT_CM, CoderType::FC, CoderType::AFFIX_MATCH}, CoderType::BWT_CM, PBGZ_FQ_RANS, CoderType::RANS},
+};
+
+/*
  * The FASTQ table: one record is four lines - ID / SEQ / QUAL / comment (see FastqField).
  * A separate table because the two formats' columns are not the same material even where
  * analogous (a FASTQ ID is a whole '@...' line, its SEQ has no CIGAR, its comment is
@@ -217,6 +238,63 @@ inline CoderType samFieldDefaultCoder(uint32_t fieldIdx, CoderType fallback)
 inline CoderType samFieldDefaultCoder(uint32_t fieldIdx, uint8_t mode, CoderType fallback)
 {
     const FieldCoderConfig* cfg = samFieldCoderConfig(fieldIdx);
+    if (cfg == nullptr) {
+        return fallback;
+    }
+    return (mode == PBGZ_MODE_FAST) ? cfg->fastFallback : cfg->fallback;
+}
+
+/* BAM field-config accessors: same shape as the SAM ones, backed by kBamFieldCoderConfig. */
+inline const FieldCoderConfig* bamFieldCoderConfig(uint32_t fieldIdx)
+{
+    if (fieldIdx >= SAM_FIELD_COUNT_SELECT) {
+        return nullptr;
+    }
+    return &kBamFieldCoderConfig[fieldIdx];
+}
+
+inline const std::vector<CoderType>& bamFieldCandidates(uint32_t fieldIdx, uint8_t mode)
+{
+    const FieldCoderConfig* cfg = bamFieldCoderConfig(fieldIdx);
+    if (cfg == nullptr) {
+        return emptyCoderList();
+    }
+    return (mode == PBGZ_MODE_FAST) ? cfg->fastCandidates : cfg->candidates;
+}
+
+inline std::vector<CoderType> bamFieldExtremeCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
+{
+    std::vector<CoderType> extra;
+    if (level < 9 || mode != PBGZ_MODE_ARCHIVE || (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL)) {
+        return extra;
+    }
+    const std::vector<CoderType>& base = bamFieldCandidates(fieldIdx, mode);
+    if (std::find(base.begin(), base.end(), CoderType::BWT_CM) == base.end()) {
+        extra.push_back(CoderType::BWT_CM);
+    }
+    return extra;
+}
+
+inline bool bamFieldCandidate(uint32_t fieldIdx, CoderType type, uint8_t mode)
+{
+    const std::vector<CoderType>& list = bamFieldCandidates(fieldIdx, mode);
+    return std::find(list.begin(), list.end(), type) != list.end();
+}
+
+inline bool bamFieldCandidate(uint32_t fieldIdx, CoderType type)
+{
+    return bamFieldCandidate(fieldIdx, type, PBGZ_MODE_ARCHIVE);
+}
+
+inline CoderType bamFieldDefaultCoder(uint32_t fieldIdx, CoderType fallback)
+{
+    const FieldCoderConfig* cfg = bamFieldCoderConfig(fieldIdx);
+    return (cfg != nullptr) ? cfg->fallback : fallback;
+}
+
+inline CoderType bamFieldDefaultCoder(uint32_t fieldIdx, uint8_t mode, CoderType fallback)
+{
+    const FieldCoderConfig* cfg = bamFieldCoderConfig(fieldIdx);
     if (cfg == nullptr) {
         return fallback;
     }

@@ -103,7 +103,10 @@ bool supportsFcv2(uint32_t fileType, uint32_t fieldIdx)
 /* Whether coder_affix_match is a candidate is decided by the config table. */
 bool supportsAffix(uint32_t fileType, uint32_t fieldIdx)
 {
-    if (fileType == (uint32_t)SAM || fileType == (uint32_t)BAM) {
+    if (fileType == (uint32_t)BAM) {
+        return bamFieldCandidate(fieldIdx, CoderType::AFFIX_MATCH);
+    }
+    if (fileType == (uint32_t)SAM) {
         return samFieldCandidate(fieldIdx, CoderType::AFFIX_MATCH);
     }
     return isFastqType(fileType) && fastqFieldCandidate(fieldIdx, CoderType::AFFIX_MATCH,
@@ -224,6 +227,29 @@ std::shared_ptr<coder> CoderFactory::makeProfileEncoder(uint32_t fieldIdx, uint8
                                                         uint8_t compressLevel)
 {
     CoderType type = fieldCoderForMode(fieldIdx, mode, archiveCoder);
+    applyLevel(io, type, compressLevel);
+    std::shared_ptr<coder> enc = makeEncoder(type, io);
+    if (lineMode && !enc->supportsLineMode()) {
+        const CoderType fallback = (mode == PBGZ_MODE_FAST) ? CoderType::RANS : CoderType::BWT_CM;
+        applyLevel(io, fallback, compressLevel);
+        enc = makeEncoder(fallback, io);
+    }
+    return enc;
+}
+
+CoderType CoderFactory::bamFieldCoderForMode(uint32_t fieldIdx, uint8_t mode, CoderType archiveCoder)
+{
+    if (mode != PBGZ_MODE_FAST) {
+        return archiveCoder;
+    }
+    return bamFieldDefaultCoder(fieldIdx, mode, CoderType::RANS);
+}
+
+std::shared_ptr<coder> CoderFactory::makeBamProfileEncoder(uint32_t fieldIdx, uint8_t mode,
+                                                           coder_io* io, CoderType archiveCoder,
+                                                           bool lineMode, uint8_t compressLevel)
+{
+    CoderType type = bamFieldCoderForMode(fieldIdx, mode, archiveCoder);
     applyLevel(io, type, compressLevel);
     std::shared_ptr<coder> enc = makeEncoder(type, io);
     if (lineMode && !enc->supportsLineMode()) {

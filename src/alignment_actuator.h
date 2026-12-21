@@ -19,8 +19,8 @@
 class AlignmentCodecActuator : public CodecActuator {
 public:
     AlignmentCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine,
-                           Reference* ref)
-        : CodecActuator(inPtr, outPtr, engine), pRefeGene(ref) {}
+                           Reference* ref, bool bamConfig = false)
+        : CodecActuator(inPtr, outPtr, engine), pRefeGene(ref), useBamFieldConfig(bamConfig) {}
 
 protected:
     void setReference(Reference* ref) { pRefeGene = ref; }
@@ -42,7 +42,9 @@ protected:
     /* The coder for the SEQ match stream, decided once per file by codec pre-selection. */
     CoderType seqMatchStreamCoder() const {
         const CoderType modeFallback =
-            CoderFactory::fieldCoderForMode(SAM_SEQ, compressMode(), CoderType::BWT_CM);
+            useBamFieldConfig
+                ? CoderFactory::bamFieldCoderForMode(SAM_SEQ, compressMode(), CoderType::BWT_CM)
+                : CoderFactory::fieldCoderForMode(SAM_SEQ, compressMode(), CoderType::BWT_CM);
         const PreprocessInfo* preInfo = preprocessInfo();
         if (preInfo != nullptr) {
             const int32_t pinned = preInfo->seqMatchCoder.load(std::memory_order_relaxed);
@@ -223,6 +225,7 @@ protected:
     }
 
     Reference* pRefeGene;
+    bool useBamFieldConfig = false;
     bool refeUsableChecked = false;
     bool refeUsableForSeq = false;
 };

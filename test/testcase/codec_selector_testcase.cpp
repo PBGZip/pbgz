@@ -587,6 +587,77 @@ TEST_F(CodecSelectorTest, SamFieldCoderConfigTable)
  * ratio coders, fast only the speed coders. This is what makes the selection
  * architecture configurable per mode.
  */
+TEST_F(CodecSelectorTest, BamFieldCoderConfigTableMatchesSam)
+{
+    ASSERT_NE(bamFieldCoderConfig(SAM_QNAME), nullptr);
+    for (uint32_t f = 0; f < SAM_FIELD_COUNT_SELECT; ++f) {
+        ASSERT_NE(samFieldCoderConfig(f), nullptr);
+        ASSERT_NE(bamFieldCoderConfig(f), nullptr);
+        EXPECT_EQ(bamFieldCoderConfig(f)->fallback, samFieldCoderConfig(f)->fallback);
+        EXPECT_EQ(bamFieldCandidates(f, PBGZ_MODE_ARCHIVE),
+                  samFieldCandidates(f, PBGZ_MODE_ARCHIVE));
+        EXPECT_EQ(bamFieldCandidates(f, PBGZ_MODE_FAST),
+                  samFieldCandidates(f, PBGZ_MODE_FAST));
+        EXPECT_EQ(bamFieldDefaultCoder(f, PBGZ_MODE_ARCHIVE, CoderType::BWT_CM),
+                  samFieldDefaultCoder(f, PBGZ_MODE_ARCHIVE, CoderType::BWT_CM));
+        EXPECT_EQ(bamFieldDefaultCoder(f, PBGZ_MODE_FAST, CoderType::BWT_CM),
+                  samFieldDefaultCoder(f, PBGZ_MODE_FAST, CoderType::BWT_CM));
+    }
+    EXPECT_EQ(bamFieldDefaultCoder(999, CoderType::FC), CoderType::FC);
+    EXPECT_EQ(CoderFactory::bamFieldCoderForMode(SAM_SEQ, PBGZ_MODE_ARCHIVE, CoderType::FC),
+              CoderType::FC);
+    EXPECT_EQ(CoderFactory::bamFieldCoderForMode(SAM_SEQ, PBGZ_MODE_FAST, CoderType::FC),
+              CoderType::RANS);
+}
+
+/* BAM preprocessing reads BamColumns directly (no temporary SAM text sample) and uses
+   the BAM field table; the field trials still produce selected QNAME/SEQ/QUAL verdicts. */
+TEST_F(CodecSelectorTest, AnalyzeBamBlockUsesColumnsDirectly)
+{
+    const uint32_t n = 3000;
+    auto cols = std::make_shared<BamColumns>();
+    cols->nRecords = n;
+    cols->columnsBuilt = true;
+    cols->recordStreamOffset = 0;
+    const std::string bases = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC";
+    std::string quals(bases.size(), 'I');
+    for (uint32_t i = 0; i < n; ++i) {
+        cols->flag.push_back(0);
+        cols->refId.push_back(-1);
+        cols->pos.push_back(-1);
+        cols->mapq.push_back(0);
+        cols->nextRefId.push_back(-1);
+        cols->nextPos.push_back(-1);
+        cols->tlen.push_back(0);
+        const std::string name = "SRR001." + std::to_string(i);
+        cols->qname.insert(cols->qname.end(), name.begin(), name.end());
+        cols->qnameLen.push_back((uint32_t)name.size());
+        cols->cigarLen.push_back(0);
+        cols->seq.insert(cols->seq.end(), bases.begin(), bases.end());
+        cols->seqLen.push_back((uint32_t)bases.size());
+        cols->lSeq.push_back((int32_t)bases.size());
+        cols->qual.insert(cols->qual.end(), quals.begin(), quals.end());
+        cols->qualMissing.push_back(0);
+        cols->tagsLen.push_back(0);
+    }
+
+    RoughIOBlock block(1 << 20);
+    block.setBlockType(BAM);
+    block.setBamColumns(cols);
+
+    PreprocessInfo info;
+    ASSERT_EQ(CodecSelector::analyzeBam(&block, 0, info), 0);
+    info.markDone();
+    EXPECT_EQ(info.fileType, BAM);
+    ASSERT_EQ(info.fields.size(), (size_t)SAM_FIELD_COUNT_SELECT);
+    EXPECT_EQ(info.fields[SAM_QNAME].status, FieldStatus::SELECTED);
+    EXPECT_EQ(info.fields[SAM_SEQ].status, FieldStatus::SELECTED);
+    EXPECT_EQ(info.fields[SAM_QUAL].status, FieldStatus::SELECTED);
+    EXPECT_GT(info.scannedBytes, 0u);
+    EXPECT_GT(info.sampleBytes, 0u);
+    EXPECT_NE(info.qnameUseAffix.load(), -1);
+}
+
 TEST_F(CodecSelectorTest, CandidateListsAreProfileSpecific)
 {
     const std::vector<CoderType>& archive = samFieldCandidates(SAM_SEQ, PBGZ_MODE_ARCHIVE);

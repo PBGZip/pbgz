@@ -636,21 +636,11 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
                     std::memory_order_release);
             }
         }
-        /* Structured BAM: the first block's SAM sample seeded the QNAME layout.
-           Confirm/switch it on later blocks exactly like the SAM text path, using
-           a QNAME-only sample built straight from the raw record stream. */
+        /* Structured BAM: the first block's column trial seeded the QNAME layout.
+           Confirm/switch it on later blocks exactly like the SAM text path, extracting
+           QNAME-only lines straight from the raw record stream. */
         if (preprocessInfo.isDone() && !preprocessInfo.qnameConfirmed) {
-            BamColumns* cols = blockPtr->getBamColumns().get();
-            const size_t off = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
-            const size_t len = (size_t)blockPtr->getDataLen();
-            if (off <= len) {
-                RoughIOBlock qnameSample((size_t)16 << 20);
-                if (buildBamQnameSample(blockPtr->getBuffer() + off, len - off,
-                                        qnameSample, 20000) > 0) {
-                    qnameSample.setBlockId(blockPtr->getBlockId());
-                    CodecSelector::confirmQnameLayout(&qnameSample, preprocessInfo);
-                }
-            }
+            CodecSelector::confirmBamQnameLayout(blockPtr, preprocessInfo);
         }
         /* QUAL coder confirmation on the same reader thread; the sample walker
            understands structured BAM columns (see collectQualSamplesInto). */
@@ -772,42 +762,31 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
 
     preprocessInfo.inputTotalBytes = inputTotalBytes;
 
-    /* BAM structured blocks need a SAM-text sample for the existing trial pass:
-       parse the first block's columns (if the worker has not done it yet), render
-       one sample, and let CodecSelector choose the same per-field coders it
-       chooses for the SAM text path.  The real block still uses columns. */
-    RoughIOBlock* analysisBlock = inBlockPtr;
-    std::unique_ptr<RoughIOBlock> bamSample;
+    /* BAM structured blocks are analyzed directly from BamColumns through the BAM
+       field-config table; no temporary SAM-text sample is built.  Parse the first
+       block's columns here if the worker has not done it yet, since the same columns
+       are shared with the later block encoder. */
+    int32_t analyzeRet = -1;
     if (inBlockPtr->getBamColumns() != nullptr) {
         BamColumns* cols = inBlockPtr->getBamColumns().get();
-        if (cols != nullptr && cols->nRecords > 0) {
-            if (!cols->columnsBuilt) {
-                const uint8_t* stream = inBlockPtr->getBuffer() + cols->recordStreamOffset;
-                const size_t streamLen = (size_t)inBlockPtr->getDataLen() - cols->recordStreamOffset;
-                if (bamcol::parseRecordStream(stream, streamLen, *cols) != 0) {
-                    cols->clear();
-                }
-            }
-            if (cols->nRecords > 0) {
-                /* Match the SAM path's preprocess sample: at l8 a SAM block holds
-                   100k reads (vs 10k at l5), so a 10k cap under-samples QUAL and
-                   picks the wrong coder.  Render the whole block up to a safe cap. */
-                const size_t sampleCap =
-                    std::max<size_t>((size_t)64 << 20,
-                                     (size_t)inBlockPtr->getDataLen() * 2 + (1u << 20));
-                bamSample = std::make_unique<RoughIOBlock>(sampleCap);
-                if (bamSample != nullptr && buildBamSamSample(*cols, *bamSample, 0) > 0) {
-                    analysisBlock = bamSample.get();
-                }
+        if (cols != nullptr && cols->nRecords > 0 && !cols->columnsBuilt) {
+            const size_t off = (size_t)cols->recordStreamOffset;
+            const size_t len = (size_t)inBlockPtr->getDataLen();
+            if (off > len ||
+                bamcol::parseRecordStream(inBlockPtr->getBuffer() + off, len - off, *cols) != 0) {
+                cols->clear();
             }
         }
+        analyzeRet = CodecSelector::analyzeBam(inBlockPtr, inputTotalBytes, preprocessInfo,
+                                               parameter.compressLevel, parameter.mode,
+                                               getReference());
+    } else {
+        /* -m selects the per-field candidate lists; CoderFactory additionally gates them
+           by profile/level (see CodecSelector::analyze). */
+        analyzeRet = CodecSelector::analyze(inBlockPtr, inputTotalBytes, preprocessInfo,
+                                            parameter.compressLevel, parameter.mode,
+                                            getReference());
     }
-
-    /* -m selects the per-field candidate lists; CoderFactory additionally gates them
-       by profile/level (see CodecSelector::analyze). */
-    const int32_t analyzeRet = CodecSelector::analyze(analysisBlock, inputTotalBytes, preprocessInfo,
-                                                      parameter.compressLevel, parameter.mode,
-                                                      getReference());
 
     /* Reference is passed down so SEQ is trialled on the payload it will be written as
        (see CodecSelector::selectSeqReferenceCoder). */
