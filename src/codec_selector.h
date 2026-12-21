@@ -30,34 +30,16 @@
 #include "pbgz_types.h"
 #include "preprocess_info.h"
 #include "qual_selector.h"
-#include "sam_seq_payload.h"
 
 class RoughIOBlock;
 class Reference;
+struct BamColumns;
 
 /* A per-field sample split into lines, fed line by line to line-based coders
    (coder_affix_match); the trailing tab is included. */
 struct LineSample {
     const uint8_t* data;
     uint32_t len;
-};
-
-/* One record of the SEQ reference trial: its SEQ range in the sample plus either
-   views into a SAM text block or values resolved directly from BAM columns. */
-struct SeqRefRecord {
-    uint32_t seqBeg = 0;
-    uint32_t seqEnd = 0;
-    LineSample flag;
-    LineSample rname;
-    LineSample pos;
-    LineSample cigar;
-    /* BAM records are resolved from the columns directly, skipping the field text. */
-    bool resolved = false;
-    uint16_t flagVal = 0;
-    uint64_t posVal = 0;
-    uint16_t chrId = 0;
-    uint32_t refConsumed = 0;
-    std::vector<CigarOp> ops;
 };
 
 /*
@@ -160,20 +142,6 @@ private:
        the run's mode and level. QUAL uses QualSelector's dedicated record-level path. */
     static int32_t analyzeFastq(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                                 uint8_t compressLevel, uint8_t mode);
-
-    /* Build the SEQ match payload, apply the same RLE split as the block pass, and trial
-       the candidates; on success fills info.fields[SAM_SEQ] and pins
-       seqMatchCoder/nposForm. False when no record can use the reference. */
-    static bool selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
-                                        uint8_t mode, PreprocessInfo& info);
-
-    /* Collect SEQ reference records up to sampleBudget bases, plus the N offsets over
-       the same sample. */
-    static uint32_t extractSeqReferenceSamples(RoughIOBlock* block,
-                                               std::vector<SeqRefRecord>& records,
-                                               std::vector<uint8_t>& seq,
-                                               std::vector<uint32_t>& nPositions,
-                                               uint32_t sampleBudget);
 
     /* Choose between affix segmentation and coder_qname for the QNAME column by running
        both. Fills info.fields[SAM_QNAME] and pins qnameUseAffix; false when there is

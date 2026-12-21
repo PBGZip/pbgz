@@ -145,19 +145,26 @@ inline const std::vector<CoderType>& samFieldCandidates(uint32_t fieldIdx, uint8
     return (mode == PBGZ_MODE_FAST) ? cfg->fastCandidates : cfg->candidates;
 }
 
+/* Extra candidate a row takes on at the top compression level (-l9, the extreme-ratio
+   path): coder_bwt_cm for SEQ/QUAL when the archive row does not list it already. */
+inline std::vector<CoderType> extremeBwtCmCandidate(const std::vector<CoderType>& base,
+                                                   uint8_t mode, uint8_t level)
+{
+    if (level < 9 || mode != PBGZ_MODE_ARCHIVE ||
+        std::find(base.begin(), base.end(), CoderType::BWT_CM) != base.end()) {
+        return {};
+    }
+    return {CoderType::BWT_CM};
+}
+
 /* Extra candidates a field takes on at the top compression level (-l9, the extreme-ratio path):
    coder_bwt_cm for SEQ and QUAL, which do not list it in the default archive row. */
 inline std::vector<CoderType> samFieldExtremeCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
 {
-    std::vector<CoderType> extra;
-    if (level < 9 || mode != PBGZ_MODE_ARCHIVE || (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL)) {
-        return extra;
+    if (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL) {
+        return {};
     }
-    const std::vector<CoderType>& base = samFieldCandidates(fieldIdx, mode);
-    if (std::find(base.begin(), base.end(), CoderType::BWT_CM) == base.end()) {
-        extra.push_back(CoderType::BWT_CM);
-    }
-    return extra;
+    return extremeBwtCmCandidate(samFieldCandidates(fieldIdx, mode), mode, level);
 }
 
 /* Whether a field lists the given coder as a candidate in the given mode. */
@@ -207,15 +214,10 @@ inline bool fastqFieldCandidate(uint32_t fieldIdx, CoderType type, uint8_t mode)
 /* The FASTQ twin of samFieldExtremeCandidates: SEQ and QUAL take on coder_bwt_cm at -l9. */
 inline std::vector<CoderType> fastqFieldExtremeCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
 {
-    std::vector<CoderType> extra;
-    if (level < 9 || mode != PBGZ_MODE_ARCHIVE || (fieldIdx != FQ_SEQ && fieldIdx != FQ_QUAL)) {
-        return extra;
+    if (fieldIdx != FQ_SEQ && fieldIdx != FQ_QUAL) {
+        return {};
     }
-    const std::vector<CoderType>& base = fastqFieldCandidates(fieldIdx, mode);
-    if (std::find(base.begin(), base.end(), CoderType::BWT_CM) == base.end()) {
-        extra.push_back(CoderType::BWT_CM);
-    }
-    return extra;
+    return extremeBwtCmCandidate(fastqFieldCandidates(fieldIdx, mode), mode, level);
 }
 
 inline CoderType fastqFieldDefaultCoder(uint32_t fieldIdx, uint8_t mode, CoderType fallback)
@@ -264,15 +266,10 @@ inline const std::vector<CoderType>& bamFieldCandidates(uint32_t fieldIdx, uint8
 
 inline std::vector<CoderType> bamFieldExtremeCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
 {
-    std::vector<CoderType> extra;
-    if (level < 9 || mode != PBGZ_MODE_ARCHIVE || (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL)) {
-        return extra;
+    if (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL) {
+        return {};
     }
-    const std::vector<CoderType>& base = bamFieldCandidates(fieldIdx, mode);
-    if (std::find(base.begin(), base.end(), CoderType::BWT_CM) == base.end()) {
-        extra.push_back(CoderType::BWT_CM);
-    }
-    return extra;
+    return extremeBwtCmCandidate(bamFieldCandidates(fieldIdx, mode), mode, level);
 }
 
 inline bool bamFieldCandidate(uint32_t fieldIdx, CoderType type, uint8_t mode)

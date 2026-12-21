@@ -113,9 +113,14 @@ inline int32_t rI32(const uint8_t*& p) {
 }
 
 /* Parse one BAM alignment record (data..data+size) into cols. Bases are expanded to
-   characters; quality is raw phred with 0xFF rendered as '*'. */
+   characters; quality is raw phred with 0xFF rendered as '*'. Validates every length
+   before touching the buffer or mutating cols, so a truncated record is rejected
+   without leaving partial columns behind. */
 inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
 {
+    if (data == nullptr || size < 32) {
+        return -1;
+    }
     const uint8_t* p = data;
     const uint8_t* end = data + size;
 
@@ -131,9 +136,36 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     const int32_t nextPos = rI32(p);
     const int32_t tlen = rI32(p);
 
-    if (lReadName == 0 || p > end) {
+    if (lReadName == 0 || lSeq < 0) {
         return -1;
     }
+    const size_t remaining0 = (size_t)(end - p);
+    if ((size_t)lReadName > remaining0) {
+        return -1;
+    }
+    const uint8_t* qnameData = p;
+    p += lReadName;
+
+    const size_t remaining1 = (size_t)(end - p);
+    if ((size_t)nCigarOp > remaining1 / 4) {
+        return -1;
+    }
+    const uint8_t* cigarData = p;
+    p += (size_t)nCigarOp * 4;
+
+    const uint32_t seqLen = (uint32_t)lSeq;
+    const size_t packedLen = ((size_t)seqLen + 1) / 2;
+    const size_t qualLen = (size_t)seqLen;
+    const size_t remaining2 = (size_t)(end - p);
+    if (packedLen > remaining2 || qualLen > remaining2 - packedLen) {
+        return -1;
+    }
+    const uint8_t* seqData = p;
+    p += packedLen;
+    const uint8_t* qualData = p;
+    p += qualLen;
+    const uint8_t* tagsData = p;
+    const size_t tagsLen = (size_t)(end - p);
 
     cols.flag.push_back(flag);
     cols.refId.push_back(refID);
@@ -144,12 +176,9 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     cols.tlen.push_back(tlen);
 
     const uint32_t nameLen = (uint32_t)lReadName - 1u;
-    cols.qname.insert(cols.qname.end(), p, p + nameLen);
-    cols.qnameLen.push_back(nameLen);
-    p += lReadName;
+    cols.qname.insert(cols.qname.end(), qnameData, qnameData + nameLen);
 
-    const uint8_t* cigarData = p;
-    p += (size_t)nCigarOp * 4;
+    cols.qnameLen.push_back(nameLen);
     cols.cigarLen.push_back((uint32_t)nCigarOp);
     for (uint16_t i = 0; i < nCigarOp; ++i) {
         const uint8_t* op = cigarData + (size_t)i * 4;   /* BAM is little-endian */
@@ -157,30 +186,26 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
                              ((uint32_t)op[2] << 16) | ((uint32_t)op[3] << 24));
     }
 
-    const int32_t seqLen = (lSeq > 0) ? lSeq : 0;
-    const size_t packedLen = (size_t)(seqLen + 1) / 2;
     const size_t seqBase = cols.seq.size();
     cols.seq.resize(seqBase + (size_t)seqLen);
     if (seqLen > 0) {
         uint8_t *dst = cols.seq.data() + seqBase;
-        const int32_t pairs = seqLen >> 1;
-        for (int32_t i = 0; i < pairs; ++i) {
-            const uint8_t byte = p[(size_t)i];
+        const uint32_t pairs = seqLen >> 1;
+        for (uint32_t i = 0; i < pairs; ++i) {
+            const uint8_t byte = seqData[(size_t)i];
             dst[(size_t)i * 2] = (uint8_t)kBaseMap[byte >> 4];
             dst[(size_t)i * 2 + 1] = (uint8_t)kBaseMap[byte & 0x0f];
         }
         if (seqLen & 1) {
-            dst[(size_t)pairs * 2] = (uint8_t)kBaseMap[p[(size_t)pairs] >> 4];
+            dst[(size_t)pairs * 2] = (uint8_t)kBaseMap[seqData[(size_t)pairs] >> 4];
         }
     }
-    cols.seqLen.push_back((uint32_t)seqLen);
+    cols.seqLen.push_back(seqLen);
     cols.lSeq.push_back(lSeq);
-    p += packedLen;
 
-    const size_t qualLen = (size_t)(lSeq > 0 ? lSeq : 0);
     bool qualMissing = qualLen > 0;
     for (size_t i = 0; i < qualLen; ++i) {
-        if (p[i] != 0xFF) {
+        if (qualData[i] != 0xFF) {
             qualMissing = false;
             break;
         }
@@ -189,15 +214,11 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     const size_t qualBase = cols.qual.size();
     cols.qual.resize(qualBase + qualLen);
     for (size_t i = 0; i < qualLen; ++i) {
-        cols.qual[qualBase + i] = qualMissing ? (uint8_t)'*' : (uint8_t)(p[i] + 33);
+        cols.qual[qualBase + i] = qualMissing ? (uint8_t)'*' : (uint8_t)(qualData[i] + 33);
     }
-    p += qualLen;
 
-    if (p > end) {
-        return -1;
-    }
-    cols.tags.insert(cols.tags.end(), p, end);
-    cols.tagsLen.push_back((uint32_t)(end - p));
+    cols.tags.insert(cols.tags.end(), tagsData, tagsData + tagsLen);
+    cols.tagsLen.push_back((uint32_t)tagsLen);
     return 0;
 }
 

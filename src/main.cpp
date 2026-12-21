@@ -102,6 +102,20 @@ static PbgzArg pbgzArgs =
     {'m', "mode", required_argument, "<archive|fast> compression mode. archive: highest ratio, textual BAM/SAM path (default); fast: structured column path for BAM, quicker but slightly larger. use for compress"},
 };
 
+/* A sibling NI index is eligible for implicit selection only when it is a readable regular
+   file; an explicit -N path keeps its own existence/error handling. */
+static std::string findSiblingNiIndex(const std::string& referencePath)
+{
+    if (referencePath.empty()) {
+        return std::string();
+    }
+    const std::string candidate = referencePath + ".ni";
+    if (PathUtil::isFile(candidate) && PathUtil::fileReadble(candidate)) {
+        return candidate;
+    }
+    return std::string();
+}
+
 class CommandProc {
 protected:
     PbgzParameter parameter;
@@ -184,18 +198,16 @@ public:
         if (!parameter.referenceGenic.empty()) {
             std::string abspath = PathUtil::getAbsPath(parameter.referenceGenic);
             if (abspath.empty()) {
-                fprintf(stderr, "%s not exits or no permission to access.\n", parameter.inputFile.c_str());
+                fprintf(stderr, "%s not exits or no permission to access.\n",
+                        parameter.referenceGenic.c_str());
                 return -1;
             }
             parameter.referenceGenic = abspath;
         }
 
-        /* If -N is omitted, use the sibling <reference>.ni when it exists.  -N always wins. */
+        /* If -N is omitted, use the sibling <reference>.ni when it is a usable file.  -N wins. */
         if (!parameter.referenceGenic.empty() && parameter.niIndexFile.empty()) {
-            const std::string autoNi = parameter.referenceGenic + ".ni";
-            if (PathUtil::fileExists(autoNi)) {
-                parameter.niIndexFile = autoNi;
-            }
+            parameter.niIndexFile = findSiblingNiIndex(parameter.referenceGenic);
         }
 
         return 0;

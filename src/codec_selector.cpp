@@ -102,6 +102,17 @@ const uint32_t BWT_LEVEL_SIZE[10] = {
     1u << 25, 1u << 26, 1u << 27, 1u << 28, 0x7FFFFFFFu
 };
 
+/* Smallest coder_bwt_cm level whose block size fits the whole sample in one block. */
+int bwtLevelForSample(uint32_t sampleLen)
+{
+    for (int lv = 1; lv <= 9; ++lv) {
+        if (BWT_LEVEL_SIZE[lv] >= sampleLen) {
+            return lv;
+        }
+    }
+    return 9;
+}
+
 /* Minimum POS delta-varint bytes before trusting the bwt_cm vs coder_arith comparison. */
 const uint32_t MIN_POS_DELTA_SAMPLE = 8u << 10;   /* 8 KB of varint bytes */
 
@@ -225,10 +236,8 @@ bool trialLines(CoderType type, const std::vector<LineSample>& lines,
     return (outLen > 0 && outLen < cap && io.err == coder_io::IO_OK);
 }
 
-/* Whether a field's candidates include a line-based coder that needs per-line views. */
-bool fieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
+bool candidatesNeedLineSample(const std::vector<CoderType>& candidates)
 {
-    const std::vector<CoderType>& candidates = samFieldCandidates(fieldIdx, mode);
     for (size_t i = 0; i < candidates.size(); ++i) {
         const CoderDescriptor* d = CoderFactory::descriptor(candidates[i]);
         if (d != nullptr && d->trialLineBased) {
@@ -238,30 +247,23 @@ bool fieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
     return false;
 }
 
+/* Whether a field's candidates include a line-based coder that needs per-line views. */
+bool fieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
+{
+    return candidatesNeedLineSample(samFieldCandidates(fieldIdx, mode));
+}
+
 /* BAM twin of fieldNeedsLineSample, read from kBamFieldCoderConfig. */
 bool bamFieldNeedsLineSample(uint32_t fieldIdx, uint8_t mode)
 {
-    const std::vector<CoderType>& candidates = bamFieldCandidates(fieldIdx, mode);
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        const CoderDescriptor* d = CoderFactory::descriptor(candidates[i]);
-        if (d != nullptr && d->trialLineBased) {
-            return true;
-        }
-    }
-    return false;
+    return candidatesNeedLineSample(bamFieldCandidates(fieldIdx, mode));
 }
 
 } // namespace
 
 int CodecSelector::pickBwtLevel(uint32_t sampleLen)
 {
-    /* Smallest level whose block size fits the whole sample in one block. */
-    for (int lv = 1; lv <= 9; ++lv) {
-        if (BWT_LEVEL_SIZE[lv] >= sampleLen) {
-            return lv;
-        }
-    }
-    return 9;
+    return bwtLevelForSample(sampleLen);
 }
 
 /* Sample bytes each candidate is measured on. A small probe is biased: coder_fc's
@@ -426,16 +428,6 @@ FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len
     return selectCoder(data, len, lines, candidates);
 }
 
-static int bwtLevelForSample(uint32_t sampleLen)
-{
-    for (int lv = 1; lv <= 9; ++lv) {
-        if (BWT_LEVEL_SIZE[lv] >= sampleLen) {
-            return lv;
-        }
-    }
-    return 9;
-}
-
 /* Trial bwt_cm and coder_arith on a rebuilt POS delta-varint stream. */
 static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& varint)
 {
@@ -450,7 +442,8 @@ static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& v
 
     uint32_t bwtLen = 0, bwtUs = 0, arithLen = 0, arithUs = 0, outLen = 0, outUs = 0;
     bool okBwt = trialEncode<coder_bwt_cm>(varint.data(), (uint32_t)varint.size(),
-                                           bwtLevelForSample((uint32_t)varint.size()), outLen, outUs);
+                                           bwtLevelForSample((uint32_t)varint.size()),
+                                           outLen, outUs);
     if (okBwt) {
         bwtLen = outLen;
         bwtUs = outUs;
@@ -1119,15 +1112,13 @@ static uint64_t parseDecimalField(const LineSample& field)
     return value;
 }
 
-/* Candidate coders for a SAM field: its mode-specific list intersected with the
-   registry's profile/level gate. Empty means a fixed strategy or none available. */
-static std::vector<CoderType> eligibleCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
+/* Candidate lists are heterogeneous only in where they are configured; the registry
+   gate (trialCandidate + creatable + profile/level eligible) is shared. */
+static std::vector<CoderType> filterEligibleCandidates(std::vector<CoderType> configured,
+                                                       uint8_t mode, uint8_t level)
 {
-    /* The mode's configured list, plus whatever the extreme-ratio path (-l9) adds for this field. */
-    std::vector<CoderType> configured = samFieldCandidates(fieldIdx, mode);
-    const std::vector<CoderType> extra = samFieldExtremeCandidates(fieldIdx, mode, level);
-    configured.insert(configured.end(), extra.begin(), extra.end());
     std::vector<CoderType> candidates;
+    candidates.reserve(configured.size());
     for (size_t c = 0; c < configured.size(); ++c) {
         const CoderType type = configured[c];
         const CoderDescriptor* desc = CoderFactory::descriptor(type);
@@ -1138,6 +1129,23 @@ static std::vector<CoderType> eligibleCandidates(uint32_t fieldIdx, uint8_t mode
         candidates.push_back(type);
     }
     return candidates;
+}
+
+static std::vector<CoderType> appendExtremeCandidates(std::vector<CoderType> configured,
+                                                      const std::vector<CoderType>& extra)
+{
+    configured.insert(configured.end(), extra.begin(), extra.end());
+    return configured;
+}
+
+/* Candidate coders for a SAM field: its mode-specific list intersected with the
+   registry's profile/level gate. Empty means a fixed strategy or none available. */
+static std::vector<CoderType> eligibleCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
+{
+    std::vector<CoderType> configured = samFieldCandidates(fieldIdx, mode);
+    const std::vector<CoderType> extra = samFieldExtremeCandidates(fieldIdx, mode, level);
+    return filterEligibleCandidates(appendExtremeCandidates(std::move(configured), extra),
+                                    mode, level);
 }
 
 /* BAM candidate list intersected with the registry's profile/level gate. */
@@ -1145,18 +1153,8 @@ static std::vector<CoderType> eligibleBamCandidates(uint32_t fieldIdx, uint8_t m
 {
     std::vector<CoderType> configured = bamFieldCandidates(fieldIdx, mode);
     const std::vector<CoderType> extra = bamFieldExtremeCandidates(fieldIdx, mode, level);
-    configured.insert(configured.end(), extra.begin(), extra.end());
-    std::vector<CoderType> candidates;
-    for (size_t c = 0; c < configured.size(); ++c) {
-        const CoderType type = configured[c];
-        const CoderDescriptor* desc = CoderFactory::descriptor(type);
-        if (desc == nullptr || !desc->trialCandidate || !CoderFactory::canMake(type) ||
-            !CoderFactory::eligible(type, mode, level)) {
-            continue;
-        }
-        candidates.push_back(type);
-    }
-    return candidates;
+    return filterEligibleCandidates(appendExtremeCandidates(std::move(configured), extra),
+                                    mode, level);
 }
 
 /* The same intersection for a FASTQ field, read off kFastqFieldCoderConfig. */
@@ -1164,18 +1162,8 @@ static std::vector<CoderType> eligibleFastqCandidates(uint32_t fieldIdx, uint8_t
 {
     std::vector<CoderType> configured = fastqFieldCandidates(fieldIdx, mode);
     const std::vector<CoderType> extra = fastqFieldExtremeCandidates(fieldIdx, mode, level);
-    configured.insert(configured.end(), extra.begin(), extra.end());
-    std::vector<CoderType> candidates;
-    for (size_t c = 0; c < configured.size(); ++c) {
-        const CoderType type = configured[c];
-        const CoderDescriptor* desc = CoderFactory::descriptor(type);
-        if (desc == nullptr || !desc->trialCandidate || !CoderFactory::canMake(type) ||
-            !CoderFactory::eligible(type, mode, level)) {
-            continue;
-        }
-        candidates.push_back(type);
-    }
-    return candidates;
+    return filterEligibleCandidates(appendExtremeCandidates(std::move(configured), extra),
+                                    mode, level);
 }
 
 /* Chromosome index of an RNAME view, or 0xFFFF for '*', '=', or an undeclared name. */
@@ -1252,11 +1240,28 @@ static FieldCodecSelection seqMatchCoderChoice(const uint8_t* sample, uint32_t s
     return sel;
 }
 
-uint32_t CodecSelector::extractSeqReferenceSamples(RoughIOBlock* block,
-                                                   std::vector<SeqRefRecord>& records,
-                                                   std::vector<uint8_t>& seq,
-                                                   std::vector<uint32_t>& nPositions,
-                                                   uint32_t sampleBudget)
+/* One record of the SEQ reference trial: its SEQ range in the sample plus either views
+   into a SAM text block or values resolved directly from BAM columns. */
+struct SeqRefRecord {
+    uint32_t seqBeg = 0;
+    uint32_t seqEnd = 0;
+    LineSample flag{nullptr, 0};
+    LineSample rname{nullptr, 0};
+    LineSample pos{nullptr, 0};
+    LineSample cigar{nullptr, 0};
+    bool resolved = false;
+    uint16_t flagVal = 0;
+    uint64_t posVal = 0;
+    uint16_t chrId = 0;
+    uint32_t refConsumed = 0;
+    std::vector<CigarOp> ops;
+};
+
+static uint32_t extractSeqReferenceSamples(RoughIOBlock* block,
+                                           std::vector<SeqRefRecord>& records,
+                                           std::vector<uint8_t>& seq,
+                                           std::vector<uint32_t>& nPositions,
+                                           uint32_t sampleBudget)
 {
     records.clear();
     seq.clear();
@@ -1381,7 +1386,7 @@ static int32_t pickSeqExcForm(SeqExceptionClass& exc, uint8_t level, uint8_t mod
 
 /* Shared verdict side of the SEQ reference trial: build the payload, choose the match
    coder and split layout, and pick the N-position form. */
-static bool runSeqRefTrial(std::vector<SeqRefRecord>& records,
+static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
                            const std::vector<uint8_t>& seq,
                            const std::vector<uint32_t>& nPositions,
                            Reference* reference, uint8_t level, uint8_t mode,
@@ -1400,7 +1405,7 @@ static bool runSeqRefTrial(std::vector<SeqRefRecord>& records,
     std::vector<CigarOp> opsLocal;
     uint32_t refCoded = 0;
     for (size_t r = 0; r < records.size(); ++r) {
-        SeqRefRecord& rec = records[r];
+        const SeqRefRecord& rec = records[r];
         const uint32_t seqLength = rec.seqEnd - rec.seqBeg;
         if (seqLength == 0) {
             continue;
@@ -1549,9 +1554,8 @@ static bool runSeqRefTrial(std::vector<SeqRefRecord>& records,
     return true;
 }
 
-
-bool CodecSelector::selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
-                                            uint8_t mode, PreprocessInfo& info)
+static bool selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
+                                    uint8_t mode, PreprocessInfo& info)
 {
     if (block == nullptr || reference == nullptr) {
         return false;
@@ -1598,7 +1602,7 @@ static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t included
         const uint32_t nQ = cols.qnameLen[r];
         const bool headerLine = (nQ > 0 && cols.qname[qOff] == (uint8_t)'@');
         qOff += nQ;
-        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
+        const uint32_t lSeq = (cols.lSeq[r] > 0) ? (uint32_t)cols.lSeq[r] : 0;
         const uint32_t nOps = cols.cigarLen[r];
         if (headerLine) {
             sOff += lSeq;
@@ -1662,17 +1666,13 @@ static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t included
     return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, true);
 }
 
-/* Collect the QNAME column and its tab positions from a SAM-text block. Returns false
-   when the block has no record QNAME or the split layout cannot address every line. */
-static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
-                               std::vector<LineTabs>& fieldTabs, size_t& headEndLine)
+/* Scan the QNAME column of a buffer whose lines end at npos (newline excluded),
+   locate its header block and tab positions, and analyze the names. */
+static bool analyzeQnameColumnBuffer(const uint8_t* buffer, const std::vector<size_t>& npos,
+                                     IdSplitAnalysis& analysis,
+                                     std::vector<LineTabs>& fieldTabs, size_t& headEndLine)
 {
-    if (block == nullptr || block->getBuffer() == nullptr) {
-        return false;
-    }
-    const uint8_t* buffer = block->getBuffer();
-    const std::vector<size_t>& npos = block->getNpos();
-    if (npos.empty()) {
+    if (buffer == nullptr || npos.empty()) {
         return false;
     }
 
@@ -1704,6 +1704,18 @@ static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
         fieldTabs.push_back(std::move(tabs));
     }
     return analyzeQnameColumn(buffer, npos, fieldTabs, (int64_t)headEndLine, analysis);
+}
+
+/* Collect the QNAME column and its tab positions from a SAM-text block. Returns false
+   when the block has no record QNAME or the split layout cannot address every line. */
+static bool collectQnameColumn(RoughIOBlock* block, IdSplitAnalysis& analysis,
+                               std::vector<LineTabs>& fieldTabs, size_t& headEndLine)
+{
+    if (block == nullptr || block->getBuffer() == nullptr) {
+        return false;
+    }
+    return analyzeQnameColumnBuffer(block->getBuffer(), block->getNpos(), analysis, fieldTabs,
+                                    headEndLine);
 }
 
 /* Shared QNAME layout trial body: run affix/qname/dedup encoders on one QNAME column
@@ -1829,7 +1841,6 @@ static bool selectQnameLayoutFromColumn(const uint8_t* buffer, const std::vector
     return true;
 }
 
-
 bool CodecSelector::selectQnameLayout(RoughIOBlock* block, PreprocessInfo& info)
 {
     if (block == nullptr || block->getBuffer() == nullptr) {
@@ -1873,32 +1884,7 @@ static bool selectBamQnameLayout(const BamColumns& cols, uint32_t includedRecord
     IdSplitAnalysis analysis;
     std::vector<LineTabs> fieldTabs;
     size_t headEndLine = 0;
-    while (headEndLine < npos.size()) {
-        const size_t lineStart = (headEndLine == 0) ? 0 : npos[headEndLine - 1] + 1;
-        if (lineStart >= npos[headEndLine] || qbuf[lineStart] != '@') {
-            break;
-        }
-        ++headEndLine;
-    }
-    for (size_t lineIdx = headEndLine; lineIdx < npos.size(); ++lineIdx) {
-        const size_t lineStart = (lineIdx == 0) ? 0 : npos[lineIdx - 1] + 1;
-        const size_t lineEnd = npos[lineIdx];
-        if (lineStart >= lineEnd || qbuf[lineStart] == '@') {
-            fieldTabs.emplace_back();
-            continue;
-        }
-        LineTabs tabs;
-        for (size_t i = lineStart; i < lineEnd; ++i) {
-            if (qbuf[i] == '\t') {
-                tabs.push_back((int64_t)(i - lineStart));
-            }
-        }
-        if (tabs.empty()) {
-            return false;
-        }
-        fieldTabs.push_back(std::move(tabs));
-    }
-    if (!analyzeQnameColumn(qbuf.data(), npos, fieldTabs, (int64_t)headEndLine, analysis)) {
+    if (!analyzeQnameColumnBuffer(qbuf.data(), npos, analysis, fieldTabs, headEndLine)) {
         return false;
     }
     const size_t scratchSize = std::max<size_t>((size_t)2 << 20,
@@ -2216,7 +2202,7 @@ public:
     void format(uint32_t r, BamFormattedRecord& out)
     {
         out.clear();
-        const uint32_t lSeq = (uint32_t)cols_.lSeq[r];
+        const uint32_t lSeq = (cols_.lSeq[r] > 0) ? (uint32_t)cols_.lSeq[r] : 0;
         const uint32_t nQ = cols_.qnameLen[r];
         const uint32_t nOps = cols_.cigarLen[r];
         const uint32_t nTags = cols_.tagsLen[r];
@@ -2457,7 +2443,7 @@ static void extractBamInitialQualSamples(const BamColumns& cols, const BamSample
         if (scanned >= sampleBudget) {
             break;
         }
-        const uint32_t lSeq = (uint32_t)cols.lSeq[r];
+        const uint32_t lSeq = (cols.lSeq[r] > 0) ? (uint32_t)cols.lSeq[r] : 0;
         if (header) {
             sOff += lSeq;
             continue;
@@ -2491,7 +2477,7 @@ static void extractBamInitialQualSamples(const BamColumns& cols, const BamSample
    extractPosDeltaSamples/fieldLines would have supplied, without materializing text. */
 static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
                                                   const BamSampleInfo& sample,
-                                                  const BamFieldSamples& fields,
+                                                  uint32_t sampledPosLines,
                                                   uint32_t maxLines,
                                                   std::vector<uint64_t>* varintCounts)
 {
@@ -2510,11 +2496,7 @@ static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
         qOff += nQ;
     }
     const uint32_t posLinesCount = std::min(maxLines, nonHeader);
-    const uint32_t fieldCount = (uint32_t)fields.fieldLines[SAM_POS].size();
-    uint32_t count = std::max(posLinesCount, fieldCount);
-    if (count > nonHeader) {
-        count = nonHeader;
-    }
+    const uint32_t count = std::min(nonHeader, std::max(posLinesCount, sampledPosLines));
 
     std::vector<uint8_t> varint;
     int64_t prevPos = 0;
@@ -2906,8 +2888,9 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
 
         if (f == (uint32_t)SAM_POS) {
             const uint32_t posSampleLen = (uint32_t)fieldBufs[SAM_POS].size();
-            trials.push_back([cols, &sample, &samples, compressLevel, mode, posSampleLen, &info,
-                              &posCounts, &posSampleBytes]() {
+            const uint32_t sampledPosLines = (uint32_t)fieldLines[SAM_POS].size();
+            trials.push_back([cols, &sample, sampledPosLines, compressLevel, mode, posSampleLen,
+                              &info, &posCounts, &posSampleBytes]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + SAM_POS);
                 if (mode == PBGZ_MODE_FAST) {
                     info.fields[SAM_POS] = fixedSelection(CoderType::RANS, posSampleLen);
@@ -2919,7 +2902,7 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     posTrialLines = POS_TRIAL_MAX_LINES;
                 }
                 info.fields[SAM_POS] = selectBamPosDeltaCoder(
-                    *cols, sample, samples, posTrialLines, &posCounts);
+                    *cols, sample, sampledPosLines, posTrialLines, &posCounts);
                 posSampleBytes = info.fields[SAM_POS].sampleLen;
             });
             continue;
