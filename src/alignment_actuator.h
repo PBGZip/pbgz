@@ -85,7 +85,15 @@ protected:
             return c;
         }
 
+        const uint32_t orderBlockId =
+            (blockId <= (uint64_t)UINT32_MAX) ? (uint32_t)blockId : UINT32_MAX;
+        if (orderBlockId != UINT32_MAX) {
+            pre->waitSeqProbeOrder(orderBlockId);
+        }
+        CoderType result = CoderType::FC;
+        {
         std::lock_guard<std::mutex> lock(pre->seqProbeMutex);
+        auto chooseLocked = [&]() -> CoderType {
         int32_t chosen = pre->seqChosenCoder.load(std::memory_order_relaxed);
         const bool first = (pre->seqProbeSamples == 0);
         const bool sample = first || (!pre->seqProbeDone &&
@@ -152,6 +160,28 @@ protected:
                      coderTypeToMagic((CoderType)chosen));
         }
         return (CoderType)chosen;
+        };
+        result = chooseLocked();
+        }
+        if (orderBlockId != UINT32_MAX) {
+            pre->markSeqProbeBlockDone(orderBlockId);
+        }
+        return result;
+    }
+
+    /* A block can call chooseSeqMatchCoder() at most once during its SEQ column.
+       Mark it resolved as soon as it takes a path that cannot call the probe, or
+       immediately after the probe returns, so higher-id blocks waiting for probe
+       ordering do not wait for the rest of a low-id block's SEQ encoding. */
+    void markSeqProbeDoneForBlock() {
+        PreprocessInfo* pre = preprocessInfoMut();
+        if (pre == nullptr || inBlockPtr == nullptr) {
+            return;
+        }
+        const int64_t bid = inBlockPtr->getBlockId();
+        if (bid >= 0 && (uint64_t)bid <= (uint64_t)UINT32_MAX) {
+            pre->markSeqProbeBlockDone((uint32_t)bid);
+        }
     }
 
     /* Cached check: the loaded reference matches the header's @SQ layout. The result

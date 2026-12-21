@@ -342,7 +342,7 @@ int32_t BamRawBinaryCodecActuator::compress() {
     }
 
     outBlockPtr->setDataLen(io.data_len);
-    if (inBlockPtr->getBlockType() != BINARY) {
+    if (updateInputBlockType_ && inBlockPtr->getBlockType() != BINARY) {
         LOG_DEBUG("Reset block type to %d", BINARY);
         inBlockPtr->setBlockType(BINARY);
     }

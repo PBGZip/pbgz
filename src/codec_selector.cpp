@@ -260,20 +260,6 @@ static uint32_t trialProbeStart()
     return PROBE_START;
 }
 
-/* How much size penalty the verdict will take for a much faster coder; the trial time
-   only evidences order-of-magnitude differences. */
-struct SpeedTrade {
-    bool   enabled;
-    double maxPenaltyPct;   /* extra output tolerated on the faster candidate, in percent */
-    double minFactor;       /* how many times faster it has to be */
-};
-
-static const SpeedTrade& speedTrade()
-{
-    static const SpeedTrade t = { true, 1.0, 2.0 };
-    return t;
-}
-
 /* Fixed verdict for a field whose fast path has exactly one coder: no trial is run, so no
    archive-profile coder is exercised during preprocessing. */
 static FieldCodecSelection fixedSelection(CoderType type, uint32_t sampleLen)
@@ -288,13 +274,13 @@ static FieldCodecSelection fixedSelection(CoderType type, uint32_t sampleLen)
     return sel;
 }
 
-/* Winner among the trialled candidates: smallest output unless a clearly faster coder
-   is close enough. outLen receives the chosen coder's measured length. */
+/* Winner among the trialled candidates: smallest output only.  Timing is kept for
+   reporting but must not influence the coder choice, otherwise scheduling/load changes
+   the compressed bytes.  Ties keep the first trial in the fixed priority order. */
 static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint32_t& outLen)
 {
     CoderType best = CoderType::FC;
     uint32_t bestLen = UINT32_MAX;
-    uint32_t bestUs = 0;
     for (uint32_t i = 0; i < sel.trialCount; ++i) {
         if (sel.trialLen[i] == 0) {
             continue;
@@ -302,37 +288,9 @@ static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint32_t& outLe
         if (sel.trialLen[i] < bestLen) {
             bestLen = sel.trialLen[i];
             best = sel.trialCoder[i];
-            bestUs = sel.trialUs[i];
         }
     }
     outLen = (bestLen == UINT32_MAX) ? 0 : bestLen;
-
-    const SpeedTrade& trade = speedTrade();
-    if (!trade.enabled || bestLen == UINT32_MAX || bestUs == 0) {
-        return best;
-    }
-
-    const double limit = (double)bestLen * (1.0 + trade.maxPenaltyPct / 100.0);
-    CoderType fastest = best;
-    uint32_t fastestLen = bestLen;
-    uint32_t fastestUs = bestUs;
-    for (uint32_t i = 0; i < sel.trialCount; ++i) {
-        if (sel.trialLen[i] == 0 || sel.trialUs[i] == 0) {
-            continue;
-        }
-        if ((double)sel.trialLen[i] > limit) {
-            continue;
-        }
-        if (sel.trialUs[i] < fastestUs) {
-            fastestUs = sel.trialUs[i];
-            fastestLen = sel.trialLen[i];
-            fastest = sel.trialCoder[i];
-        }
-    }
-    if (fastest != best && (double)fastestUs * trade.minFactor <= (double)bestUs) {
-        outLen = fastestLen;
-        return fastest;
-    }
     return best;
 }
 

@@ -58,6 +58,10 @@ public:
     int32_t compress() override;
     int32_t decompress() override;
 
+    /* Parse the block's raw BAM record stream into structured columns once.  Used
+       before launching an optional raw-binary trial on a helper thread. */
+    int32_t prepareColumns();
+
     /* Number of records whose SEQ is '*' (l_seq == 0). */
     uint32_t missingSeqCount() const {
         if (cols == nullptr) {

@@ -868,6 +868,30 @@ public:
 
     int32_t encode(Json::Value& streamMeta) {
         streamMeta_ = &streamMeta;
+        PreprocessInfo* seedPre =
+            (owner_.pbgzEngine != nullptr) ? owner_.pbgzEngine->getPreprocessInfoMut() : nullptr;
+        const int64_t rawBid = (owner_.inBlockPtr != nullptr)
+                                   ? owner_.inBlockPtr->getBlockId()
+                                   : -1;
+        const uint32_t seedBid = (rawBid >= 0) ? (uint32_t)rawBid : UINT32_MAX;
+        struct SeedGuard {
+            PreprocessInfo* pre;
+            uint32_t bid;
+            ~SeedGuard()
+            {
+                if (pre == nullptr) {
+                    return;
+                }
+                if (bid == 1) {
+                    pre->markTagPlanSeeded();
+                    pre->publishTagTextSkip(0);
+                }
+                if (bid >= 1 && bid <= 64) {
+                    pre->markTagLayoutWarmupDone(bid);
+                }
+            }
+        } seedGuard{seedPre, seedBid};
+
         if (owner_.compressMode() != PBGZ_MODE_ARCHIVE || cols->tags.empty()) {
             return encodeRawTags(streamMeta);
         }
@@ -878,13 +902,25 @@ public:
         }
         const auto tagEncT0 = pbgzprof::nowOrZero();
         if (encodeIdStreams() != 0) return -1;
+        if (tagPre != nullptr && tagBlockId > 1 && wantPerTag) {
+            tagPre->waitTagPlanSeeded();
+        }
         int32_t rc = encodePerTagColumns();
         if (rc != 0) return rc;
+        if (tagPre != nullptr && tagBlockId == 1) {
+            tagPre->markTagPlanSeeded();
+        }
         rc = encodeDerivedColumns();
         if (rc != 0) return rc;
         rc = encodeCombinedColumns();
         if (rc != 0) return rc;
+        if (tagPre != nullptr && tagBlockId == 1) {
+            tagPre->publishTagTextSkip(0);
+        }
         decideCombinedLayout();
+        if (tagPre != nullptr && tagBlockId >= 1 && tagBlockId <= 64) {
+            tagPre->markTagLayoutWarmupDone(tagBlockId);
+        }
         pbgzprof::addSince(pbgzprof::TAG_ENCODE, tagEncT0);
         return commitTagColumns();
     }
@@ -981,9 +1017,13 @@ private:
         derivedMd.clear(); derivedNm = 0; derivedScratch.clear(); derivedOps.clear();
         recSeqOff = 0; recCigOff = 0;
         key.clear(); typeKey.clear();
+        hasIntTag = false;
         tagPre = (owner_.pbgzEngine != nullptr) ? owner_.pbgzEngine->getPreprocessInfoMut() : nullptr;
-        earlyLayout = (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
         tagBlockId = (uint32_t)owner_.inBlockPtr->getBlockId();
+        if (tagPre != nullptr && deriveActive && tagBlockId > 64) {
+            tagPre->waitTagLayoutWarmup();
+        }
+        earlyLayout = (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
         constexpr uint32_t kWarm = 64;
         decideLayout = (tagBlockId >= 1 && tagBlockId <= kWarm);
         if (!deriveActive) {
@@ -1088,17 +1128,9 @@ private:
             } else {
                 const uint32_t colKey = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
                 TagCol& col = tagCols[colKey];
-                /* Scenario gate: only take this shortcut when the file-level verdict
-                   says the typed layout wins by >=5% (tagTextSkip == 1, e.g. ctvt_5T1's
-                   18,272 vs 19,532 on the first block).  Files where text wins or the two
-                   are close (ISO-10-04: 6,203 vs 6,191; OG38: 73,936 vs 71,390) keep
-                   building both, so their output is untouched.  Within that scenario the
-                   text mirror is dead weight for every block, whatever its size. */
-                if (tagPre != nullptr &&
-                    tagPre->tagTextSkip.load(std::memory_order_relaxed) == 1 &&
-                    (type == 'c' || type == 'C' || type == 's' || type == 'S' ||
-                     type == 'i' || type == 'I')) {
-                    col.textOk = false;
+                if (type == 'c' || type == 'C' || type == 's' || type == 'S' ||
+                    type == 'i' || type == 'I') {
+                    hasIntTag = true;
                 }
                 const size_t t0 = col.typed.size();
                 const size_t x0 = col.text.size();
@@ -1448,9 +1480,10 @@ private:
                 planned = it->second;
             }
         }
-        const bool wantTyped = (planned == 255 || planned == 0 || (planned == 1 && !col.textOk) ||
+        const bool colTextOk = col.textOk;
+        const bool wantTyped = (planned == 255 || planned == 0 || (planned == 1 && !colTextOk) ||
                                 (planned == 2 && col.dvarint.empty()));
-        const bool wantText = (planned == 255 || planned == 1) && col.textOk;
+        const bool wantText = (planned == 255 || planned == 1) && colTextOk;
         const bool wantDelta = (planned == 255 || planned == 2) && !col.dvarint.empty();
 
         std::vector<uint8_t> typedBytes, textBytes, deltaBytes;
@@ -1507,7 +1540,7 @@ private:
                 et.coder = fcCoder;
             }
         }
-        if (planned == 255 && tagPre != nullptr) {
+        if (planned == 255 && tagPre != nullptr && tagBlockId == 1) {
             std::lock_guard<std::mutex> lock(tagPre->tagPlanMutex);
             tagPre->tagPlan.emplace(keyStr, chosen);
         }
@@ -1550,20 +1583,25 @@ private:
                 combTypedDst = fcDst;
             }
         }
+        bool localSkipText = false;
+        if (tagPre != nullptr && tagBlockId > 1) {
+            tagPre->waitTagTextSkipSeeded();
+            localSkipText = (tagPre->tagTextSkip.load(std::memory_order_relaxed) == 1);
+        }
+        const bool textUsable = combTextOk && !(localSkipText && hasIntTag);
         const uint32_t combTextDst =
-            combTextOk ? encodeStripBlob(combText, combTextBytes, combTextCoder) : 0;
+            textUsable ? encodeStripBlob(combText, combTextBytes, combTextCoder) : 0;
         combUseTyped =
             (combTextDst == 0) || (combTypedDst > 0 && combTypedDst + 8 < combTextDst);
         combBestDst = combUseTyped ? combTypedDst : combTextDst;
-        if (tagPre != nullptr && combTextDst > 0 &&
-            tagPre->tagTextSkip.load(std::memory_order_relaxed) == -1) {
-            /* typed must win clearly; otherwise keep building text for the file. */
-            tagPre->tagTextSkip.store(
-                (combTypedDst > 0 && combTypedDst + combTypedDst / 20 < combTextDst) ? 1 : 0,
-                std::memory_order_relaxed);
+        if (tagPre != nullptr && tagBlockId == 1) {
+            const int32_t decision =
+                (combTextDst > 0 && combTypedDst > 0 &&
+                 combTypedDst + combTypedDst / 20 < combTextDst) ? 1 : 0;
+            tagPre->publishTagTextSkip(decision);
             LOG_DEBUG("TAGTEXT block=%ld typed=%u text=%u skip=%d",
                       (long)owner_.inBlockPtr->getBlockId(), combTypedDst, combTextDst,
-                      (int)tagPre->tagTextSkip.load());
+                      decision);
         }
         LOG_DEBUG("TAGCOMB block=%ld recs=%u seqs=%zu types=%zu typed=%u text=%u useTyped=%d ok=%d tlen=%zu xlen=%zu",
                   (long)owner_.inBlockPtr->getBlockId(), cols->nRecords, seqs.size(), typeSeqs.size(),
@@ -1756,6 +1794,7 @@ private:
     int32_t earlyLayout = -1;
     uint32_t tagBlockId = 0;
     bool decideLayout = false;
+    bool hasIntTag = false;
     bool wantPerTag = false;
     bool wantCombined = false;
     bool buildCombinedData = false;
@@ -1948,9 +1987,14 @@ int32_t BamCodecActuator::encodeQnameChunk(const uint8_t* qnameStream, size_t qn
 
             const PreprocessInfo* preInfo =
                 (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
-            const int32_t verdict = (preInfo != nullptr)
-                                        ? preInfo->qnameUseAffix.load(std::memory_order_relaxed)
-                                        : -1;
+            int32_t verdict = (inBlockPtr != nullptr)
+                                  ? inBlockPtr->getQnameVerdictSnapshot()
+                                  : RoughIOBlock::kVerdictUnset;
+            if (verdict == RoughIOBlock::kVerdictUnset) {
+                verdict = (preInfo != nullptr)
+                              ? preInfo->qnameUseAffix.load(std::memory_order_relaxed)
+                              : -1;
+            }
 
             QnameColumnInput in;
             in.buffer = samBuf.data();
@@ -2730,6 +2774,7 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
                     }
                 }
                 if (cols->seq.empty()) {
+                    markSeqProbeDoneForBlock();
                     return 0;
                 }
                 CoderType rawCoder = CoderType::FC;
@@ -2752,6 +2797,8 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
                                                    engineCompressLevel(), fastCandidate,
                                                    (uint64_t)inBlockPtr->getBlockId(), noPack,
                                                    true, decisionBytes);
+                } else {
+                    markSeqProbeDoneForBlock();
                 }
                 if (rawCoder == CoderType::FC &&
                     (cols->seq.size() <= kBamFcMin || cols->seq.size() >= FC_MAX_LEN)) {
@@ -2961,6 +3008,23 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
 {
     seqExcPos_.clear();
     seqExcCh_.clear();
+    PreprocessInfo* probePre = preprocessInfoMut();
+    const int64_t probeRawBid =
+        (inBlockPtr != nullptr) ? inBlockPtr->getBlockId() : -1;
+    const uint32_t probeBid =
+        (probeRawBid >= 0 && (uint64_t)probeRawBid <= (uint64_t)UINT32_MAX)
+            ? (uint32_t)probeRawBid
+            : UINT32_MAX;
+    struct SeqProbeGuard {
+        PreprocessInfo* pre;
+        uint32_t bid;
+        ~SeqProbeGuard()
+        {
+            if (pre != nullptr && bid != UINT32_MAX) {
+                pre->markSeqProbeBlockDone(bid);
+            }
+        }
+    } seqProbeGuard{probePre, probeBid};
     /* seqRefEligible addresses the reference by @SQ index, so only use it when the FASTA matches the header; else fall to the raw path. */
     const bool noRef = !referenceUsableForSeq();
     const int64_t refMaxBase = noRef ? 0 : ((int64_t)pRefeGene->getSquashLength() << 2);
@@ -2994,6 +3058,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
             return rc;
         }
         markSeqLayoutSettled();
+        markSeqProbeDoneForBlock();
         return encodeRawBwtColumn(SAM_SEQ, cols->seq.data(), cols->seq.size(),
                                   streamMeta, "SEQ");
     }
@@ -3185,6 +3250,8 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
         matchCoder = chooseSeqMatchCoder(diff.data(), (uint32_t)diff.size(),
                                         engineCompressLevel(), false,
                                         inBlockPtr->getBlockId(), noPack, false);
+    } else {
+        markSeqProbeDoneForBlock();
     }
     if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty()) {
         if (rle.useRle) {
@@ -3256,6 +3323,7 @@ int32_t BamCodecActuator::encodeSeqSplitDiffColumn(const std::vector<uint8_t>& m
                                                    const std::vector<uint8_t>* ins,
                                                    bool codeMapping)
 {
+    markSeqProbeDoneForBlock();
     const bool hasIns = (ins != nullptr && !ins->empty());
     /* The reference-coded half is sparse; the records that cannot use the
        reference travel separately so the run/value split sees the sparse half. */
@@ -3711,6 +3779,7 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<SeqConsensusWindo
                                 (splitIns && !insDiff.empty()) ? &insDiff : nullptr, true),
             streamMeta, seqStreamStart);
     }
+    markSeqProbeDoneForBlock();
     const int32_t rc = encodeTypedColumn(SAM_SEQ, seqMatchStreamCoder(), rawDiff.data(),
                                          rawDiff.size(), streamMeta, "SEQR", "ref");
     if (rc >= 0) {
@@ -3778,7 +3847,12 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
             (preInfo != nullptr) ? preInfo->getField(SAM_QUAL) : nullptr;
         /* The multi-block confirmation may have replaced the first-block verdict. */
         if (preInfo != nullptr) {
-            const int32_t overrideCoder = preInfo->qualCoder();
+            int32_t overrideCoder = (inBlockPtr != nullptr)
+                                        ? inBlockPtr->getQualCoderSnapshot()
+                                        : RoughIOBlock::kVerdictUnset;
+            if (overrideCoder == RoughIOBlock::kVerdictUnset) {
+                overrideCoder = preInfo->qualCoder();
+            }
             const CoderType confirmed =
                 (overrideCoder >= 0) ? (CoderType)overrideCoder
                                      : preInfo->coderFor(SAM_QUAL, CoderType::QUAL);
@@ -3924,6 +3998,28 @@ int32_t BamCodecActuator::encodeQualMissing(Json::Value& streamMeta)
                              streamMeta, "Q_MISS", "qmiss");
 }
 
+int32_t BamCodecActuator::prepareColumns()
+{
+    if (inBlockPtr == nullptr) {
+        return -1;
+    }
+    cols = inBlockPtr->getBamColumns().get();
+    if (cols == nullptr || cols->nRecords == 0) {
+        return -1;
+    }
+    if (!cols->columnsBuilt) {
+        PBGZ_PROF_SCOPE(pbgzprof::CODER_PARSE);
+        const uint8_t* stream = inBlockPtr->getBuffer() + cols->recordStreamOffset;
+        const size_t streamLen = (size_t)inBlockPtr->getDataLen() - cols->recordStreamOffset;
+        if (0 != bamcol::parseRecordStream(stream, streamLen, *cols)) {
+            LOG_ERROR("BamActuator: block %ld failed to parse its raw record stream",
+                      (long)inBlockPtr->getBlockId());
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int32_t BamCodecActuator::compress()
 {
     if (inBlockPtr == nullptr || outBlockPtr == nullptr) {
@@ -3942,14 +4038,10 @@ int32_t BamCodecActuator::compress()
 
     /* Fast mode: parse the raw record stream into columns here, on the compressing worker, not on the reader. */
     if (!cols->columnsBuilt) {
-        PBGZ_PROF_SCOPE(pbgzprof::CODER_PARSE);
-        const uint8_t* stream = inBlockPtr->getBuffer() + cols->recordStreamOffset;
-        const size_t streamLen = (size_t)inBlockPtr->getDataLen() - cols->recordStreamOffset;
-        if (0 != bamcol::parseRecordStream(stream, streamLen, *cols)) {
-            LOG_ERROR("BamActuator: block %ld failed to parse its raw record stream",
-                      (long)inBlockPtr->getBlockId());
+        if (prepareColumns() != 0) {
             return -1;
         }
+        cols = inBlockPtr->getBamColumns().get();
     }
 
     /* Structured columns are smaller than the SAM text they replace, so the raw block is a safe upper bound. */
@@ -6838,6 +6930,7 @@ void bamProbeSeqMatchCoder(RoughIOBlock* block, Reference* reference, Preprocess
     if (block == nullptr || block->getBamColumns() == nullptr) {
         return;
     }
+    std::lock_guard<std::mutex> probeLock(info.seqProbeMutex);
     /* Same sampling schedule as the SAM actuator's match-coder probe, but driven from the
        serial reader thread so every block sees the same verdict. */
     if (info.seqProbeDone) {
@@ -7042,7 +7135,6 @@ void bamProbeSeqMatchCoder(RoughIOBlock* block, Reference* reference, Preprocess
     if (!okFc) { fc = ak; fcu = aku; }
     if (!okCtx) { ctx = ak; ctxu = aku; }
 
-    std::lock_guard<std::mutex> lock(info.seqProbeMutex);
     info.seqProbeFcSize += fc;
     info.seqProbeCtxSize += ctx;
     info.seqProbeAkSize += ak;

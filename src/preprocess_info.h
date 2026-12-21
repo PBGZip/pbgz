@@ -235,9 +235,35 @@ struct PreprocessInfo {
     std::atomic<uint64_t> bamBinSum;
     /* 1 = warm-up showed binary/columns within 3%, so re-check periodically. */
     std::atomic<int32_t> bamRecheck;
+    /* Deterministic warm-up resolution for the legacy BAM binary/columns mode.
+       The reader pre-scans blocks 1..4 for missing SEQ; if not every warm-up block
+       has a missing-SEQ record the mode can never be chosen, so no worker waits.
+       Otherwise blocks >4 wait until blocks 1..4 have both trialled and been
+       marked done, and the mode is computed once from the accumulated sizes. */
+    std::atomic<int32_t> bamWarmupModePossible{0};
+    std::mutex bamWarmupMutex;
+    std::condition_variable bamWarmupCv;
+    std::set<uint32_t> bamWarmupDoneBlocks;
+    bool bamWarmupResolved = false;
+    uint64_t bamWarmupColSum = 0;
+    uint64_t bamWarmupBinSum = 0;
+    uint32_t bamWarmupSamples = 0;
+    uint32_t bamWarmupMissingBlocks = 0;   /* reader thread only */
     /* File-level OPTION text candidate: -1 undecided, 1 = skip integer text on large
        tag blocks (typed clearly wins), 0 = keep the text candidate. */
     std::atomic<int32_t> tagTextSkip;
+    /* Ordered warm-up/seed state for the BAM tag encoder: block 1 seeds the
+       tag plan and tag text-skip verdict; blocks 1..64 contribute the tag-layout
+       warm-up aggregate.  Later blocks wait for these values instead of racing
+       with completion order. */
+    std::condition_variable tagPlanCv;
+    bool tagPlanSeeded = false;
+    std::mutex tagTextSkipMutex;
+    std::condition_variable tagTextSkipCv;
+    bool tagTextSkipSeeded = false;
+    std::mutex tagLayoutMutex;
+    std::condition_variable tagLayoutCv;
+    std::set<uint32_t> tagLayoutWarmupDone;
 
     /* No-usable-reference SEQ: 1 = block consensus, 0 = plain 2-bit bases, -1 = undecided.
        The first block trials both and the file keeps the smaller. */
@@ -313,6 +339,108 @@ struct PreprocessInfo {
         seqNoRefCv.notify_all();
     }
 
+    /* Ordered SEQ probe helpers (see chooseSeqMatchCoder). */
+    void waitSeqProbeOrder(uint32_t blockId)
+    {
+        std::unique_lock<std::mutex> lock(seqProbeOrderMutex);
+        seqProbeOrderCv.wait(lock, [this, blockId]() {
+            for (uint32_t id = 0; id < blockId; ++id) {
+                if (seqProbeResolvedBlocks.find(id) == seqProbeResolvedBlocks.end()) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+    void markSeqProbeBlockDone(uint32_t blockId)
+    {
+        std::lock_guard<std::mutex> lock(seqProbeOrderMutex);
+        seqProbeResolvedBlocks.insert(blockId);
+        seqProbeOrderCv.notify_all();
+    }
+
+    /* Ordered TAG warm-up/plan helpers. */
+    void markTagPlanSeeded()
+    {
+        std::lock_guard<std::mutex> lock(tagPlanMutex);
+        tagPlanSeeded = true;
+        tagPlanCv.notify_all();
+    }
+    void waitTagPlanSeeded()
+    {
+        std::unique_lock<std::mutex> lock(tagPlanMutex);
+        tagPlanCv.wait(lock, [this]() { return tagPlanSeeded; });
+    }
+    void publishTagTextSkip(int32_t verdict)
+    {
+        std::lock_guard<std::mutex> lock(tagTextSkipMutex);
+        if (!tagTextSkipSeeded) {
+            tagTextSkip.store(verdict, std::memory_order_relaxed);
+            tagTextSkipSeeded = true;
+        }
+        tagTextSkipCv.notify_all();
+    }
+    void waitTagTextSkipSeeded()
+    {
+        std::unique_lock<std::mutex> lock(tagTextSkipMutex);
+        tagTextSkipCv.wait(lock, [this]() { return tagTextSkipSeeded; });
+    }
+    void markTagLayoutWarmupDone(uint32_t blockId)
+    {
+        std::lock_guard<std::mutex> lock(tagLayoutMutex);
+        tagLayoutWarmupDone.insert(blockId);
+        tagLayoutCv.notify_all();
+    }
+    void waitTagLayoutWarmup()
+    {
+        std::unique_lock<std::mutex> lock(tagLayoutMutex);
+        tagLayoutCv.wait(lock, [this]() {
+            for (uint32_t id = 1; id <= 64; ++id) {
+                if (tagLayoutWarmupDone.find(id) == tagLayoutWarmupDone.end()) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    /* Deterministic BAM binary/columns warm-up helpers. */
+    void recordBamWarmupSample(uint64_t colLen, uint64_t binLen)
+    {
+        std::lock_guard<std::mutex> lock(bamWarmupMutex);
+        bamWarmupColSum += colLen;
+        bamWarmupBinSum += binLen;
+        ++bamWarmupSamples;
+    }
+    void markBamWarmupDone(uint32_t blockId)
+    {
+        std::lock_guard<std::mutex> lock(bamWarmupMutex);
+        bamWarmupDoneBlocks.insert(blockId);
+        if (!bamWarmupResolved) {
+            bool allDone = true;
+            for (uint32_t id = 1; id <= 4; ++id) {
+                if (bamWarmupDoneBlocks.find(id) == bamWarmupDoneBlocks.end()) {
+                    allDone = false;
+                    break;
+                }
+            }
+            if (allDone) {
+                bamWarmupResolved = true;
+                int32_t mode = -1;
+                if (bamWarmupSamples >= 4) {
+                    mode = (bamWarmupBinSum < bamWarmupColSum) ? 1 : 0;
+                }
+                bamTrialMode.store(mode, std::memory_order_release);
+            }
+        }
+        bamWarmupCv.notify_all();
+    }
+    void waitBamWarmupResolved()
+    {
+        std::unique_lock<std::mutex> lock(bamWarmupMutex);
+        bamWarmupCv.wait(lock, [this]() { return bamWarmupResolved; });
+    }
+
     /* Whether the short-read, reference-free SEQ fast path (unpacked order-1 rANS) is
        within 3% of coder_fc on this file: 1 = yes, 0 = no, -1 = not probed yet. */
     std::atomic<int32_t> seqFastEligible;
@@ -323,6 +451,12 @@ struct PreprocessInfo {
        keep the coder recorded in their own meta, so a mid-file switch stays decodable. */
     std::atomic<int32_t> seqChosenCoder;
     std::mutex seqProbeMutex;
+    /* Serializes probe calls by block id so the sampled blocks do not depend on
+       worker scheduling.  Kept under a separate mutex from seqProbeMutex so
+       block-done notifications never wait for a probe trial to finish. */
+    std::mutex seqProbeOrderMutex;
+    std::condition_variable seqProbeOrderCv;
+    std::set<uint32_t> seqProbeResolvedBlocks;
     int64_t seqProbeFcSize = 0;
     int64_t seqProbeCtxSize = 0;
     int64_t seqProbeAkSize = 0;
@@ -382,12 +516,35 @@ struct PreprocessInfo {
         {
             std::lock_guard<std::mutex> lock(tagPlanMutex);
             tagPlan.clear();
+            tagPlanSeeded = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(tagTextSkipMutex);
+            tagTextSkipSeeded = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(tagLayoutMutex);
+            tagLayoutWarmupDone.clear();
         }
         tagLayoutSamples = 0;
         tagLayoutFirstBlock = 0;
         tagLayoutNextBlock = 0;
         tagCombSum = 0;
         tagPerTagSum = 0;
+        {
+            std::lock_guard<std::mutex> lock(bamWarmupMutex);
+            bamWarmupDoneBlocks.clear();
+            bamWarmupResolved = false;
+            bamWarmupColSum = 0;
+            bamWarmupBinSum = 0;
+            bamWarmupSamples = 0;
+            bamWarmupMissingBlocks = 0;
+        }
+        bamWarmupModePossible.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(seqProbeOrderMutex);
+            seqProbeResolvedBlocks.clear();
+        }
         nposForm.store(-1, std::memory_order_relaxed);
         qnameUseAffix.store(-1, std::memory_order_relaxed);
         qualCoderOverride.store(-1, std::memory_order_relaxed);

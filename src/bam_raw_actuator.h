@@ -40,7 +40,13 @@ public:
     int32_t compress() override;
     int32_t decompress() override;
 
+    /* Helper-thread trials must not mutate the shared input block's type. */
+    void setUpdateInputBlockType(bool update) { updateInputBlockType_ = update; }
+
     /* True when a binary block's codec meta carries the BAM record transform.
        If decoded is non-null it receives the already-decoded block meta. */
     static bool blockHasBamXform(RoughIOBlock* block, Json::Value* decoded = nullptr);
+
+private:
+    bool updateInputBlockType_ = true;
 };

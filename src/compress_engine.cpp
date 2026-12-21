@@ -251,7 +251,7 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
-        preprocessInfo.bamTrialMode.load(std::memory_order_relaxed) == 1 && !bamRecheckBlock) {
+        preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1 && !bamRecheckBlock) {
         uint32_t scanRecords = 0, scanMissing = 0;
         bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
         const bool scanHighMissing =
@@ -308,12 +308,68 @@ void CompressEngine::coderBlockDone(int64_t blockId)
     if (blockId < 0) {
         return;
     }
-    preprocessInfo.markSeqNoRefBlockDone((uint32_t)blockId);
+    const uint32_t bid = (uint32_t)blockId;
+    preprocessInfo.markSeqNoRefBlockDone(bid);
+    preprocessInfo.markSeqProbeBlockDone(bid);
+    if (bid >= 1 && bid <= 4) {
+        preprocessInfo.markBamWarmupDone(bid);
+    }
 }
 
 int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPtr,
                                      RoughIOBlock* outBlockPtr) {
+    /* Warm-up BAM blocks (1..4) need both the structured-column and the raw-binary
+       candidate sizes to settle the deterministic file-level mode.  Run the binary
+       candidate on a helper thread while the structured encoder runs so the two full
+       block compressions overlap instead of serializing the warm-up decision. */
+    std::unique_ptr<RoughIOBlock> warmupScratch;
+    std::thread warmupBinaryThread;
+    struct WarmupThreadJoiner {
+        std::thread* thread;
+        ~WarmupThreadJoiner()
+        {
+            if (thread != nullptr && thread->joinable()) {
+                thread->join();
+            }
+        }
+    } warmupJoiner{&warmupBinaryThread};
+    bool warmupBinaryStarted = false;
+    bool warmupBinaryOk = false;
+    const BlockType inputBlockTypeBeforeWarmup =
+        (inBlockPtr != nullptr) ? inBlockPtr->getBlockType() : TYPE_UNKNOW;
+    BamCompressActuator* preBamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    if (preBamActuator != nullptr && !kBamStructuredOnly && inBlockPtr != nullptr &&
+        outBlockPtr != nullptr) {
+        const int64_t preRawId = inBlockPtr->getBlockId();
+        const uint32_t preBlockId = (preRawId >= 0) ? (uint32_t)preRawId : 0;
+        if (preBlockId >= 1 && preBlockId <= 4 &&
+            inBlockPtr->getBamColumns() != nullptr) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            BamCodecActuator* codec = preBamActuator->getCodecActuator();
+            if (scanMissing > 0 && codec != nullptr && codec->prepareColumns() == 0 &&
+                codec->missingSeqCount() > 0) {
+                const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                const size_t scratchCap =
+                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                warmupScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                if (warmupScratch != nullptr) {
+                    warmupBinaryThread = std::thread(
+                        [this, inBlockPtr, scratch = warmupScratch.get(), &warmupBinaryOk]() {
+                            BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
+                            binary.setUpdateInputBlockType(false);
+                            warmupBinaryOk = (binary.compress() == 0);
+                        });
+                    warmupBinaryStarted = true;
+                }
+            }
+        }
+    }
     int32_t ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
+    if (warmupBinaryStarted) {
+        warmupBinaryThread.join();
+        warmupBinaryStarted = false;
+    }
     if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
         return ret;
     }
@@ -380,36 +436,109 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
             }
         }
         if (bam && updateTrialMode) {
-            const int32_t curMode = preprocessInfo.bamTrialMode.load(std::memory_order_relaxed);
-            if (curMode == -1) {
-                preprocessInfo.bamColSum.fetch_add(colLen, std::memory_order_relaxed);
-                preprocessInfo.bamBinSum.fetch_add(binLen, std::memory_order_relaxed);
-                const uint32_t n =
-                    preprocessInfo.bamTrialBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n >= 4) {
-                    const uint64_t cs = preprocessInfo.bamColSum.load(std::memory_order_relaxed);
-                    const uint64_t bs = preprocessInfo.bamBinSum.load(std::memory_order_relaxed);
-                    const int32_t mode = (bs < cs) ? 1 : 0;
-                    preprocessInfo.bamTrialMode.store(mode, std::memory_order_relaxed);
-                    /* Periodic re-check disabled: it recovered little size for a
-                       large time cost (SRR32588724 l5 89s -> 146s). */
-                    const bool close = false;
-                    (void)cs;
-                    (void)bs;
-                    preprocessInfo.bamRecheck.store(close ? 1 : 0, std::memory_order_relaxed);
-                    LOG_DEBUG("BAMMODE mode=%d close=%d col=%llu bin=%llu", (int)mode,
-                              (int)close, (unsigned long long)cs, (unsigned long long)bs);
-                }
-            } else {
-                /* periodic re-check: a clear winner flips the file-level mode */
-                if (binLen + binLen / 20 < colLen) {
-                    preprocessInfo.bamTrialMode.store(1, std::memory_order_relaxed);
-                } else if (colLen + colLen / 20 < binLen) {
-                    preprocessInfo.bamTrialMode.store(0, std::memory_order_relaxed);
-                }
+            if (bamBlockId >= 1 && bamBlockId <= 4) {
+                preprocessInfo.recordBamWarmupSample((uint64_t)colLen, (uint64_t)binLen);
             }
         }
     };
+
+    bool warmupTrialDone = false;
+    if (warmupScratch != nullptr) {
+        if (warmupBinaryOk) {
+            const size_t colLen =
+                (size_t)outBlockPtr->getDataLen() + (size_t)outBlockPtr->getMetaLen();
+            const size_t binLen =
+                (size_t)warmupScratch->getDataLen() + (size_t)warmupScratch->getMetaLen();
+            if (binLen < colLen) {
+                outBlockPtr->reset();
+                if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
+                    memcpy(outBlockPtr->getBuffer(), warmupScratch->getBuffer(), binLen);
+                    outBlockPtr->setDataLen(warmupScratch->getDataLen());
+                    outBlockPtr->setMetaLen(warmupScratch->getMetaLen());
+                    outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+                    inBlockPtr->setBlockType(BINARY);
+                    if (parameter.verbose) {
+                        fprintf(stderr, "[block %ld] BAM warmup: missing=%u/%u columns %zu bytes, binary %zu bytes -> binary\n",
+                                (long)inBlockPtr->getBlockId(), bamMissing, bamRecords,
+                                colLen, binLen);
+                    }
+                } else {
+                    inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+                }
+            } else {
+                inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+                if (parameter.verbose) {
+                    fprintf(stderr, "[block %ld] BAM warmup: missing=%u/%u columns %zu bytes, binary %zu bytes -> columns\n",
+                            (long)inBlockPtr->getBlockId(), bamMissing, bamRecords,
+                            colLen, binLen);
+                }
+            }
+            preprocessInfo.recordBamWarmupSample((uint64_t)colLen, (uint64_t)binLen);
+        } else {
+            inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+        }
+        warmupTrialDone = true;
+    }
+
+    if (samActuator == nullptr && bamActuator != nullptr && !kBamStructuredOnly &&
+        bamBlockId > 4 &&
+        preprocessInfo.bamWarmupModePossible.load(std::memory_order_acquire) != 0) {
+        /* Warm-up blocks 1..4 run concurrently with later blocks.  Instead of
+           blocking later blocks before their structured encode, wait here after
+           the speculative structured encode and replace its output with the raw
+           binary stream only when the deterministic warm-up verdict says binary
+           won.  Mode 0 keeps the structured output unchanged. */
+        preprocessInfo.waitBamWarmupResolved();
+        const int32_t mode = preprocessInfo.bamTrialMode.load(std::memory_order_acquire);
+        if (mode == 1 && !bamRecheckBlock) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            const bool scanHighMissing =
+                scanRecords > 0 &&
+                (uint64_t)scanMissing * 100 >=
+                    (uint64_t)scanRecords * kBamFallbackHighMissingPct;
+            const bool scanPeriodic = (bamBlockId % kBamFallbackSampleEvery) == 0;
+            if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic))) {
+                if (parameter.isMakeIndex) {
+                    const auto cols = inBlockPtr->getBamColumns();
+                    const size_t offset =
+                        (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+                    const size_t dataLen = (size_t)inBlockPtr->getDataLen();
+                    if (offset <= dataLen &&
+                        buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
+                                                    dataLen - offset,
+                                                    (uint32_t)inBlockPtr->getBlockId(),
+                                                    this) != 0) {
+                        LOG_ERROR("Build BAM index failed for raw fallback block %ld",
+                                  (long)inBlockPtr->getBlockId());
+                    }
+                }
+                const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                const size_t scratchCap =
+                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                std::unique_ptr<RoughIOBlock> scratch = std::make_unique<RoughIOBlock>(scratchCap);
+                if (scratch != nullptr) {
+                    const BlockType originalType = inBlockPtr->getBlockType();
+                    BamRawBinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
+                    const bool binaryOk = (binary.initial() == 0 && binary.process() == 0);
+                    if (binaryOk) {
+                        const size_t binLen =
+                            (size_t)scratch->getDataLen() + (size_t)scratch->getMetaLen();
+                        outBlockPtr->reset();
+                        if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
+                            memcpy(outBlockPtr->getBuffer(), scratch->getBuffer(), binLen);
+                            outBlockPtr->setDataLen(scratch->getDataLen());
+                            outBlockPtr->setMetaLen(scratch->getMetaLen());
+                            outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+                            inBlockPtr->setBlockType(BINARY);
+                            return ret;
+                        }
+                        inBlockPtr->setBlockType(originalType);
+                    }
+                }
+            }
+        }
+    }
 
     if (samActuator == nullptr) {
         if (bamActuator == nullptr || bamActuator->getCodecActuator() == nullptr ||
@@ -424,7 +553,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         const bool periodicSample = (bamBlockId % kBamFallbackSampleEvery) == 0;
         const bool trial = bamRecheckBlock || highMissing || periodicSample ||
                            (mode == -1 && warmupBlock);
-        if (trial) {
+        if (trial && !warmupTrialDone) {
             /* The global binary/columns verdict is driven only by the first four
                blocks; localized fallback trials still choose binary per block when
                cheaper, but must not flip the whole file to binary. */
@@ -492,6 +621,21 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
         }
     }
     if (blockPtr->getBamColumns() != nullptr) {
+        /* Reader-side deterministic warm-up scan: the legacy binary/columns mode can
+           only be chosen when all four warm-up blocks carry a missing-SEQ record. */
+        const int64_t scanBid = blockPtr->getBlockId();
+        if (scanBid >= 1 && scanBid <= 4) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(blockPtr, scanRecords, scanMissing);
+            if (scanRecords > 0 && scanMissing > 0) {
+                ++preprocessInfo.bamWarmupMissingBlocks;
+            }
+            if (scanBid == 4) {
+                preprocessInfo.bamWarmupModePossible.store(
+                    (preprocessInfo.bamWarmupMissingBlocks >= 4) ? 1 : 0,
+                    std::memory_order_release);
+            }
+        }
         /* Structured BAM: the first block's SAM sample seeded the QNAME layout.
            Confirm/switch it on later blocks exactly like the SAM text path, using
            a QNAME-only sample built straight from the raw record stream. */
@@ -554,6 +698,12 @@ void CompressEngine::engineReaderReady(BlockReader* blockReader) {
 }
 
 void CompressEngine::dispatchInputBlock(RoughIOBlock* blockPtr) {
+    if (blockPtr != nullptr) {
+        blockPtr->setQnameVerdictSnapshot(
+            preprocessInfo.qnameUseAffix.load(std::memory_order_relaxed));
+        blockPtr->setQualCoderSnapshot(
+            preprocessInfo.qualCoderOverride.load(std::memory_order_relaxed));
+    }
     if (renderStageEnabled && blockPtr->isRawBam() && renderInputPool != nullptr) {
         renderInputPool->push(blockPtr);
         return;

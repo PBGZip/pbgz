@@ -97,6 +97,8 @@ public:
         bamPrebuilt = false;
         rawBam = false;
         bamRefs.reset();
+        qnameVerdictSnapshot = kVerdictUnset;
+        qualCoderSnapshot = kVerdictUnset;
     }
 
     /* Grow the buffer on demand; returns 0 on success, -1 on realloc failure. */
@@ -271,6 +273,15 @@ public:
         bamRefs = refs;
     }
 
+    /* Per-block snapshot of the reader-confirmed QNAME/QUAL verdicts.  A later
+       block's confirmation must not retroactively change an earlier block's
+       encoding, so the reader captures the values at dispatch time. */
+    static constexpr int32_t kVerdictUnset = -2147483647 - 1;
+    void setQnameVerdictSnapshot(int32_t v) { qnameVerdictSnapshot = v; }
+    int32_t getQnameVerdictSnapshot() const { return qnameVerdictSnapshot; }
+    void setQualCoderSnapshot(int32_t v) { qualCoderSnapshot = v; }
+    int32_t getQualCoderSnapshot() const { return qualCoderSnapshot; }
+
 private:
     uint8_t *buffer;
     size_t bufferSize;             /* Size of buffer */
@@ -290,4 +301,6 @@ private:
     bool bamPrebuilt = false;      /* payload already is a BAM byte stream (see setBamPrebuilt) */
     bool rawBam = false;           /* archive-mode block carries raw BAM records, worker renders to SAM text */
     std::shared_ptr<const std::vector<BamRef>> bamRefs; /* BAM ref table for worker-side rendering */
+    int32_t qnameVerdictSnapshot = kVerdictUnset;
+    int32_t qualCoderSnapshot = kVerdictUnset;
 };

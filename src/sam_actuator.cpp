@@ -741,8 +741,14 @@ int32_t SamCodecActuator::encodeQnameColumn(uint32_t& fieldSrcLen, Json::Value& 
        0 = coder_qname, 1 = affix, 2 = affix on first occurrences + a repeat stream. Affix is
        the fallback, including the unit paths that have no PreprocessInfo. */
     const PreprocessInfo* preInfo = preprocessInfoMut();
-    const int32_t verdict =
-        (preInfo != nullptr) ? preInfo->qnameUseAffix.load(std::memory_order_relaxed) : -1;
+    int32_t verdict = (inBlockPtr != nullptr)
+                          ? inBlockPtr->getQnameVerdictSnapshot()
+                          : RoughIOBlock::kVerdictUnset;
+    if (verdict == RoughIOBlock::kVerdictUnset) {
+        verdict = (preInfo != nullptr)
+                      ? preInfo->qnameUseAffix.load(std::memory_order_relaxed)
+                      : -1;
+    }
     LOG_DEBUG("QNAME: file verdict %d -> %s", verdict,
               verdict == 0 ? "qname" : (verdict == 2 ? "dedup" : "affix"));
     if (verdict == 2) {
@@ -892,6 +898,14 @@ int32_t SamCodecActuator::compressSamByFields() {
                     }
                 }
                 break;
+            }
+        }
+
+        if (fieldIdx == 9 && pbgzEngine != nullptr && inBlockPtr != nullptr &&
+            inBlockPtr->getBlockId() >= 0) {
+            PreprocessInfo* pre = pbgzEngine->getPreprocessInfoMut();
+            if (pre != nullptr) {
+                pre->markSeqProbeBlockDone((uint32_t)inBlockPtr->getBlockId());
             }
         }
 
@@ -4011,7 +4025,12 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
     if (qualPreInfo != nullptr) {
         /* The multi-block confirmation may have replaced the first-block verdict; it has
            already checked QCM/QUAL, and the per-block meta records the coder used. */
-        const int32_t overrideCoder = qualPreInfo->qualCoder();
+        int32_t overrideCoder = (inBlockPtr != nullptr)
+                                    ? inBlockPtr->getQualCoderSnapshot()
+                                    : RoughIOBlock::kVerdictUnset;
+        if (overrideCoder == RoughIOBlock::kVerdictUnset) {
+            overrideCoder = qualPreInfo->qualCoder();
+        }
         const CoderType picked =
             (overrideCoder >= 0) ? (CoderType)overrideCoder
                                  : qualPreInfo->coderFor(SAM_QUAL, pickedQualCoder);
