@@ -39,11 +39,17 @@
    (the binary fallback is skipped) so structured-only sizes can be measured. */
 static constexpr bool kBamStructuredOnly = false;
 
-/* Raw-BAM whole-block FC fallback is only worthwhile on selected missing-SEQ blocks;
-   trialling it on every missing block costs too much compression time.  Keep the
-   original warm-up/high-missing rules and sample every 16th block. */
-static constexpr uint32_t kBamFallbackHighMissingPct = 50;
-static constexpr uint32_t kBamFallbackSampleEvery = 16;
+/* Raw-BAM whole-block FC fallback is only worthwhile on missing-SEQ blocks whose
+   missing ratio is high enough.  Level >= 8 uses much larger blocks (100k reads /
+   50M bases), where a binary trial is expensive; lower levels use smaller blocks and
+   can afford to trial moderately missing blocks too. */
+static constexpr uint32_t kBamFallbackLowLevelMissingPct = 30;
+static constexpr uint32_t kBamFallbackHighLevelMissingPct = 50;
+
+static inline uint32_t bamFallbackMissingPct(uint8_t level)
+{
+    return (level >= 8) ? kBamFallbackHighLevelMissingPct : kBamFallbackLowLevelMissingPct;
+}
 /* Speculative raw-binary overlap after the warm-up window is only worthwhile when
    almost all records carry SEQ; blocks dominated by missing SEQ normally keep the
    structured reference columns and the helper would just steal CPU. */
@@ -250,19 +256,16 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
     /* File-level BAM fallback decision: once binary won the warm-up, skip the
        structured column encode entirely (and vice versa). */
     const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
-    const bool bamRecheckBlock =
-        bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
-        preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
-        preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1 && !bamRecheckBlock) {
+        preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1) {
         uint32_t scanRecords = 0, scanMissing = 0;
         bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
         const bool scanHighMissing =
             scanRecords > 0 &&
-            (uint64_t)scanMissing * 100 >= (uint64_t)scanRecords * kBamFallbackHighMissingPct;
-        const bool scanPeriodic = (bamBlockId % kBamFallbackSampleEvery) == 0;
-        if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic))) {
+            (uint64_t)scanMissing * 100 >=
+                (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
+        if (!(scanMissing > 0 && scanHighMissing)) {
             if (parameter.isMakeIndex) {
                 const auto cols = inBlockPtr->getBamColumns();
                 const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
@@ -395,13 +398,11 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
             const bool scanHighMissing =
                 scanRecords > 0 &&
                 (uint64_t)scanMissing * 100 >=
-                    (uint64_t)scanRecords * kBamFallbackHighMissingPct;
-            const bool scanPeriodic = (preBlockId % kBamFallbackSampleEvery) == 0;
+                    (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
             const bool overlapCandidate =
                 scanRecords > 0 &&
                 scanMissing * 100 < scanRecords * kBamOverlapMaxMissingPct;
-            if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic)) &&
-                overlapCandidate) {
+            if (!(scanMissing > 0 && scanHighMissing) && overlapCandidate) {
                 const size_t inLen = (size_t)inBlockPtr->getDataLen();
                 const size_t scratchCap =
                     std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
@@ -431,9 +432,6 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         return ret;
     }
     const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
-    const bool bamRecheckBlock =
-        bamBlockId >= 4 && (bamBlockId % 3) == 0 &&
-        preprocessInfo.bamRecheck.load(std::memory_order_relaxed) == 1;
     SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     uint32_t bamMissing = 0;
@@ -547,15 +545,14 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
            won.  Mode 0 keeps the structured output unchanged. */
         preprocessInfo.waitBamWarmupResolved();
         const int32_t mode = preprocessInfo.bamTrialMode.load(std::memory_order_acquire);
-        if (mode == 1 && !bamRecheckBlock) {
+        if (mode == 1) {
             uint32_t scanRecords = 0, scanMissing = 0;
             bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
             const bool scanHighMissing =
                 scanRecords > 0 &&
                 (uint64_t)scanMissing * 100 >=
-                    (uint64_t)scanRecords * kBamFallbackHighMissingPct;
-            const bool scanPeriodic = (bamBlockId % kBamFallbackSampleEvery) == 0;
-            if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic))) {
+                    (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
+            if (!(scanMissing > 0 && scanHighMissing)) {
                 if (parameter.isMakeIndex) {
                     const auto cols = inBlockPtr->getBamColumns();
                     const size_t offset =
@@ -616,16 +613,14 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
         const bool warmupBlock = (bamBlockId >= 1 && bamBlockId <= 4);
         const bool highMissing =
             bamRecords > 0 &&
-            (uint64_t)bamMissing * 100 >= (uint64_t)bamRecords * kBamFallbackHighMissingPct;
-        const bool periodicSample = (bamBlockId % kBamFallbackSampleEvery) == 0;
-        const bool trial = bamRecheckBlock || highMissing || periodicSample ||
-                           (mode == -1 && warmupBlock);
+            (uint64_t)bamMissing * 100 >=
+                (uint64_t)bamRecords * bamFallbackMissingPct(parameter.compressLevel);
+        const bool trial = highMissing || (mode == -1 && warmupBlock);
         if (trial && !warmupTrialDone) {
             /* The global binary/columns verdict is driven only by the first four
                blocks; localized fallback trials still choose binary per block when
                cheaper, but must not flip the whole file to binary. */
-            const bool updateMode =
-                (bamRecheckBlock || (mode == -1 && warmupBlock));
+            const bool updateMode = (mode == -1 && warmupBlock);
             tryBinaryFallback("BAM", true, updateMode);
         }
         return ret;

@@ -233,8 +233,6 @@ struct PreprocessInfo {
     std::atomic<uint32_t> bamTrialBlocks;
     std::atomic<uint64_t> bamColSum;
     std::atomic<uint64_t> bamBinSum;
-    /* 1 = warm-up showed binary/columns within 3%, so re-check periodically. */
-    std::atomic<int32_t> bamRecheck;
     /* Deterministic warm-up resolution for the legacy BAM binary/columns mode.
        The reader pre-scans blocks 1..4 for missing SEQ; if not every warm-up block
        has a missing-SEQ record the mode can never be chosen, so no worker waits.
@@ -485,7 +483,7 @@ struct PreprocessInfo {
 
     /* Initializers follow the declaration order of the members. */
     PreprocessInfo() : fileType(TYPE_UNKNOW), state(PreprocessState::IDLE), sampleBytes(0), scannedBytes(0),
-                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), bamRecheck(0), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
+                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
                        qnameAffixSize(0), qnameQnameSize(0), qnameDedupSize(0), qnameTrialBytes(0), qnameTrialLines(0),
                        qnameConfirmBlocks(0), qnameInitialBlockId(UINT32_MAX), qnameConfirmed(true),
                        seqFastEligible(-1), seqChosenCoder(-1),
@@ -509,7 +507,6 @@ struct PreprocessInfo {
         bamTrialBlocks.store(0, std::memory_order_relaxed);
         bamColSum.store(0, std::memory_order_relaxed);
         bamBinSum.store(0, std::memory_order_relaxed);
-        bamRecheck.store(0, std::memory_order_relaxed);
         tagTextSkip.store(-1, std::memory_order_relaxed);
         seqSelfRefMode.store(-1, std::memory_order_relaxed);
         seqMatchTrialDone.store(0, std::memory_order_relaxed);
