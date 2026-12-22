@@ -809,8 +809,10 @@ int32_t BamCodecActuator::encodeColumnFromBytes(uint32_t fieldIdx, const uint8_t
     m["coder"] = coderMeta;
     appendColumnChecksum(columnChecksums_, name, data, size, (int64_t)bytes.size());
     streamMeta.append(m);
-    recordBamFieldStats(pbgzEngine, (statFieldIdx == UINT32_MAX) ? fieldIdx : statFieldIdx,
-                        (uint32_t)size, (uint32_t)bytes.size());
+    if (!suppressFieldStats_) {
+        recordBamFieldStats(pbgzEngine, (statFieldIdx == UINT32_MAX) ? fieldIdx : statFieldIdx,
+                            (uint32_t)size, (uint32_t)bytes.size());
+    }
     return (int32_t)bytes.size();
 }
 
@@ -855,8 +857,10 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
     m["coder"] = io->meta;
     appendColumnChecksum(columnChecksums_, name, data, size, io->data_len);
     streamMeta.append(m);
-    recordBamFieldStats(pbgzEngine, (statFieldIdx == UINT32_MAX) ? fieldIdx : statFieldIdx,
-                        (uint32_t)size, (uint32_t)io->data_len);
+    if (!suppressFieldStats_) {
+        recordBamFieldStats(pbgzEngine, (statFieldIdx == UINT32_MAX) ? fieldIdx : statFieldIdx,
+                            (uint32_t)size, (uint32_t)io->data_len);
+    }
     return (int32_t)io->data_len;
 }
 
@@ -2133,7 +2137,9 @@ int32_t BamCodecActuator::encodeTypedColumn(uint32_t fieldIdx, CoderType type,
     m["coder"] = io->meta;
     appendColumnChecksum(columnChecksums_, name, data, size, io->data_len);
     streamMeta.append(m);
-    recordBamFieldStats(pbgzEngine, fieldIdx, (uint32_t)size, (uint32_t)io->data_len);
+    if (!suppressFieldStats_) {
+        recordBamFieldStats(pbgzEngine, fieldIdx, (uint32_t)size, (uint32_t)io->data_len);
+    }
     return (int32_t)io->data_len;
 }
 
@@ -3076,11 +3082,119 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
     std::vector<uint8_t> diffRaw;
     std::vector<uint8_t> insBuf;
     std::vector<uint8_t> refRecord(cols->nRecords, 0);
-    const bool codeRaw = (compressMode() == PBGZ_MODE_ARCHIVE);
+    /* Keep the raw records' ASCII bases (including N) in the raw stream, as the SAM
+       path does.  Only the reference-coded half uses 2-bit XOR codes; the stream
+       `codes` flag turns <=3 into bases for that half and passes >=4 through, so raw
+       N bases stay inline instead of paying for a position/exception stream. */
+    const bool codeRaw = false;
     buildSeqReferenceDiff(noRef, refMaxBase, xorPayload, codeRaw, splitIns,
                           diff, diffRaw, insBuf, refRecord);
 
     const CoderType matchCoder = seqMatchStreamCoder();
+    /* The BAM preprocessing verdict may select order-1 when a reference is present.
+       For the legacy whole-diff fallback we want the same FC stream the SAM path used
+       for reference-coded blocks at levels < 9; order-1 can be much worse on the mixed
+       diff payload (e.g. ctvt_5T1 l5: +15 MB SEQ). */
+    CoderType legacyCoder = matchCoder;
+    if (engineCompressLevel() < 9 &&
+        (legacyCoder == CoderType::ARITH_K || legacyCoder == CoderType::ARITH_CTX)) {
+        legacyCoder = CoderType::FC;
+    }
+    if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() && !diffRaw.empty() && !splitIns) {
+        /* Mirror the SAM path's per-block layout choice: try the legacy whole-diff
+           stream and the raw-split layout, and keep the raw split only when it is
+           clearly smaller.  The split layout pins its match stream to BWT_CM, which
+           can be materially worse than the file-level FC coder on dense mismatch
+           blocks (e.g. ctvt/K27ac once the reference is usable). */
+        std::vector<uint8_t> mergedDiff = diff;
+        std::vector<uint8_t> mergedRaw = diffRaw;
+        mergeSeqDiffInOrder(mergedDiff, mergedRaw, refRecord);
+        const SeqRleSplit fullRle =
+            splitSeqMatchStream(mergedDiff.data(), (uint32_t)mergedDiff.size());
+        uint32_t nBases = 0;
+        /* Count N over the whole block, including raw records: the SAM gate uses the
+           pre-analysis N count, not only the N positions that became SEQ exceptions
+           (with raw ASCII in codeRaw=false mode, raw N bases stay inline). */
+        for (uint8_t ch : cols->seq) {
+            if (ch == 'N' || ch == 'n') {
+                ++nBases;
+            }
+        }
+        /* The SAM path only considers the raw split when the mixed stream is not RLE
+           and N positions are present (or at level 9).  Keep that gate so files that
+           previously matched the SAM layout are not changed gratuitously. */
+        const bool rawSplitCandidate =
+            !fullRle.useRle && (nBases != 0 || engineCompressLevel() >= 9);
+        if (!rawSplitCandidate) {
+            return finishSeqColumn(
+                encodeSeqDiffColumn(mergedDiff, streamMeta, xorPayload, legacyCoder, nullptr, true),
+                streamMeta);
+        }
+        RoughIOBlock scratch((size_t)std::max(cols->seq.size(), (size_t)65536) + (1u << 20));
+        RoughIOBlock* savedOut = outBlockPtr;
+        const std::string savedChecks = columnChecksums_;
+        const bool savedSuppress = suppressFieldStats_;
+        suppressFieldStats_ = true;
+        auto encodeCandidate = [&](bool useSplit, Json::Value& candidateMeta,
+                                   std::string& candidateChecks,
+                                   std::vector<uint8_t>& candidateBytes) -> int32_t {
+            scratch.reset();
+            outBlockPtr = &scratch;
+            columnChecksums_.clear();
+            const int32_t rc =
+                useSplit
+                    ? encodeSeqSplitDiffColumn(diff, diffRaw, candidateMeta, matchCoder, nullptr,
+                                               true)
+                    : encodeSeqDiffColumn(mergedDiff, candidateMeta, xorPayload, legacyCoder,
+                                          nullptr, true, /*allowCoderProbe=*/false);
+            candidateChecks = columnChecksums_;
+            const int64_t len = scratch.getDataLen();
+            if (rc >= 0 && len > 0) {
+                candidateBytes.assign(scratch.getBuffer(), scratch.getBuffer() + len);
+            } else {
+                candidateBytes.clear();
+            }
+            outBlockPtr = savedOut;
+            return rc;
+        };
+        Json::Value legacyMeta(Json::arrayValue);
+        Json::Value splitMeta(Json::arrayValue);
+        std::string legacyChecks;
+        std::string splitChecks;
+        std::vector<uint8_t> legacyBytes;
+        std::vector<uint8_t> splitBytes;
+        const int32_t legacyRc = encodeCandidate(false, legacyMeta, legacyChecks, legacyBytes);
+        const int32_t splitRc =
+            legacyRc >= 0 ? encodeCandidate(true, splitMeta, splitChecks, splitBytes) : legacyRc;
+        outBlockPtr = savedOut;
+        suppressFieldStats_ = savedSuppress;
+        columnChecksums_ = savedChecks;
+        if (legacyRc < 0 && splitRc < 0) {
+            return legacyRc;
+        }
+        const bool chooseSplit =
+            legacyRc < 0 ||
+            (splitRc >= 0 && splitBytes.size() + 256 < legacyBytes.size());
+        Json::Value& chosenMeta = chooseSplit ? splitMeta : legacyMeta;
+        const std::string& chosenChecks = chooseSplit ? splitChecks : legacyChecks;
+        const std::vector<uint8_t>& chosenBytes = chooseSplit ? splitBytes : legacyBytes;
+        const int64_t at = savedOut->getDataLen();
+        if (at + (int64_t)chosenBytes.size() > (int64_t)savedOut->getBufferSize()) {
+            if (0 != savedOut->ensureCapacity((size_t)at + chosenBytes.size() + 4096)) {
+                return -1;
+            }
+        }
+        memcpy(savedOut->getBuffer() + at, chosenBytes.data(), chosenBytes.size());
+        savedOut->setDataLen(at + (int64_t)chosenBytes.size());
+        columnChecksums_ += chosenChecks;
+        for (Json::Value::ArrayIndex si = 0; si < chosenMeta.size(); ++si) {
+            const Json::Value& sm = chosenMeta[si];
+            streamMeta.append(sm);
+            recordBamFieldStats(pbgzEngine, SAM_SEQ, sm["srclen"].asUInt(),
+                                sm["dstlen"].asUInt());
+        }
+        return finishSeqColumn((int32_t)savedOut->getDataLen(), streamMeta);
+    }
     if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() && !diffRaw.empty()) {
         return finishSeqColumn(encodeSeqSplitDiffColumn(diff, diffRaw, streamMeta, matchCoder,
                                                         splitIns ? &insBuf : nullptr, true),
@@ -3232,7 +3346,8 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
                                               Json::Value& streamMeta, bool xorMode,
                                               CoderType matchCoder,
                                               const std::vector<uint8_t>* ins,
-                                              bool codeMapping)
+                                              bool codeMapping,
+                                              bool allowCoderProbe)
 {
     const Json::Value::ArrayIndex first = streamMeta.size();
     const bool hasIns = (ins != nullptr && !ins->empty());
@@ -3240,7 +3355,7 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
        (reference matches), so the zero runs and the surviving bytes travel in two
        entropy-coded streams.  A non-sparse diff keeps the single whole-column form. */
     const SeqRleSplit rle = splitSeqMatchStream(diff.data(), (uint32_t)diff.size());
-    if (!rle.useRle && compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() &&
+    if (allowCoderProbe && !rle.useRle && compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() &&
         matchCoder != CoderType::BWT_CM && engineCompressLevel() < 9) {
         /* The file-level verdict is taken on a pre-selection sample that can be unlike a
            real block (SRR11303786: the sample keeps coder_fc while every block's order-1

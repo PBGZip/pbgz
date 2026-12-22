@@ -154,7 +154,8 @@ private:
     int32_t encodeSeqDiffColumn(const std::vector<uint8_t>& diff, Json::Value& streamMeta,
                                 bool xorMode, CoderType matchCoder,
                                 const std::vector<uint8_t>* ins = nullptr,
-                                bool codeMapping = false);
+                                bool codeMapping = false,
+                                bool allowCoderProbe = true);
 
     /* Reference-coded records and records that cannot use the reference, kept in
        separate streams so the run/value split sees the sparse half alone. */
@@ -211,6 +212,10 @@ private:
     /* Archive QNAME split layout: separator and segment count, 0 = no split. */
     std::string qnameSplitSep_;
     uint32_t qnameSplitNseg_ = 0;
+
+    /* Suppress per-stream field statistics while encoding a speculative SEQ layout
+       candidate into a scratch block; the chosen candidate records them once. */
+    bool suppressFieldStats_ = false;
 };
 
 /* Build a block-local consensus (used by the BAM encoder and its reader-side probe). */
