@@ -44,6 +44,10 @@ static constexpr bool kBamStructuredOnly = false;
    original warm-up/high-missing rules and sample every 16th block. */
 static constexpr uint32_t kBamFallbackHighMissingPct = 50;
 static constexpr uint32_t kBamFallbackSampleEvery = 16;
+/* Speculative raw-binary overlap after the warm-up window is only worthwhile when
+   almost all records carry SEQ; blocks dominated by missing SEQ normally keep the
+   structured reference columns and the helper would just steal CPU. */
+static constexpr uint32_t kBamOverlapMaxMissingPct = 5;
 
 /* Count records and records with l_seq == 0 (SEQ '*') in a structured BAM block. */
 static void bamStructuredBlockMissingCounts(const RoughIOBlock* blockPtr,
@@ -335,6 +339,25 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     } warmupJoiner{&warmupBinaryThread};
     bool warmupBinaryStarted = false;
     bool warmupBinaryOk = false;
+    /* Blocks after the warm-up window may start while blocks 1..4 are still
+       trialling columns vs binary.  Prepare the raw-binary candidate in parallel
+       with the structured encode so that, if the warm-up verdict selects binary,
+       the replacement output is already ready instead of being encoded serially
+       after waitBamWarmupResolved().  Mode 0 keeps the structured output and
+       discards the scratch block. */
+    std::unique_ptr<RoughIOBlock> overlapScratch;
+    bool overlapBinaryStarted = false;
+    bool overlapBinaryOk = false;
+    std::thread overlapBinaryThread;
+    struct OverlapThreadJoiner {
+        std::thread* thread;
+        ~OverlapThreadJoiner()
+        {
+            if (thread != nullptr && thread->joinable()) {
+                thread->join();
+            }
+        }
+    } overlapJoiner{&overlapBinaryThread};
     const BlockType inputBlockTypeBeforeWarmup =
         (inBlockPtr != nullptr) ? inBlockPtr->getBlockType() : TYPE_UNKNOW;
     BamCompressActuator* preBamActuator = dynamic_cast<BamCompressActuator*>(actuator);
@@ -363,12 +386,46 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                     warmupBinaryStarted = true;
                 }
             }
+        } else if (preBlockId > 4 &&
+                   inBlockPtr->getBamColumns() != nullptr &&
+                   preprocessInfo.bamWarmupModePossible.load(std::memory_order_acquire) != 0 &&
+                   preprocessInfo.bamTrialMode.load(std::memory_order_acquire) < 0) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            const bool scanHighMissing =
+                scanRecords > 0 &&
+                (uint64_t)scanMissing * 100 >=
+                    (uint64_t)scanRecords * kBamFallbackHighMissingPct;
+            const bool scanPeriodic = (preBlockId % kBamFallbackSampleEvery) == 0;
+            const bool overlapCandidate =
+                scanRecords > 0 &&
+                scanMissing * 100 < scanRecords * kBamOverlapMaxMissingPct;
+            if (!(scanMissing > 0 && (scanHighMissing || scanPeriodic)) &&
+                overlapCandidate) {
+                const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                const size_t scratchCap =
+                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                overlapScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                if (overlapScratch != nullptr) {
+                    overlapBinaryThread = std::thread(
+                        [this, inBlockPtr, scratch = overlapScratch.get(), &overlapBinaryOk]() {
+                            BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
+                            binary.setUpdateInputBlockType(false);
+                            overlapBinaryOk = (binary.compress() == 0);
+                        });
+                    overlapBinaryStarted = true;
+                }
+            }
         }
     }
     int32_t ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
     if (warmupBinaryStarted) {
         warmupBinaryThread.join();
         warmupBinaryStarted = false;
+    }
+    if (overlapBinaryStarted) {
+        overlapBinaryThread.join();
+        overlapBinaryStarted = false;
     }
     if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
         return ret;
@@ -513,28 +570,38 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                                   (long)inBlockPtr->getBlockId());
                     }
                 }
-                const size_t inLen = (size_t)inBlockPtr->getDataLen();
-                const size_t scratchCap =
-                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
-                std::unique_ptr<RoughIOBlock> scratch = std::make_unique<RoughIOBlock>(scratchCap);
-                if (scratch != nullptr) {
-                    const BlockType originalType = inBlockPtr->getBlockType();
-                    BamRawBinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
-                    const bool binaryOk = (binary.initial() == 0 && binary.process() == 0);
-                    if (binaryOk) {
-                        const size_t binLen =
-                            (size_t)scratch->getDataLen() + (size_t)scratch->getMetaLen();
-                        outBlockPtr->reset();
-                        if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
-                            memcpy(outBlockPtr->getBuffer(), scratch->getBuffer(), binLen);
-                            outBlockPtr->setDataLen(scratch->getDataLen());
-                            outBlockPtr->setMetaLen(scratch->getMetaLen());
-                            outBlockPtr->setBlockId(inBlockPtr->getBlockId());
-                            inBlockPtr->setBlockType(BINARY);
-                            return ret;
+                const BlockType originalType = inBlockPtr->getBlockType();
+                const RoughIOBlock* binaryBlock = nullptr;
+                std::unique_ptr<RoughIOBlock> fallbackScratch;
+                if (overlapBinaryOk && overlapScratch != nullptr) {
+                    binaryBlock = overlapScratch.get();
+                } else {
+                    const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                    const size_t scratchCap =
+                        std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                    fallbackScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                    if (fallbackScratch != nullptr) {
+                        BamRawBinaryCompressActuator binary(inBlockPtr, fallbackScratch.get(), this);
+                        if (binary.initial() == 0 && binary.process() == 0) {
+                            binaryBlock = fallbackScratch.get();
+                        } else {
+                            inBlockPtr->setBlockType(originalType);
                         }
-                        inBlockPtr->setBlockType(originalType);
                     }
+                }
+                if (binaryBlock != nullptr) {
+                    const size_t binLen =
+                        (size_t)binaryBlock->getDataLen() + (size_t)binaryBlock->getMetaLen();
+                    outBlockPtr->reset();
+                    if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
+                        memcpy(outBlockPtr->getBuffer(), binaryBlock->getBuffer(), binLen);
+                        outBlockPtr->setDataLen(binaryBlock->getDataLen());
+                        outBlockPtr->setMetaLen(binaryBlock->getMetaLen());
+                        outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+                        inBlockPtr->setBlockType(BINARY);
+                        return ret;
+                    }
+                    inBlockPtr->setBlockType(originalType);
                 }
             }
         }
