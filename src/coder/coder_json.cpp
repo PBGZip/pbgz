@@ -36,6 +36,8 @@ coder_json::~coder_json()
 int64_t coder_json::encoder(const Json::Value &in, uint8_t *out, const int64_t out_len)
 {
     Json::StreamWriterBuilder builder;
+    /* Write compact JSON: indentation only adds whitespace that zstd still pays for. */
+    builder["indentation"] = "";
     if (in.empty())
         return 0;
     const std::string encjson = Json::writeString(builder, in);
@@ -70,6 +72,7 @@ void coder_json::encoder(const Json::Value &in, std::string &out)
 {
     out.clear();
     Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
     if (in.empty())
         return;
     const std::string encjson = Json::writeString(builder, in);
