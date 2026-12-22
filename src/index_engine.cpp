@@ -164,13 +164,10 @@ void IndexEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblock
         const std::vector<BlockIndexRow> rows =
             SamIndex::getInstance().takeBlockIndex(blockId);
         std::string text;
-        text.reserve(rows.size() * 40);
+        text.reserve(rows.size() * 48);
         char line[256];
         for (const auto& row : rows) {
-            const SamIndexItem& item = row.item;
-            const int len = snprintf(line, sizeof(line), "%hu\t%ld\t%u\t%u\t%ld\n",
-                                     row.chrIndex, item.referenceMapPos, item.readNumber,
-                                     item.blockId, item.fileOffset);
+            const int len = formatSamIndexRow(line, sizeof(line), row.chrIndex, row.item);
             if (len > 0) {
                 text.append(line, (size_t)len);
             }
@@ -245,9 +242,7 @@ int32_t IndexEngine::startEnginePostProc() {
         uint16_t chrIndex = std::get<0>(entry);
         const SamIndexItem& item = std::get<1>(entry);
 
-        int len = snprintf((char*)current, remain, "%hu\t%ld\t%u\t%u\t%ld\n",
-                          chrIndex, item.referenceMapPos, item.readNumber,
-                          item.blockId, item.fileOffset);
+        int len = formatSamIndexRow((char*)current, remain, chrIndex, item);
 
         if (len <= 0 || len >= (int)remain) {
             LOG_ERROR("Index output buffer overflow");

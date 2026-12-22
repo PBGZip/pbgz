@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include <algorithm>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include "pbgz_engine.h"
 #include "pbgz_index.h"   /* SamIndex, used by the index paths below */
 #include "sam_info.h"
+#include "sam_seq_payload.h"
 #include "bam_actuator.h"
 #include "log/logger.h"
 #include "coder/coder_io.h"
@@ -49,6 +51,7 @@ IndexActuator::~IndexActuator() {
     flagDecoder.reset();
     chrDecoder.reset();
     posDecoder.reset();
+    cigarDecoder.reset();
 }
 
 int32_t IndexActuator::initial() {
@@ -157,15 +160,22 @@ int32_t IndexActuator::parseHeader(Json::Value& meta) {
         return -1;
     }
 
-    // Decompress SAM file header data and parse chromosome info
+    // Decompress SAM file header data and parse chromosome info. A header line
+    // (e.g. a long @PG command line) may exceed a fixed 1 KB scratch buffer; use
+    // the full header size recorded in the metadata and reject decoder errors.
     uint32_t lineCount = 0;
-    uint8_t tempBuffer[1024];
+    std::vector<uint8_t> tempBuffer((size_t)dstLen + 1);
     while (lineCount < headEndLine) {
-        uint32_t decodedLen = headerDecoder->decode_line(tempBuffer, sizeof(tempBuffer), '\n', false);
+        const int32_t decodedLen = headerDecoder->decode_line(
+            tempBuffer.data(), (uint32_t)tempBuffer.size(), '\n', false);
         if (decodedLen == 0) {
             break;
         }
-        std::string headStr = std::string((char*)tempBuffer, decodedLen);
+        if (decodedLen < 0) {
+            LOG_ERROR("Decode SAM header line %u failed", lineCount);
+            return -1;
+        }
+        std::string headStr((char*)tempBuffer.data(), (size_t)decodedLen);
         if (headStr.length() >= 3 && headStr.substr(0, 3) == "@SQ") {
             SamUtil::parseChromosomeInfo(headStr);
         }
@@ -250,7 +260,24 @@ int32_t IndexActuator::skipUnneededFields(const Json::Value& streams, int32_t& r
         const Json::Value& fieldMeta = streams[idx];
         uint32_t fieldIdx = fieldMeta["field"].asUInt();
 
-        if (fieldIdx == 9) {
+        if (fieldIdx == 5) {
+            const uint32_t dstLen = fieldMeta["dstlen"].asUInt();
+            cigarLineCap = std::max<uint32_t>(
+                1024, fieldMeta.isMember("srclen") ? fieldMeta["srclen"].asUInt() + 1 : 1024);
+            cigarIo = makeCoderIo(inBlockPtr->getBuffer() + readOffset, dstLen, "CIGAR");
+            FieldDecoderArgs args;
+            if (fieldMeta["coder"].isMember("level")) {
+                args.level = fieldMeta["coder"]["level"].asInt();
+            }
+            cigarDecoder = CoderFactory::makeFieldDecoder(
+                fieldMeta["coder"]["magic"].asString(), cigarIo.get(), args);
+            if (cigarDecoder == nullptr) {
+                LOG_ERROR("Index: unsupported CIGAR coder %s",
+                          fieldMeta["coder"]["magic"].asString().c_str());
+                return -1;
+            }
+            readOffset += dstLen;
+        } else if (fieldIdx == 9) {
             // Base field - skip it and any sub-streams
             if (fieldMeta.isMember("streams")) {
                 const Json::Value& baseStreams = fieldMeta["streams"];
@@ -283,11 +310,9 @@ int32_t IndexActuator::decodeAndBuildIndex(uint32_t lineNum) {
     // Reserve space for validation
     sortKeys.reserve(lineNum > 2 ? 2 : lineNum);
 
-    // Track for each chromosome: vector of items
-    // Each item: first position, last position, count
-    // Split when count >= 1000 and next position != last position
-    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
-    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+    // Track for each chromosome: index chunks split every 1000 records.
+    std::map<uint16_t, std::vector<SamIndexChunk>> chrBlockStats;
+    std::vector<uint8_t> cigarBuf(cigarDecoder != nullptr ? cigarLineCap : 0);
 
     for (uint32_t lineNo = 0; lineNo < lineNum; ++lineNo) {
         uint16_t chrIndex = 0xFFFF;
@@ -381,6 +406,21 @@ int32_t IndexActuator::decodeAndBuildIndex(uint32_t lineNum) {
             }
         }
 
+        // Decode CIGAR to compute the record's reference end for region overlap.
+        int64_t refEnd = -1;
+        uint32_t refSpan = 0;
+        if (cigarDecoder != nullptr) {
+            const int32_t decoded = cigarDecoder->decode_line(cigarBuf.data(), cigarLineCap, '\t', false);
+            if (decoded < 0) {
+                LOG_ERROR("Index: CIGAR decode failed at line %u", lineNo);
+                return -1;
+            }
+            if (decoded > 1) {
+                refSpan = cigarRefConsumed(cigarBuf.data(), (uint32_t)decoded);
+            }
+            refEnd = (int64_t)mapPos + (refSpan > 0 ? (int64_t)refSpan - 1 : 0);
+        }
+
         // Validate ordering for mapped reads
         if ((flag & 0x04) == 0 && chrIndex != 0xFFFF && chrIndex != 0xFFFE) {
             SortKey currentKey = {chrIndex, mapPos};
@@ -398,43 +438,24 @@ int32_t IndexActuator::decodeAndBuildIndex(uint32_t lineNum) {
             }
             lastKey = currentKey;
 
-            // Track chromosome statistics for this block
-            auto& items = chrBlockStats[chrIndex];
-            if (items.empty()) {
-                // New chromosome, add first item: firstPos, lastPos, count = 1
-                items.emplace_back(mapPos, mapPos, 1);
-            } else {
-                // Get current item's data
-                uint32_t& lastPos = std::get<1>(items.back());
-                uint32_t& count = std::get<2>(items.back());
-
-                // Split when count reaches threshold and next position is different from last position
-                if (count >= MAX_SPLITS_PER_CHR && mapPos != lastPos) {
-                    // Start a new item with current position
-                    items.emplace_back(mapPos, mapPos, 1);
-                } else {
-                    // Add to current item: update lastPos and increment count
-                    lastPos = mapPos;
-                    count++;
-                }
-            }
+            addSamIndexRecord(chrBlockStats[chrIndex], mapPos, refEnd);
         }
     }
 
     // Add block-level index to SamIndex singleton
     for (const auto& chrPair : chrBlockStats) {
         uint16_t chrIndex = chrPair.first;
-        const auto& items = chrPair.second;
+        const auto& chunks = chrPair.second;
 
         int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
         if (refPos == -1) {
             continue;
         }
 
-        for (const auto& item : items) {
-            uint32_t firstPos = std::get<0>(item);
-            uint32_t count = std::get<2>(item);
-            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count, inBlockPtr->getBlockId());
+        for (const auto& chunk : chunks) {
+            SamIndex::getInstance().addSamIndex(chrIndex, chunk.firstPos, chunk.count,
+                                                inBlockPtr->getBlockId(), 0,
+                                                chunk.maxRefEnd);
         }
     }
 
@@ -478,12 +499,12 @@ int32_t IndexActuator::decodeBamColumn(const Json::Value& sm, const std::string&
     io->meta["dstlen"] = (Json::Value::UInt)dst;
     FieldDecoderArgs args;
     AuxPayloadPtr posPrior;
+    if (sm["coder"].isMember("level")) {
+        args.level = sm["coder"]["level"].asInt();
+    }
     if (name == "POS") {
         posPrior = (pbgzEngine != nullptr) ? pbgzEngine->getPosPrior() : AuxPayloadPtr();
         args.posPrior = posPrior.get();
-        if (sm["coder"].isMember("level")) {
-            args.level = sm["coder"]["level"].asInt();
-        }
     }
     std::shared_ptr<coder> dec = CoderFactory::makeFieldDecoder(magic, io.get(), args);
     if (dec == nullptr) {
@@ -520,12 +541,13 @@ int32_t IndexActuator::decodeBamColumn(const Json::Value& sm, const std::string&
 
 int32_t IndexActuator::buildIndexFromArrays(const std::vector<uint16_t>& flags,
                                             const std::vector<uint16_t>& chrs,
-                                            const std::vector<uint32_t>& positions)
+                                            const std::vector<uint32_t>& positions,
+                                            const std::vector<uint32_t>& refSpans,
+                                            bool haveCigar)
 {
     const uint32_t lineNum = (uint32_t)flags.size();
     SortKey lastKey = {0, 0};
-    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
-    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+    std::map<uint16_t, std::vector<SamIndexChunk>> chrBlockStats;
 
     for (uint32_t lineNo = 0; lineNo < lineNum; ++lineNo) {
         const uint16_t flag = flags[lineNo];
@@ -545,34 +567,25 @@ int32_t IndexActuator::buildIndexFromArrays(const std::vector<uint16_t>& flags,
             }
             lastKey = currentKey;
 
-            auto& items = chrBlockStats[chrIndex];
-            if (items.empty()) {
-                items.emplace_back(mapPos, mapPos, 1);
-            } else {
-                uint32_t& lastPos = std::get<1>(items.back());
-                uint32_t& count = std::get<2>(items.back());
-                if (count >= MAX_SPLITS_PER_CHR && mapPos != lastPos) {
-                    items.emplace_back(mapPos, mapPos, 1);
-                } else {
-                    lastPos = mapPos;
-                    count++;
-                }
-            }
+            const uint32_t span = (lineNo < refSpans.size()) ? refSpans[lineNo] : 0;
+            const int64_t refEnd = haveCigar
+                ? (int64_t)mapPos + (span > 0 ? (int64_t)span - 1 : 0)
+                : -1;
+            addSamIndexRecord(chrBlockStats[chrIndex], mapPos, refEnd);
         }
     }
 
     for (const auto& chrPair : chrBlockStats) {
         const uint16_t chrIndex = chrPair.first;
-        const auto& items = chrPair.second;
+        const auto& chunks = chrPair.second;
         const int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
         if (refPos == -1) {
             continue;
         }
-        for (const auto& item : items) {
-            const uint32_t firstPos = std::get<0>(item);
-            const uint32_t count = std::get<2>(item);
-            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count,
-                                                inBlockPtr->getBlockId());
+        for (const auto& chunk : chunks) {
+            SamIndex::getInstance().addSamIndex(chrIndex, chunk.firstPos, chunk.count,
+                                                inBlockPtr->getBlockId(), 0,
+                                                chunk.maxRefEnd);
         }
     }
     return 0;
@@ -597,7 +610,10 @@ int32_t IndexActuator::decodeBamAndBuildIndex(const Json::Value& bamMeta)
     std::vector<int32_t> refIds(nRec, -1);
     std::vector<uint16_t> chrs(nRec, 0xFFFF);
     std::vector<uint32_t> positions(nRec, 0);
+    std::vector<uint32_t> refSpans(nRec, 0);
+    std::vector<uint8_t> cigarNraw, cigarRaw;
     bool haveFlag = false, haveChr = false, havePos = false;
+    bool haveCigarN = false, haveCigarRaw = false, haveCigar = false;
 
     for (Json::ArrayIndex si = 0; si < streams.size(); ++si) {
         const Json::Value& sm = streams[si];
@@ -617,12 +633,81 @@ int32_t IndexActuator::decodeBamAndBuildIndex(const Json::Value& bamMeta)
         }
         const uint8_t* payload = dataBase + off;
         off += dst;
-        if (name != "FLAG" && name != "RNAME" && name != "POS") {
+        if (name == "CIGAR" && sm.isMember("mode") && sm["mode"].asString() == "cigar-text") {
+            const std::string magic = sm["coder"]["magic"].asString();
+            std::shared_ptr<coder_io> io = std::make_shared<coder_io>((uint8_t*)payload, (int32_t)dst);
+            io->meta = sm["coder"];
+            io->meta["coder"] = sm["coder"];
+            io->meta["dstlen"] = (Json::Value::UInt)dst;
+            FieldDecoderArgs args;
+            if (sm["coder"].isMember("level")) {
+                args.level = sm["coder"]["level"].asInt();
+            }
+            std::shared_ptr<coder> dec = CoderFactory::makeFieldDecoder(magic, io.get(), args);
+            if (dec == nullptr) {
+                LOG_ERROR("Index: BAM CIGAR has no decoder for %s", magic.c_str());
+                return -1;
+            }
+            const uint32_t cap = std::max<uint32_t>(1024, src + 1);
+            std::vector<uint8_t> line(cap);
+            for (uint32_t r = 0; r < nRec; ++r) {
+                const int32_t n = dec->decode_line(line.data(), cap, '\t', false);
+                if (n <= 0) {
+                    LOG_ERROR("Index: BAM CIGAR text decode failed at record %u", r);
+                    return -1;
+                }
+                const uint8_t* cp = line.data();
+                const uint8_t* ce = line.data() + n;
+                if (cp < ce && *cp == '*') {
+                    continue;
+                }
+                uint64_t num = 0;
+                bool inNum = false;
+                while (cp < ce && *cp != '\t' && *cp != '\n') {
+                    const uint8_t ch = *cp++;
+                    if (ch >= '0' && ch <= '9') {
+                        num = num * 10 + (uint64_t)(ch - '0');
+                        inNum = true;
+                        continue;
+                    }
+                    if (!inNum) {
+                        LOG_ERROR("Index: BAM CIGAR text bad op at record %u", r);
+                        return -1;
+                    }
+                    if (ch == 'M' || ch == 'D' || ch == 'N' || ch == '=' || ch == 'X') {
+                        refSpans[r] += (uint32_t)num;
+                    } else if (ch != 'I' && ch != 'S' && ch != 'H' && ch != 'P') {
+                        LOG_ERROR("Index: BAM CIGAR text unknown op '%c' at record %u", ch, r);
+                        return -1;
+                    }
+                    num = 0;
+                    inNum = false;
+                }
+                if (inNum) {
+                    LOG_ERROR("Index: BAM CIGAR text truncated at record %u", r);
+                    return -1;
+                }
+            }
+            haveCigar = true;
+            continue;
+        }
+        if (name != "FLAG" && name != "RNAME" && name != "POS" &&
+            name != "CIGAR_N" && name != "CIGAR") {
             continue;
         }
         std::vector<uint8_t> raw;
         if (decodeBamColumn(sm, name, payload, dst, src, raw) != 0) {
             return -1;
+        }
+        if (name == "CIGAR_N") {
+            cigarNraw.swap(raw);
+            haveCigarN = true;
+            continue;
+        }
+        if (name == "CIGAR") {
+            cigarRaw.swap(raw);
+            haveCigarRaw = true;
+            continue;
         }
         if (name == "FLAG") {
             const std::string mode = sm.isMember("mode") ? sm["mode"].asString() : "";
@@ -698,7 +783,44 @@ int32_t IndexActuator::decodeBamAndBuildIndex(const Json::Value& bamMeta)
                   (long)inBlockPtr->getBlockId());
         return -1;
     }
-    return buildIndexFromArrays(flags, chrs, positions);
+    if (!haveCigar && haveCigarN && haveCigarRaw) {
+        const uint8_t* np = cigarNraw.data();
+        const uint8_t* ne = cigarNraw.data() + cigarNraw.size();
+        const uint8_t* op = cigarRaw.data();
+        const uint8_t* oe = cigarRaw.data() + cigarRaw.size();
+        bool ok = true;
+        for (uint32_t r = 0; r < nRec && ok; ++r) {
+            uint64_t nops = 0;
+            if (!readIndexVarint(np, ne, nops)) {
+                ok = false;
+                break;
+            }
+            uint32_t span = 0;
+            for (uint64_t k = 0; k < nops; ++k) {
+                uint64_t v = 0;
+                if (!readIndexVarint(op, oe, v)) {
+                    ok = false;
+                    break;
+                }
+                const uint32_t code = (uint32_t)(v & 0xfu);
+                const uint32_t len = (uint32_t)(v >> 4);
+                if (code == 0 || code == 2 || code == 3 || code == 7 || code == 8) {
+                    span += len;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            refSpans[r] = span;
+        }
+        if (!ok) {
+            LOG_ERROR("Index: BAM CIGAR varint stream truncated in block %ld",
+                      (long)inBlockPtr->getBlockId());
+            return -1;
+        }
+        haveCigar = true;
+    }
+    return buildIndexFromArrays(flags, chrs, positions, refSpans, haveCigar);
 }
 
 int32_t IndexActuator::decodeBamBinaryAndBuildIndex(const Json::Value& streamsMeta)

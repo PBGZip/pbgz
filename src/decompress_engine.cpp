@@ -26,6 +26,7 @@
 
 #include "decompress_engine.h"
 #include "pbgz_index.h"   /* SamIndex, used by the index paths below */
+#include "genomic_region.h"
 #include "utils/path_util.h"
 #include "coder_json.h"
 #include "coder_ppmd.h"
@@ -97,31 +98,28 @@ BlockReader* DecompressEngine::createBlockReader() {
         return nullptr;
     }
 
-    do {
-        if (parameter.inputFile != STDIN && !parameter.refeGenePos.empty()) {
-            if (!initRefeIndex()) {
-                LOG_INFO("Init reference index for decompress failed");
-                break;
-            }
-
-            // Parse refeGenePos (chr1:100-200) into refPosChrName/refPosBegin/refPosEnd
-            size_t colonPos = parameter.refeGenePos.find(':');
-            if (colonPos == std::string::npos) {
-                refPosChrName = parameter.refeGenePos;
-                break;
-            }
-            refPosChrName = parameter.refeGenePos.substr(0, colonPos);
-
-            size_t dashPos = parameter.refeGenePos.find('-');
-            if (dashPos == std::string::npos) {
-                break;
-            }
-            refPosBegin = std::stoi(parameter.refeGenePos.substr(colonPos + 1, dashPos - colonPos - 1));
-            refPosEnd = std::stoi(parameter.refeGenePos.substr(dashPos + 1));
-
-            LOG_DEBUG("refPosChrName = %s, refPosBegin = %d, refPosEnd = %d", refPosChrName.c_str(), refPosBegin, refPosEnd);
+    if (parameter.inputFile != STDIN && !parameter.refeGenePos.empty()) {
+        if (!initRefeIndex()) {
+            LOG_ERROR("Init reference index for decompress failed");
+            MemoryUtil::safeDeleteClass(pbgzReader);
+            return nullptr;
         }
-    } while (0);
+        GenomicRegion region;
+        if (!parseGenomicRegion(parameter.refeGenePos, region)) {
+            LOG_WARNING("Invalid region \"%s\"; no records will be selected", parameter.refeGenePos.c_str());
+            refPosChrName.clear();
+            refPosBegin = 0;
+            refPosEnd = 0;
+            refPosRegionValid = false;
+        } else {
+            refPosChrName = region.chrom;
+            refPosBegin = region.begin;
+            refPosEnd = region.end;
+            refPosRegionValid = true;
+            LOG_DEBUG("refPosChrName = %s, refPosBegin = %u, refPosEnd = %u",
+                      refPosChrName.c_str(), refPosBegin, refPosEnd);
+        }
+    }
 
     return pbgzReader;
 }
@@ -345,8 +343,19 @@ void DecompressEngine::printFastqFileNotMatchInfo(const Json::Value& metaRefe) {
 }
 
 bool DecompressEngine::initRefeIndex() {
-    std::string indexFileName = parameter.inputFile + ".pbgzi";
-    SamIndex::getInstance().loadFromFile(indexFileName);
+    const std::string indexFileName = parameter.inputFile + ".pbgzi";
+    if (!PathUtil::fileExists(indexFileName)) {
+        LOG_ERROR("Index file(%s) is not exists.", indexFileName.c_str());
+        return false;
+    }
+    if (!PathUtil::fileReadble(indexFileName)) {
+        LOG_ERROR("no permission to access index file %s.", indexFileName.c_str());
+        return false;
+    }
+    if (!SamIndex::getInstance().loadFromFile(indexFileName)) {
+        LOG_ERROR("Load index file(%s) failed.", indexFileName.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -609,13 +618,14 @@ int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
         }
     } while (true);
 
-    uint16_t chrIndex = SamInfo::getInstance().getChrNameIndex(refPosChrName);
-    if (chrIndex == 65535) {
-        return 0;
+    uint16_t chrIndex = 65535;
+    if (refPosRegionValid && !refPosChrName.empty()) {
+        chrIndex = SamInfo::getInstance().getChrNameIndex(refPosChrName);
     }
 
     /* Region streams have no header block in the selected block list; emit a synthetic
-       BAM header block (blockId 0) so both SAM and BAM output remain valid complete files. */
+       BAM header block (blockId 0) so both SAM and BAM output remain valid complete files.
+       This happens even for an invalid/unknown region, matching CRAM's header-only output. */
     if (!headerText.empty()) {
         std::vector<uint8_t> bamHeader;
         if (buildBamHeaderFromSamText(headerText.data(), headerText.size(), bamHeader) == 0 &&
@@ -635,6 +645,15 @@ int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
                 }
             }
         }
+    }
+
+    if (!refPosRegionValid) {
+        return 0;
+    }
+    if (chrIndex == 65535) {
+        LOG_WARNING("Region \"%s\" specifies an invalid region or unknown reference; no records selected",
+                    parameter.refeGenePos.c_str());
+        return 0;
     }
 
     std::set<std::pair<uint32_t, int64_t>> blockList;

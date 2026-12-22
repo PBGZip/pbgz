@@ -287,7 +287,7 @@ pbgz sort input.sam -O /output
 - `-O, --outdir`: 指定输出目录
 - `-r, --reference`: 指定参考基因组文件（某些压缩文件需要）
 - `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`；省略时若参考同目录存在 `<reference>.ni` 会自动使用
-- `-p, --position`: 指定基因位置范围（如 `chr1:1000-2000`；仅 SAM/BAM 归档，需要 `.pbgzi` 索引）
+- `-p, --position`: 指定基因区域（`chr1:1000-2000`、`chr1:1000`、`chr1:1000-` 或 `chr1`）；返回参考跨度与该区间重叠的记录，需 `.pbgzi` 索引（仅 SAM/BAM 归档）
 - `-z, --gz`: 解压为 gzip 格式
 - `-b, --bam`: 将 SAM 归档解压为 BAM 格式
 - `-e, --remove`: 解压成功后删除原归档文件

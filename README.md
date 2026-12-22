@@ -287,7 +287,7 @@ pbgz sort input.sam -O /output
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (some compressed files require this)
 - `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
-- `-p, --position`: Specify genomic position range (e.g., `chr1:1000-2000`; SAM/BAM archives only, requires `.pbgzi` index)
+- `-p, --position`: Specify genomic region (`chr1:1000-2000`, `chr1:1000`, `chr1:1000-`, or `chr1`); returns records whose reference span overlaps the interval, requires `.pbgzi` index (SAM/BAM archives only)
 - `-z, --gz`: Decompress to gzip format
 - `-b, --bam`: Decompress SAM archive to BAM format
 - `-e, --remove`: Delete original archive after successful decompression

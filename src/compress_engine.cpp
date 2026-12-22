@@ -1078,11 +1078,10 @@ void CompressEngine::flushIndexBlock(uint32_t blockId) {
         return;
     }
     const std::vector<BlockIndexRow> rows = SamIndex::getInstance().takeBlockIndex(blockId);
+    char line[256];
     for (const auto& row : rows) {
-        const SamIndexItem& item = row.item;
-        if (fprintf(indexFile, "%hu\t%ld\t%u\t%u\t%ld\n",
-                    row.chrIndex, item.referenceMapPos, item.readNumber,
-                    item.blockId, item.fileOffset) < 0) {
+        const int len = formatSamIndexRow(line, sizeof(line), row.chrIndex, row.item);
+        if (len <= 0 || len >= (int)sizeof(line) || fwrite(line, 1, (size_t)len, indexFile) != (size_t)len) {
             LOG_ERROR("Failed to write index block %u: %s",
                       blockId, strerror(errno));
             break;

@@ -802,3 +802,35 @@ TEST_F(IndexActuatorTest, IndexSplitting_DifferentChromosomesIndependentSplittin
     // Clean up
     SamIndex::getInstance().clear();
 }
+
+TEST_F(IndexActuatorTest, BlockQueryIncludesLeftOverlap)
+{
+    std::set<std::pair<uint32_t, int64_t>> blocks;
+    SamIndex::getInstance().addSamIndex(1, 29, 2, 10, 100, 129);
+    SamIndex::getInstance().addSamIndex(1, 300, 1, 20, 200, 450);
+    SamIndex::getInstance().addSamIndex(1, 1000, 1, 30, 300, 1100);
+
+    EXPECT_EQ(1, SamIndex::getInstance().getSamBlockByRef(1, 100, 100, blocks));
+    EXPECT_EQ(1u, blocks.count(std::make_pair(10u, 100LL)));
+    EXPECT_EQ(0u, blocks.count(std::make_pair(20u, 200LL)));
+
+    EXPECT_EQ(1, SamIndex::getInstance().getSamBlockByRef(1, 200, 300, blocks));
+    EXPECT_EQ(1u, blocks.count(std::make_pair(20u, 200LL)));
+
+    EXPECT_EQ(1, SamIndex::getInstance().getSamBlockByRef(1, 400, 500, blocks));
+    EXPECT_EQ(1u, blocks.count(std::make_pair(20u, 200LL)));
+
+    SamIndex::getInstance().clear();
+}
+
+TEST_F(IndexActuatorTest, BlockQueryLegacyUnknownEndIsConservative)
+{
+    std::set<std::pair<uint32_t, int64_t>> blocks;
+    /* No sixth column: max end unknown, so any preceding chunk is a candidate. */
+    SamIndex::getInstance().addSamIndex(1, 29, 2, 10, 100);
+    SamIndex::getInstance().addSamIndex(1, 300, 1, 20, 200);
+    EXPECT_EQ(1, SamIndex::getInstance().getSamBlockByRef(1, 250, 250, blocks));
+    EXPECT_EQ(1u, blocks.count(std::make_pair(10u, 100LL)));
+    EXPECT_EQ(0u, blocks.count(std::make_pair(20u, 200LL)));
+    SamIndex::getInstance().clear();
+}

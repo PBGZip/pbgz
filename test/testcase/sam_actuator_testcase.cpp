@@ -2120,14 +2120,13 @@ TEST_F(SamActuatorTest, testDecompressWithRefGenePosInvalidChr) {
 
     SamCodecActuator decompressor(pInBlock, pOutBlock, &engine, &reference);
 
-    // Test decompress - invalid chromosome should result in no filtering
+    // An unknown chromosome selects no records (header-only output), matching CRAM.
     result = decompressor.decompress();
     EXPECT_EQ(result, 0);
 
-    // When chromosome name is not found, refPosChrIndex remains 65535,
-    // so no filtering should happen and all reads should be output
     std::string outputContent((char*)pOutBlock->getBuffer(), pOutBlock->getDataLen());
-    EXPECT_TRUE(outputContent.find("read_1") != std::string::npos) << "Should contain read when chr name is invalid";
+    EXPECT_FALSE(outputContent.find("read_1") != std::string::npos)
+        << "Unknown region chromosome should not emit records";
 
     // Verify refPosChrIndex is 65535 because chr999 doesn't exist
     EXPECT_EQ(decompressor.refPosChrIndex, 65535);
@@ -2406,4 +2405,58 @@ TEST_F(SamActuatorTest, testQnameSplitUnavailableForVariableShapes) {
     EXPECT_TRUE(analysis.unavailable);
     ASSERT_EQ(analysis.positions.size(), 2u);
     EXPECT_EQ(analysis.positions[1].size(), analysis.symbols.size());
+}
+
+TEST_F(SamActuatorTest, testDecompressWithRefGenePosOverlapSemantics) {
+    std::ofstream file("overlap_test.sam");
+    ASSERT_TRUE(file.is_open());
+    file << "@HD\tVN:1.6\tSO:coordinate\n";
+    file << "@SQ\tSN:chr1\tLN:2000\n";
+    file << "@SQ\tSN:chr2\tLN:2000\n";
+    const std::string seq76(76, 'A');
+    const std::string qual76(76, 'I');
+    auto rec = [&](const std::string& q, const std::string& chr, int pos, const std::string& cigar,
+                   const std::string& seq) {
+        file << q << "\t0\t" << chr << "\t" << pos << "\t60\t" << cigar
+             << "\t*\t0\t0\t" << seq << "\t" << std::string(seq.size(), 'I') << "\n";
+    };
+    rec("read_before", "chr1", 1, "50M", std::string(50, 'A'));
+    /* Covers 50-199, overlapping into [100,200] despite POS=50. */
+    rec("read_left_overlap", "chr1", 50, "150M", std::string(150, 'A'));
+    rec("read_inside", "chr1", 100, "76M", seq76);
+    rec("read_at_end", "chr1", 200, "76M", seq76);
+    rec("read_after", "chr1", 250, "76M", seq76);
+    rec("read_chr2", "chr2", 120, "76M", seq76);
+    file.close();
+
+    loadSamData("overlap_test.sam");
+    Reference reference = createTestReference();
+
+    PbgzParameter para;
+    para.isMakeIndex = true;
+    para.refeGenePos = "chr1:100-200";
+    CompressEngine engine(para);
+    SamCodecActuator compressor(pInBlock, pOutBlock, &engine, &reference);
+    ASSERT_EQ(compressor.preAnalysis(), 0);
+    ASSERT_EQ(compressor.compress(), 0);
+    ASSERT_EQ(compressor.buildSamIndex(), 0);
+
+    pInBlock->reset();
+    memcpy(pInBlock->getBuffer(), pOutBlock->getBuffer(), pOutBlock->getDataLen() + pOutBlock->getMetaLen());
+    pInBlock->setDataLen(pOutBlock->getDataLen());
+    pInBlock->setMetaLen(pOutBlock->getMetaLen());
+    pInBlock->setBlockType(pOutBlock->getBlockType());
+    pOutBlock->reset();
+
+    SamCodecActuator decompressor(pInBlock, pOutBlock, &engine, &reference);
+    ASSERT_EQ(decompressor.decompress(), 0);
+    std::string out((char*)pOutBlock->getBuffer(), pOutBlock->getDataLen());
+    EXPECT_TRUE(out.find("read_left_overlap") != std::string::npos);
+    EXPECT_TRUE(out.find("read_inside") != std::string::npos);
+    EXPECT_TRUE(out.find("read_at_end") != std::string::npos);
+    EXPECT_FALSE(out.find("read_after") != std::string::npos);
+    EXPECT_FALSE(out.find("read_before") != std::string::npos);
+    EXPECT_FALSE(out.find("read_chr2") != std::string::npos);
+
+    std::remove("overlap_test.sam");
 }

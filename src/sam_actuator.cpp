@@ -45,6 +45,7 @@
 #include "log/logger.h"
 #include "sam_info.h"
 #include "utils/path_util.h"
+#include "genomic_region.h"
 #include "pbgz_index.h"
 #include "compress_engine.h"
 #include "pbgz_stat.h"
@@ -4280,25 +4281,20 @@ int32_t SamCodecActuator::decompress() {
 
     const PbgzParameter& parameter = pbgzEngine->getParameter();
     if (!parameter.refeGenePos.empty()) {
-        do {
-            // Parse the p parameter, format like chr1:100-200, convert the part before : to chrID, the part before and after - for the reference gene start position
-            size_t colonPos = parameter.refeGenePos.find(':');
-            if (colonPos == std::string::npos) {   // Format with only chromosome name
-                refPosChrIndex = SamInfo::getInstance().getChrNameIndex(parameter.refeGenePos);
-                break;
-            }
-
-            refPosChrIndex = SamInfo::getInstance().getChrNameIndex(parameter.refeGenePos.substr(0, colonPos));
-            size_t dashPos = parameter.refeGenePos.find('-');
-            if (dashPos == std::string::npos) {
-                break;
-            }
-
-            refPosBegin = std::stoi(parameter.refeGenePos.substr(colonPos + 1, dashPos - colonPos - 1));
-            refPosEnd = std::stoi(parameter.refeGenePos.substr(dashPos + 1));
-        } while(0);
-
-        LOG_DEBUG("refPosChrIndex = %d, refPosBegin = %d, refPosEnd = %d", refPosChrIndex, refPosBegin, refPosEnd);
+        GenomicRegion region;
+        if (!parseGenomicRegion(parameter.refeGenePos, region)) {
+            LOG_WARNING("Invalid region \"%s\"; no records will be selected",
+                        parameter.refeGenePos.c_str());
+            refPosChrIndex = 65535;
+            refPosBegin = 0;
+            refPosEnd = 0;
+        } else {
+            refPosChrIndex = SamInfo::getInstance().getChrNameIndex(region.chrom);
+            refPosBegin = region.begin;
+            refPosEnd = region.end;
+        }
+        LOG_DEBUG("refPosChrIndex = %d, refPosBegin = %u, refPosEnd = %u",
+                  refPosChrIndex, refPosBegin, refPosEnd);
         if (refPosChrIndex != 65535) {
             targeBlock = MemoryUtil::safeNewClass<RoughIOBlock>(outBlockPtr->getBlockSize());
         }
@@ -4318,7 +4314,7 @@ int32_t SamCodecActuator::decompress() {
         return -1;
     }
 
-    if (refPosChrIndex == 65535) {
+    if (pbgzEngine->getParameter().refeGenePos.empty()) {
         // Verify with the algorithm recorded in the block meta (absent/md5 => legacy MD5)
         ChecksumType checksumType = ChecksumType::MD5;
         const std::string expected = getChecksumMeta(meta, checksumType);
@@ -4515,14 +4511,36 @@ int32_t SamCodecActuator::decompressSamByFields(RoughIOBlock* outputBlock) {
                             st) != 0) {
             return -1;
         }
-        if (refPosChrIndex != 65535) {
-            if (mappedChr[lineNo] == refPosChrIndex) {
-                if ((refPosBegin == 0 && refPosEnd == 0) ||
-                    (mappedPos[lineNo] >= refPosBegin && mappedPos[lineNo] <= refPosEnd)) {
-                    memcpy(outBlockPtr->getCurrent(), outputBlock->getBuffer(),
-                           outputBlock->getDataLen());
-                    outBlockPtr->setDataLen(outBlockPtr->getDataLen() + outputBlock->getDataLen());
+        if (!pbgzEngine->getParameter().refeGenePos.empty()) {
+            bool keep = false;
+            if (refPosChrIndex != 65535) {
+                const auto chrIt = mappedChr.find(lineNo);
+                if (chrIt != mappedChr.end() && chrIt->second == refPosChrIndex) {
+                    if (refPosBegin == 0 && refPosEnd == 0) {
+                        keep = true;
+                    } else {
+                        const auto posIt = mappedPos.find(lineNo);
+                        if (posIt != mappedPos.end()) {
+                            const uint64_t pos =
+                                (posIt->second > 0) ? (uint64_t)posIt->second : 0;
+                            uint32_t refSpan = 0;
+                            const auto spanIt = cigarReadLen.find(lineNo);
+                            if (spanIt != cigarReadLen.end()) {
+                                refSpan = spanIt->second;
+                            }
+                            const uint64_t readEnd =
+                                pos + ((refSpan > 0) ? (uint64_t)refSpan - 1 : 0);
+                            if (pos <= (uint64_t)refPosEnd && readEnd >= (uint64_t)refPosBegin) {
+                                keep = true;
+                            }
+                        }
+                    }
                 }
+            }
+            if (keep) {
+                memcpy(outBlockPtr->getCurrent(), outputBlock->getBuffer(),
+                       outputBlock->getDataLen());
+                outBlockPtr->setDataLen(outBlockPtr->getDataLen() + outputBlock->getDataLen());
             }
             outputBlock->reset();
         }
@@ -7746,8 +7764,7 @@ int32_t SamCodecActuator::buildSamIndex() {
     };
 
     SortKey lastKey = {0, 0};
-    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
-    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+    std::map<uint16_t, std::vector<SamIndexChunk>> chrBlockStats;
 
     for (uint32_t lineNo = headEndLine; lineNo < totalLineNum; ++lineNo) {
         if (mappedFlag.find(lineNo) == mappedFlag.end()) {
@@ -7786,36 +7803,29 @@ int32_t SamCodecActuator::buildSamIndex() {
 
             lastKey = currentKey;
 
-            auto& items = chrBlockStats[chrIndex];
-            if (items.empty()) {
-                items.emplace_back(mapPos, mapPos, 1);
-            } else {
-                uint32_t& lastPos = std::get<1>(items.back());
-                uint32_t& count = std::get<2>(items.back());
-
-                if (count >= MAX_SPLITS_PER_CHR && mapPos != lastPos) {
-                    items.emplace_back(mapPos, mapPos, 1);
-                } else {
-                    lastPos = mapPos;
-                    count++;
-                }
+            uint32_t refSpan = 0;
+            const auto spanIt = cigarReadLen.find(lineNo);
+            if (spanIt != cigarReadLen.end()) {
+                refSpan = spanIt->second;
             }
+            const int64_t refEnd = mapPos + (refSpan > 0 ? (int64_t)refSpan - 1 : 0);
+            addSamIndexRecord(chrBlockStats[chrIndex], (uint32_t)mapPos, refEnd);
         }
     }
 
     for (const auto& chrPair : chrBlockStats) {
         uint16_t chrIndex = chrPair.first;
-        const auto& items = chrPair.second;
+        const auto& chunks = chrPair.second;
 
         int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
         if (refPos == -1) {
             continue;
         }
 
-        for (const auto& item : items) {
-            uint32_t firstPos = std::get<0>(item);
-            uint32_t count = std::get<2>(item);
-            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count, inBlockPtr->getBlockId());
+        for (const auto& chunk : chunks) {
+            SamIndex::getInstance().addSamIndex(chrIndex, chunk.firstPos, chunk.count,
+                                                inBlockPtr->getBlockId(), 0,
+                                                chunk.maxRefEnd);
         }
     }
 

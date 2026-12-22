@@ -46,6 +46,7 @@
 #include "coder_factory.h"
 #include "sam_field_rules.h"
 #include "sam_info.h"
+#include "genomic_region.h"
 #include "pbgz_index.h"
 #include "sam_qname_column.h"
 #include "sam_seq_payload.h"
@@ -4102,6 +4103,7 @@ int32_t BamCodecActuator::compress()
 static int32_t addBamBlockIndex(const std::vector<uint16_t>& flags,
                                 const std::vector<int32_t>& refIds,
                                 const std::vector<int64_t>& mapPos,
+                                const std::vector<uint32_t>& refSpans,
                                 uint32_t blockId, PbgzEngine* engine)
 {
     struct SortKey {
@@ -4117,8 +4119,7 @@ static int32_t addBamBlockIndex(const std::vector<uint16_t>& flags,
     };
 
     SortKey lastKey = {0, 0};
-    std::map<uint16_t, std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>> chrBlockStats;
-    const uint32_t MAX_SPLITS_PER_CHR = 1000;
+    std::map<uint16_t, std::vector<SamIndexChunk>> chrBlockStats;
     const uint32_t n = (uint32_t)flags.size();
 
     for (uint32_t r = 0; r < n; ++r) {
@@ -4152,33 +4153,22 @@ static int32_t addBamBlockIndex(const std::vector<uint16_t>& flags,
         }
         lastKey = currentKey;
 
-        auto& items = chrBlockStats[chrIndex];
         const uint32_t upos = (uint32_t)pos;
-        if (items.empty()) {
-            items.emplace_back(upos, upos, 1);
-        } else {
-            uint32_t& lastPos = std::get<1>(items.back());
-            uint32_t& count = std::get<2>(items.back());
-            if (count >= MAX_SPLITS_PER_CHR && upos != lastPos) {
-                items.emplace_back(upos, upos, 1);
-            } else {
-                lastPos = upos;
-                count++;
-            }
-        }
+        const uint32_t span = (r < refSpans.size()) ? refSpans[r] : 0;
+        const int64_t refEnd = pos + (span > 0 ? (int64_t)span - 1 : 0);
+        addSamIndexRecord(chrBlockStats[chrIndex], upos, refEnd);
     }
 
     for (const auto& chrPair : chrBlockStats) {
         const uint16_t chrIndex = chrPair.first;
-        const auto& items = chrPair.second;
+        const auto& chunks = chrPair.second;
         const int64_t refPos = SamInfo::getInstance().getPositionByIndex(chrIndex);
         if (refPos == -1) {
             continue;
         }
-        for (const auto& item : items) {
-            const uint32_t firstPos = std::get<0>(item);
-            const uint32_t count = std::get<2>(item);
-            SamIndex::getInstance().addSamIndex(chrIndex, firstPos, count, blockId);
+        for (const auto& chunk : chunks) {
+            SamIndex::getInstance().addSamIndex(chrIndex, chunk.firstPos, chunk.count,
+                                                blockId, 0, chunk.maxRefEnd);
         }
     }
     return 0;
@@ -4195,13 +4185,20 @@ int32_t BamCodecActuator::buildBamIndex()
     std::vector<uint16_t> flags(cols->nRecords);
     std::vector<int32_t> refIds(cols->nRecords);
     std::vector<int64_t> mapPos(cols->nRecords);
+    std::vector<uint32_t> refSpans(cols->nRecords, 0);
+    size_t cigarOff = 0;
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
         flags[r] = cols->flag[r];
         refIds[r] = cols->refId[r];
         mapPos[r] = (cols->pos[r] >= 0) ? (int64_t)cols->pos[r] + 1 : 0;
+        const uint32_t nOps = (r < cols->cigarLen.size()) ? cols->cigarLen[r] : 0;
+        if (nOps > 0 && cigarOff + nOps <= cols->cigar.size()) {
+            refSpans[r] = bamCigRefSpan(cols->cigar.data() + cigarOff, nOps);
+        }
+        cigarOff += nOps;
     }
-    return addBamBlockIndex(flags, refIds, mapPos, (uint32_t)inBlockPtr->getBlockId(),
-                            pbgzEngine);
+    return addBamBlockIndex(flags, refIds, mapPos, refSpans,
+                            (uint32_t)inBlockPtr->getBlockId(), pbgzEngine);
 }
 
 int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t blockId,
@@ -4213,6 +4210,7 @@ int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t bl
     std::vector<uint16_t> flags;
     std::vector<int32_t> refIds;
     std::vector<int64_t> mapPos;
+    std::vector<uint32_t> refSpans;
     size_t off = 0;
     while (off + 4 <= len) {
         int32_t recSize = 0;
@@ -4227,18 +4225,36 @@ int32_t buildBamIndexFromRawRecords(const uint8_t* data, size_t len, uint32_t bl
         off += (size_t)recSize;
         int32_t refId = 0, pos = 0;
         uint16_t flag = 0;
+        uint16_t nCigar = 0;
         memcpy(&refId, rec, 4);
         memcpy(&pos, rec + 4, 4);
         memcpy(&flag, rec + 14, 2);
+        memcpy(&nCigar, rec + 12, 2);
+        const uint8_t lReadName = rec[8];
+        const size_t cigarAt = 32 + (size_t)lReadName;
+        if (lReadName == 0 || cigarAt + (size_t)nCigar * 4 > (size_t)recSize) {
+            LOG_ERROR("BAM index: malformed raw record in block %u", blockId);
+            return -1;
+        }
+        uint32_t span = 0;
+        for (uint16_t i = 0; i < nCigar; ++i) {
+            uint32_t v = 0;
+            memcpy(&v, rec + cigarAt + (size_t)i * 4, 4);
+            const uint32_t op = v & 0xfu;
+            if (op == 0 || op == 2 || op == 3 || op == 7 || op == 8) {
+                span += v >> 4;
+            }
+        }
         flags.push_back(flag);
         refIds.push_back(refId);
         mapPos.push_back(pos >= 0 ? (int64_t)pos + 1 : 0);
+        refSpans.push_back(span);
     }
     if (off != len) {
         LOG_ERROR("BAM index: trailing %zu bytes in raw record block %u", len - off, blockId);
         return -1;
     }
-    return addBamBlockIndex(flags, refIds, mapPos, blockId, engine);
+    return addBamBlockIndex(flags, refIds, mapPos, refSpans, blockId, engine);
 }
 
 int32_t BamCodecActuator::encodeQnameField(Json::Value& streamMeta)
@@ -4736,8 +4752,7 @@ private:
     std::vector<SeqConsensusWindow> seqSelfRefWindows;
     bool regionActive = false;
     int32_t regionChr = -1;
-    uint32_t regionBegin = 0;
-    uint32_t regionEnd = 0;
+    GenomicRegion region;
 
     void initRegionFilter() {
         if (pbgzEngine == nullptr) {
@@ -4748,25 +4763,14 @@ private:
             return;
         }
         regionActive = true;
-        std::string chr = spec;
-        size_t colon = spec.find(':');
-        if (colon != std::string::npos) {
-            chr = spec.substr(0, colon);
+        regionChr = -1;
+        region = GenomicRegion{};
+        if (!parseGenomicRegion(spec, region)) {
+            LOG_WARNING("Invalid region \"%s\"; no records will be selected", spec.c_str());
+            return;
         }
-        uint16_t idx = SamInfo::getInstance().getChrNameIndex(chr);
+        const uint16_t idx = SamInfo::getInstance().getChrNameIndex(region.chrom);
         regionChr = (idx == 65535) ? -1 : (int32_t)idx;
-        if (colon != std::string::npos) {
-            size_t dash = spec.find('-', colon + 1);
-            if (dash != std::string::npos) {
-                try {
-                    regionBegin = (uint32_t)std::stoul(spec.substr(colon + 1, dash - colon - 1));
-                    regionEnd = (uint32_t)std::stoul(spec.substr(dash + 1));
-                } catch (...) {
-                    regionBegin = 0;
-                    regionEnd = 0;
-                }
-            }
-        }
     }
 
     bool recordInRegion(uint32_t r) const {
@@ -4776,11 +4780,9 @@ private:
         if (regionChr < 0 || refId[r] != regionChr) {
             return false;
         }
-        if (regionBegin == 0 && regionEnd == 0) {
-            return true;
-        }
-        const int64_t pos1 = (pos[r] == 0xFFFFFFFFu) ? 0 : (int64_t)pos[r] + 1;
-        return pos1 >= (int64_t)regionBegin && pos1 <= (int64_t)regionEnd;
+        const uint64_t pos1 = (pos[r] == 0xFFFFFFFFu) ? 0 : (uint64_t)pos[r] + 1;
+        const uint32_t refSpan = bamCigRefSpan(cigar[r].data(), cigar[r].size());
+        return region.overlaps(pos1, refSpan);
     }
 
     bool rebuildSeqFromDiff(const std::vector<uint8_t>& matchDiff,

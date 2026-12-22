@@ -24,6 +24,7 @@
 
 #include "pbgz_index.h"
 #include <algorithm>   /* std::upper_bound / std::sort */
+#include <cstdio>
 #include <sstream>     /* std::istringstream */
 #include <tuple>
 #include "io_wrapper.h"
@@ -56,12 +57,27 @@ void SamIndex::beginBuild() {
     BlockPosition::getInstance().clear();
 }
 
-void SamIndex::addSamIndex(uint16_t chrIndex, int64_t refPos, uint32_t readNumber, uint32_t blockId, int64_t offset) {
+int formatSamIndexRow(char* buffer, size_t size, uint16_t chrIndex,
+                      const SamIndexItem& item)
+{
+    if (item.referenceEndPos >= 0) {
+        return snprintf(buffer, size, "%hu\t%ld\t%u\t%u\t%ld\t%ld\n",
+                        chrIndex, (long)item.referenceMapPos, item.readNumber,
+                        item.blockId, (long)item.fileOffset,
+                        (long)item.referenceEndPos);
+    }
+    return snprintf(buffer, size, "%hu\t%ld\t%u\t%u\t%ld\n",
+                    chrIndex, (long)item.referenceMapPos, item.readNumber,
+                    item.blockId, (long)item.fileOffset);
+}
+
+void SamIndex::addSamIndex(uint16_t chrIndex, int64_t refPos, uint32_t readNumber, uint32_t blockId, int64_t offset, int64_t refEndPos) {
     SamIndexItem item;
     item.referenceMapPos = refPos;
     item.readNumber = readNumber;
     item.blockId = blockId;
     item.fileOffset = offset;
+    item.referenceEndPos = refEndPos;
     std::lock_guard<std::mutex> lock(mutex_);
     if (buildMode) {
         BlockIndexRow row;
@@ -113,23 +129,17 @@ int32_t SamIndex::getSamBlockByRef(uint16_t chrIndex, int64_t beginRefPos, int64
             outBlockList.insert(std::make_pair(it->blockId, it->fileOffset));
         }
     } else {
-        SamIndexItem lowerBound, upperBound;
-        lowerBound.referenceMapPos = beginRefPos;
-        upperBound.referenceMapPos = endRefPos;
-
-        auto itLow = std::lower_bound(items.begin(), items.end(), lowerBound);
-        auto itHigh = std::upper_bound(items.begin(), items.end(), upperBound);
-
-        if (itLow == items.end()) {
-            if (!items.empty()) {
-                itLow = std::prev(items.end());
+        /* Items are ordered by start position. A read starting before beginRefPos
+           can still overlap the query, so include every item whose reference span
+           reaches beginRefPos (legacy items without a max end are conservative). */
+        for (const auto& item : items) {
+            if (item.referenceMapPos > endRefPos) {
+                break;
             }
-        } else if (itLow != items.begin() && itLow->referenceMapPos != beginRefPos) {
-            itLow = std::prev(itLow);
-        }
-        for (auto it = itLow; it != itHigh; ++it) {
-            LOG_DEBUG("BlockId = %d, offset = %d", it->blockId, it->fileOffset);
-            outBlockList.insert(std::make_pair(it->blockId, it->fileOffset));
+            if (item.referenceEndPos < 0 || item.referenceEndPos >= beginRefPos) {
+                LOG_DEBUG("BlockId = %d, offset = %ld", item.blockId, (long)item.fileOffset);
+                outBlockList.insert(std::make_pair(item.blockId, item.fileOffset));
+            }
         }
     }
 
@@ -155,11 +165,10 @@ void SamIndex::dumpToFile(std::string& fileName) {
             const std::vector<BlockIndexRow> rows = takeBlockIndex(blockId);
             char buffer[256];
             for (const auto& row : rows) {
-                const SamIndexItem& samItem = row.item;
-                int len = snprintf(buffer, sizeof(buffer), "%hu\t%ld\t%u\t%u\t%ld\n",
-                                  row.chrIndex, samItem.referenceMapPos, samItem.readNumber,
-                                  samItem.blockId, samItem.fileOffset);
-                fileWriter.writeIO(buffer, len);
+                const int len = formatSamIndexRow(buffer, sizeof(buffer), row.chrIndex, row.item);
+                if (len > 0) {
+                    fileWriter.writeIO(buffer, len);
+                }
             }
         }
         fileWriter.closeIO();
@@ -193,15 +202,15 @@ void SamIndex::dumpToFile(std::string& fileName) {
     for (const auto& row : rows) {
         const uint16_t chrIndex = std::get<1>(row);
         const SamIndexItem& samItem = std::get<2>(row);
-        int len = snprintf(buffer, sizeof(buffer), "%hu\t%ld\t%u\t%u\t%ld\n",
-                          chrIndex, samItem.referenceMapPos, samItem.readNumber,
-                          samItem.blockId, samItem.fileOffset);
-        fileWriter.writeIO(buffer, len);
+        const int len = formatSamIndexRow(buffer, sizeof(buffer), chrIndex, samItem);
+        if (len > 0) {
+            fileWriter.writeIO(buffer, len);
+        }
     }
     fileWriter.closeIO();
 }
 
-void SamIndex::loadFromFile(std::string& fileName) {
+bool SamIndex::loadFromFile(const std::string& fileName) {
     LOG_DEBUG("Load index file : %s", fileName.c_str());
     DefaultFileReader fileReader(fileName);
     fileReader.openIO();
@@ -213,31 +222,46 @@ void SamIndex::loadFromFile(std::string& fileName) {
         buildMode = false;
     }
 
-    while(!fileReader.isEOF()) {
-        std::string line;
-        uint32_t readLen = fileReader.readLine(line);
-        if (readLen == 0 || line.empty()) {
-            continue;
-        }
+    bool ok = true;
+    try {
+        while(!fileReader.isEOF()) {
+            std::string line;
+            uint32_t readLen = fileReader.readLine(line);
+            if (readLen == 0 || line.empty()) {
+                continue;
+            }
 
-        std::istringstream iss(line);
-        std::string token;
-        std::vector<std::string> tokens;
-        while (std::getline(iss, token, '\t')) {
-            tokens.push_back(token);
-        }
+            std::istringstream iss(line);
+            std::string token;
+            std::vector<std::string> tokens;
+            while (std::getline(iss, token, '\t')) {
+                tokens.push_back(token);
+            }
 
-        if (tokens.size() == 5) {
-            uint16_t chrIndex = static_cast<uint16_t>(std::stoul(tokens[0]));
-            int64_t referenceMapPos = std::stoll(tokens[1]);
-            uint32_t readNumber = static_cast<uint32_t>(std::stoul(tokens[2]));
-            uint32_t blockId = static_cast<uint32_t>(std::stoul(tokens[3]));
-            /* A pbgz container can be larger than 4 GiB, so the block offset must stay 64-bit. */
-            int64_t fileOffset = std::stoll(tokens[4]);
-            addSamIndex(chrIndex, referenceMapPos, readNumber, blockId, fileOffset);
+            if (tokens.size() == 5 || tokens.size() == 6) {
+                uint16_t chrIndex = static_cast<uint16_t>(std::stoul(tokens[0]));
+                int64_t referenceMapPos = std::stoll(tokens[1]);
+                uint32_t readNumber = static_cast<uint32_t>(std::stoul(tokens[2]));
+                uint32_t blockId = static_cast<uint32_t>(std::stoul(tokens[3]));
+                /* A pbgz container can be larger than 4 GiB, so the block offset must stay 64-bit. */
+                int64_t fileOffset = std::stoll(tokens[4]);
+                int64_t refEndPos = (tokens.size() == 6) ? std::stoll(tokens[5]) : -1;
+                addSamIndex(chrIndex, referenceMapPos, readNumber, blockId, fileOffset, refEndPos);
+            } else if (!tokens.empty()) {
+                LOG_WARNING("Malformed pbgzi row ignored: %s", line.c_str());
+            }
         }
+    } catch (const std::exception& e) {
+        LOG_ERROR("Invalid pbgzi file %s: %s", fileName.c_str(), e.what());
+        ok = false;
     }
     fileReader.closeIO();
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        samIndexList.clear();
+        blockIndex.clear();
+    }
+    return ok;
 }
 
 void SamIndex::updateFileOffsetsFromBlockPosition() {

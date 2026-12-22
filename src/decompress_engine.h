@@ -152,6 +152,7 @@ private:
        512-byte weight table); read-only after engine init. */
     AuxPayloadPtr posPriorBlob;
     std::string refPosChrName;
-    uint32_t refPosBegin;
-    uint32_t refPosEnd;
+    uint32_t refPosBegin = 0;
+    uint32_t refPosEnd = 0;
+    bool refPosRegionValid = true;
 };

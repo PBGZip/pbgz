@@ -64,15 +64,19 @@ private:
     int32_t decodeBamBinaryAndBuildIndex(const Json::Value& streamsMeta);
     int32_t buildIndexFromArrays(const std::vector<uint16_t>& flags,
                                  const std::vector<uint16_t>& chrs,
-                                 const std::vector<uint32_t>& mapPos);
+                                 const std::vector<uint32_t>& mapPos,
+                                 const std::vector<uint32_t>& refSpans,
+                                 bool haveCigar);
 
     int64_t headEndLine;
 
     // Decoder objects (the coder is taken from each stream's meta)
-    std::shared_ptr<coder_io> flagIo, chrIo, posIo;
+    std::shared_ptr<coder_io> flagIo, chrIo, posIo, cigarIo;
     std::shared_ptr<coder> flagDecoder;
     std::shared_ptr<coder> chrDecoder;
     std::shared_ptr<coder> posDecoder;
+    std::shared_ptr<coder> cigarDecoder;
+    uint32_t cigarLineCap = 0;
 
     /* FLAG/POS are either fixed-width numbers or text lines. */
     bool flagStringMode = false;
