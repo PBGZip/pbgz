@@ -628,6 +628,61 @@ TEST_F(SamDecompressTest, TestMissingQuality) {
 }
 
 
+/* Non-canonical or non-numeric values of integer-typed optional tags must survive
+   round-trip; they cannot be silently rewritten by the varint tag layout. */
+TEST_F(SamDecompressTest, TestMalformedIntegerTagValuesRoundtrip) {
+    const std::string samPath = "test_bad_integer_tags.sam";
+    const std::string refPath = "test_bad_integer_tags.fa";
+    const std::string seq = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
+    const std::string qual = "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!";
+    {
+        std::ofstream file(samPath, std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        file << "@HD\tVN:1.6\n";
+        file << "@SQ\tSN:chr1\tLN:340\n";
+        file << "read1\t0\tchr1\t1\t60\t76M\t*\t0\t0\t" << seq << "\t" << qual
+             << "\tNM:i:\xf8\tMD:Z:76\n";
+        file << "read2\t0\tchr1\t2\t60\t76M\t*\t0\t0\t" << seq << "\t" << qual
+             << "\tNM:i:000\tMD:Z:76\n";
+    }
+    {
+        std::ofstream ref(refPath);
+        ASSERT_TRUE(ref.is_open());
+        ref << ">chr1\n";
+        std::string refSeq;
+        while (refSeq.size() < 340) {
+            refSeq += "ATCG";
+        }
+        refSeq.resize(340);
+        ref << refSeq << "\n";
+    }
+    const std::string original = [&]() {
+        std::ifstream in(samPath, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    }();
+    loadSamData(samPath);
+    Reference ref(refPath, 1);
+    ASSERT_TRUE(ref.makeIndex());
+    PbgzParameter para;
+    DecompressEngine engine(para);
+    SamCodecActuator compressor(pInBlock, pOutBlock, &engine, &ref);
+    ASSERT_EQ(0, compressor.preAnalysis());
+    ASSERT_EQ(0, compressor.compress());
+    pInBlock->reset();
+    memcpy(pInBlock->getBuffer(), pOutBlock->getBuffer(),
+           pOutBlock->getDataLen() + pOutBlock->getMetaLen());
+    pInBlock->setDataLen(pOutBlock->getDataLen());
+    pInBlock->setMetaLen(pOutBlock->getMetaLen());
+    pOutBlock->reset();
+    SamCodecActuator decompressor(pInBlock, pOutBlock, &engine, &ref);
+    ASSERT_EQ(0, decompressor.decompress());
+    const std::string restored((const char*)pOutBlock->getBuffer(), pOutBlock->getDataLen());
+    EXPECT_EQ(restored, original);
+    std::remove(samPath.c_str());
+    std::remove(refPath.c_str());
+}
+
 // Comprehensive test: Mix all scenarios
 TEST_F(SamDecompressTest, TestMixedScenarios) {
     std::ofstream file("test_mixed.sam");
@@ -1125,7 +1180,7 @@ TEST_F(SamDecompressTest, TestQualityMissingStreamOnlyWhenNeeded) {
     };
 
     EXPECT_EQ(qualStreamCount("q_plain.sam", "IIII"), 2u);   /* no marker needed */
-    EXPECT_EQ(qualStreamCount("q_stars.sam", "**"), 3u);     /* real all-'*' column */
+    EXPECT_EQ(qualStreamCount("q_stars.sam", "****"), 3u);   /* real all-'*' column */
     EXPECT_EQ(qualStreamCount("q_missing.sam", "*"), 3u);    /* missing QUAL */
 }
 

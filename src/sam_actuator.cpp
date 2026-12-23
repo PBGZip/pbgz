@@ -144,6 +144,96 @@ namespace {
         }
         return std::string();
     }
+
+    /* SAM pre-analysis guards: reject malformed records here so the block falls back
+       to binary compression before any codec ever sees it. */
+    static constexpr uint32_t kSamMaxQnameLen = 254;
+
+    static inline bool isUnsignedDecimalAtMost(const uint8_t* p, const uint8_t* q,
+                                               uint64_t maxValue) {
+        if (p == q) {
+            return false;
+        }
+        uint64_t value = 0;
+        for (; p < q; ++p) {
+            const uint8_t ch = *p;
+            if ((uint8_t)(ch - (uint8_t)'0') > 9) {
+                return false;
+            }
+            const uint32_t digit = (uint32_t)(ch - (uint8_t)'0');
+            if (value > (maxValue - digit) / 10) {
+                return false;
+            }
+            value = value * 10 + digit;
+        }
+        return true;
+    }
+
+    static inline bool isSignedInt32Decimal(const uint8_t* p, const uint8_t* q) {
+        if (p == q) {
+            return false;
+        }
+        bool negative = false;
+        if (*p == (uint8_t)'-') {
+            negative = true;
+            ++p;
+            if (p == q) {
+                return false;
+            }
+        }
+        const uint64_t maxValue = negative ? 2147483648ull : 2147483647ull;
+        return isUnsignedDecimalAtMost(p, q, maxValue);
+    }
+
+    /* SAM CIGAR grammar: '*' or one or more (positive decimal + operation). */
+    static inline bool isValidSamCigar(const uint8_t* p, const uint8_t* q) {
+        if (q - p == 1 && *p == (uint8_t)'*') {
+            return true;
+        }
+        if (p == q) {
+            return false;
+        }
+        uint64_t length = 0;
+        bool haveDigits = false;
+        bool haveOp = false;
+        for (; p < q; ++p) {
+            const uint8_t ch = *p;
+            if ((uint8_t)(ch - (uint8_t)'0') <= 9) {
+                const uint32_t digit = (uint32_t)(ch - (uint8_t)'0');
+                if (length > (UINT32_MAX - digit) / 10) {
+                    return false;
+                }
+                length = length * 10 + digit;
+                haveDigits = true;
+                continue;
+            }
+            const bool opOk = (ch == (uint8_t)'M' || ch == (uint8_t)'I' ||
+                               ch == (uint8_t)'D' || ch == (uint8_t)'N' ||
+                               ch == (uint8_t)'S' || ch == (uint8_t)'H' ||
+                               ch == (uint8_t)'P' || ch == (uint8_t)'=' ||
+                               ch == (uint8_t)'X');
+            if (!opOk || !haveDigits || length == 0) {
+                return false;
+            }
+            haveOp = true;
+            haveDigits = false;
+            length = 0;
+        }
+        return haveOp && !haveDigits;
+    }
+
+    /* Count the QUAL histogram and reject bytes outside printable Phred+33 (33..126).
+       Branchless range check inside the existing histogram pass. */
+    static inline int32_t scanAndCountQual(const uint8_t* p, const uint8_t* q,
+                                           std::pair<uint8_t, uint32_t>* freq) {
+        uint8_t invalid = 0;
+        for (const uint8_t* s = p; s < q; ++s) {
+            const uint8_t b = *s;
+            invalid |= (uint8_t)((uint8_t)(b - (uint8_t)'!') > (uint8_t)('~' - '!'));
+            freq[b].second++;
+        }
+        return invalid ? -1 : 0;
+    }
 }
 
 SamCodecActuator::SamCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine, Reference* pReferene): AlignmentCodecActuator(inPtr, outPtr, engine, pReferene) {
@@ -337,12 +427,25 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
                    but record no position for it. */
                 if (field == 9) {
                     baseLen = (uint32_t)(lineEnd - p);
+                    if (baseLen == 0) {
+                        LOG_ERROR("Sam data line %u has an empty SEQ field", idx);
+                        return -1;
+                    }
                     if (baseLen > maxBaseLength) {
                         maxBaseLength = baseLen;
                     }
                 } else if (field == 10) {
-                    for (const uint8_t* s = p; s < lineEnd; ++s) {
-                        qualityFrequnce[*s].second++;
+                    const uint32_t qualityLen = (uint32_t)(lineEnd - p);
+                    if (baseLen != qualityLen) {
+                        const bool missingQual = (qualityLen == 1 && *p == (uint8_t)'*');
+                        if (!missingQual) {
+                            LOG_ERROR("Not a valid sam data, baselen = %u, qualityLen = %u ", baseLen, qualityLen);
+                            return -1;
+                        }
+                    }
+                    if (scanAndCountQual(p, lineEnd, qualityFrequnce) != 0) {
+                        LOG_ERROR("Sam data line %u has an invalid QUAL byte", idx);
+                        return -1;
                     }
                 }
                 break;
@@ -351,28 +454,48 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
         }
 
         switch (field) {
-        case 0:   /* QNAME: the split analysis wants the field including its tab. */
+        case 0: {  /* QNAME: the split analysis wants the field including its tab. */
+            const uint32_t qnameLen = (uint32_t)(q - p);
+            if (qnameLen == 0 || qnameLen > kSamMaxQnameLen) {
+                LOG_ERROR("Sam data line %u has an invalid QNAME length %u", idx, qnameLen);
+                return -1;
+            }
+            for (const uint8_t* qs = p; qs < q; ++qs) {
+                const uint8_t ch = *qs;
+                /* Printable ASCII including space: normal read names from some pipelines
+                   contain spaces (e.g. "UUID runid=..."); control bytes and high-bit
+                   bytes still fall back. */
+                if (ch < (uint8_t)' ' || ch > (uint8_t)'~') {
+                    LOG_ERROR("Sam data line %u has an invalid QNAME byte", idx);
+                    return -1;
+                }
+            }
             if (contentPos.empty()) {
-                preAnalysisIdFirstLine((uint8_t*)p, (uint32_t)(q - p) + 1);
+                preAnalysisIdFirstLine((uint8_t*)p, qnameLen + 1);
             } else {
-                preAnalysisIdLine((uint8_t*)p, (uint32_t)(q - p) + 1);
+                preAnalysisIdLine((uint8_t*)p, qnameLen + 1);
             }
             break;
+        }
         case 1: {   /* FLAG: kept so the CIGAR check can skip unmapped records. */
+            if (!isUnsignedDecimalAtMost(p, q, 65535u)) {
+                LOG_ERROR("Sam data line %u has an invalid FLAG field", idx);
+                return -1;
+            }
             uint32_t v = 0;
-            const uint8_t* s = p;
-            for (; s < q; ++s) {
-                if (*s < (uint8_t)'0' || *s > (uint8_t)'9') {
-                    break;
-                }
+            for (const uint8_t* s = p; s < q; ++s) {
                 v = v * 10 + (uint32_t)(*s - (uint8_t)'0');
             }
-            flagValue = (s == q) ? v : 0;
-            flagParsed = (s == q);
+            flagValue = v;
+            flagParsed = true;
             break;
         }
         case 2: {   /* RNAME */
             const uint32_t chrLen = (uint32_t)(q - p);
+            if (chrLen == 0) {
+                LOG_ERROR("Sam data line %u has an empty RNAME field", idx);
+                return -1;
+            }
             const bool isStar = (chrLen == 1 && *p == (uint8_t)'*');
             const bool isEq = (chrLen == 1 && *p == (uint8_t)'=');
             if (!isStar && !isEq) {
@@ -384,8 +507,33 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
             }
             break;
         }
+        case 3:   /* POS */
+        case 4:   /* MAPQ */
+        case 7: { /* PNEXT */
+            const uint64_t maxValue = (field == 4) ? 255ull : 2147483647ull;
+            if (!isUnsignedDecimalAtMost(p, q, maxValue)) {
+                LOG_ERROR("Sam data line %u has an invalid mandatory field %u", idx, field);
+                return -1;
+            }
+            break;
+        }
+        case 8: { /* TLEN */
+            if (!isSignedInt32Decimal(p, q)) {
+                LOG_ERROR("Sam data line %u has an invalid TLEN field", idx);
+                return -1;
+            }
+            break;
+        }
         case 5: {   /* CIGAR */
             const uint32_t cigarLen = (uint32_t)(q - p);
+            if (cigarLen == 0) {
+                LOG_ERROR("Sam data line %u has an empty CIGAR field", idx);
+                return -1;
+            }
+            if (!isValidSamCigar(p, q)) {
+                LOG_ERROR("Sam data line %u has an invalid CIGAR field", idx);
+                return -1;
+            }
             if (cigarLen > 1) {
                 lineCigarMatchFlag = true;
                 if (flagParsed && (flagValue & 0x4) != 0) {
@@ -400,8 +548,19 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
             }
             break;
         }
+        case 6: {   /* RNEXT */
+            if (q == p) {
+                LOG_ERROR("Sam data line %u has an empty RNEXT field", idx);
+                return -1;
+            }
+            break;
+        }
         case 9: {   /* SEQ */
             baseLen = (uint32_t)(q - p);
+            if (baseLen == 0) {
+                LOG_ERROR("Sam data line %u has an empty SEQ field", idx);
+                return -1;
+            }
             if (baseLen > maxBaseLength) {
                 maxBaseLength = baseLen;
             }
@@ -430,6 +589,10 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
         }
         case 10: {  /* QUAL */
             const uint32_t qualityLen = (uint32_t)(q - p);
+            if (qualityLen == 0) {
+                LOG_ERROR("Sam data line %u has an empty QUAL field", idx);
+                return -1;
+            }
             if (baseLen != qualityLen) {
                 /* A QUAL of a single '*' denotes missing quality; its length need not equal the SEQ length */
                 const bool missingQual = (qualityLen == 1 && *p == (uint8_t)'*');
@@ -438,8 +601,9 @@ int32_t SamCodecActuator::scanDataLine(const uint8_t* line, uint32_t lineLen, ui
                     return -1;
                 }
             }
-            for (const uint8_t* s = p; s < q; ++s) {
-                qualityFrequnce[*s].second++;
+            if (scanAndCountQual(p, q, qualityFrequnce) != 0) {
+                LOG_ERROR("Sam data line %u has an invalid QUAL byte", idx);
+                return -1;
             }
             break;
         }
@@ -1773,6 +1937,52 @@ static void deriveOptionTags(uint8_t* buffer, const std::vector<size_t>& npos,
     derivedReady[nmId] = true;
 }
 
+/* Parse a canonical signed 64-bit decimal string (as the varint decoder prints it back).
+   Non-canonical or non-numeric values must stay on the lossless text/derived layouts. */
+static bool parseCanonicalInt64(const std::string& s, int64_t& out)
+{
+    if (s.empty()) {
+        return false;
+    }
+    size_t i = 0;
+    bool negative = false;
+    if (s[0] == '-') {
+        negative = true;
+        i = 1;
+        if (i == s.size()) {
+            return false;
+        }
+    }
+    if (s[i] < '0' || s[i] > '9') {
+        return false;
+    }
+    if (s[i] == '0' && s.size() - i > 1) {
+        return false;   /* leading zero: decoding would print it without the zero */
+    }
+    uint64_t limit = negative ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+    uint64_t value = 0;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = (uint64_t)(c - '0');
+        if (value > (limit - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    if (negative) {
+        if (value == 0) {
+            return false;   /* "-0" would decode as "0" */
+        }
+        out = (value == (uint64_t)INT64_MAX + 1ull) ? INT64_MIN : -(int64_t)value;
+    } else {
+        out = (int64_t)value;
+    }
+    return true;
+}
+
 /* Build one tag's layout candidates: text, the integer forms, and the regenerated form. */
 static void buildOptionCandidates(const std::vector<std::string>& vals, bool isInt,
                                   bool derivedReady,
@@ -1788,18 +1998,28 @@ static void buildOptionCandidates(const std::vector<std::string>& vals, bool isI
     }
     out.emplace_back("text", std::move(textCol));
     if (isInt) {
-        std::vector<uint8_t> rawCol, deltaCol;
-        rawCol.reserve(vals.size() * 2 + 16);
-        deltaCol.reserve(vals.size() * 2 + 16);
-        int64_t prev = 0;
+        std::vector<int64_t> parsed(vals.size());
+        bool allCanonical = true;
         for (size_t k = 0; k < vals.size(); ++k) {
-            const int64_t v = strtoll(vals[k].c_str(), nullptr, 10);
-            appendVarint64(rawCol, (uint64_t)v);
-            appendVarint64(deltaCol, zigzag64(v - prev));
-            prev = v;
+            if (!parseCanonicalInt64(vals[k], parsed[k])) {
+                allCanonical = false;
+                break;
+            }
         }
-        out.emplace_back("varint", std::move(rawCol));
-        out.emplace_back("dvarint", std::move(deltaCol));
+        if (allCanonical) {
+            std::vector<uint8_t> rawCol, deltaCol;
+            rawCol.reserve(vals.size() * 2 + 16);
+            deltaCol.reserve(vals.size() * 2 + 16);
+            int64_t prev = 0;
+            for (size_t k = 0; k < vals.size(); ++k) {
+                const int64_t v = parsed[k];
+                appendVarint64(rawCol, (uint64_t)v);
+                appendVarint64(deltaCol, zigzag64(v - prev));
+                prev = v;
+            }
+            out.emplace_back("varint", std::move(rawCol));
+            out.emplace_back("dvarint", std::move(deltaCol));
+        }
     }
     if (derivedReady) {
         /* flags (one per value) followed by the exception values, line by line. */
@@ -2308,23 +2528,34 @@ private:
 
     static bool parseSignedValue(const uint8_t* p, uint32_t n, int64_t& out) {
         if (n == 0 || n > 20) return false;
-        uint64_t v = 0;
         uint32_t i = 0;
         bool neg = false;
         if (p[0] == '-') { neg = true; i = 1; if (n == 1) return false; }
+        if (p[i] < '0' || p[i] > '9') return false;
+        if (p[i] == '0' && n - i > 1) return false;
+        const uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+        uint64_t v = 0;
         for (; i < n; ++i) {
             if (p[i] < '0' || p[i] > '9') return false;
-            v = v * 10 + (uint64_t)(p[i] - '0');
+            const uint64_t d = (uint64_t)(p[i] - '0');
+            if (v > (limit - d) / 10) return false;
+            v = v * 10 + d;
         }
-        out = neg ? -(int64_t)v : (int64_t)v;
+        if (neg && v == 0) return false;   /* "-0" would decode as "0" */
+        out = neg ? ((v == (uint64_t)INT64_MAX + 1ull) ? INT64_MIN : -(int64_t)v)
+                  : (int64_t)v;
         return true;
     }
     static bool parseUnsignedValue(const uint8_t* p, uint32_t n, uint64_t& out) {
         if (n == 0 || n > 20) return false;
+        if (p[0] < '0' || p[0] > '9') return false;
+        if (p[0] == '0' && n > 1) return false;
         uint64_t v = 0;
         for (uint32_t i = 0; i < n; ++i) {
             if (p[i] < '0' || p[i] > '9') return false;
-            v = v * 10 + (uint64_t)(p[i] - '0');
+            const uint64_t d = (uint64_t)(p[i] - '0');
+            if (v > (UINT64_MAX - d) / 10) return false;
+            v = v * 10 + d;
         }
         out = v;
         return true;

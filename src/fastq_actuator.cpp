@@ -239,8 +239,7 @@ int32_t FastqCodecActuator::preAnalysisIdFirstLine(uint8_t* pBuffer, uint32_t bu
         char ch = pBuffer[i];
         if (idSplitDefault.find(ch) != std::string::npos) {
             idSplitSymbols.push_back(ch);
-            /* Positions travel as bytes in the split layouts, so keep to what a byte holds. */
-            idSplitPos.push_back(static_cast<uint8_t>(i));
+            idSplitPos.push_back(i);
         }
     }
 
@@ -288,7 +287,7 @@ int32_t FastqCodecActuator::preAnalysisId(uint8_t* pBuffer, uint32_t bufferLen) 
         if (curLen > idSplitMaxLen[idx]) {
             idSplitMaxLen[idx] = curLen;
         }
-        idPositions.push_back(static_cast<uint8_t>(pos));   /* same byte-wide bound as above */
+        idPositions.push_back(pos);
         idPosLength++;
         lastPos = pos + 1;
         lastFindPos = pos;
@@ -364,8 +363,14 @@ int32_t FastqCodecActuator::preAnalysis() {
         LOG_ERROR("line number is zero");
         return -1;
     }
+    /* A FASTQ block is a whole number of 4-line records; a truncated record falls back binary. */
+    if ((lineNum & 0x3) != 0) {
+        LOG_ERROR("FASTQ block has incomplete record lines: %llu", (unsigned long long)lineNum);
+        return -1;
+    }
 
     uint64_t startPos = 0;
+    uint32_t lastSeqLen = 0;
     std::pair<uint8_t, uint32_t> qualityFrequnce[256];
     for (int i = 0; i < 256; ++i) {
         qualityFrequnce[i].first = i;
@@ -394,6 +399,7 @@ int32_t FastqCodecActuator::preAnalysis() {
             if (preAnalysisBase(inBlockPtr->getBuffer() + startPos, lineLength) != 0) {
                 return -1;
             }
+            lastSeqLen = (uint32_t)(endPos - startPos);
             break;
         }
         case 2: { // Comment line
@@ -403,8 +409,20 @@ int32_t FastqCodecActuator::preAnalysis() {
             break;
         }
         case 3: { // Quality line
+            if ((uint32_t)(endPos - startPos) != lastSeqLen) {
+                LOG_ERROR("FASTQ SEQ/QUAL length mismatch: seq=%u qual=%llu",
+                          lastSeqLen, (unsigned long long)(endPos - startPos));
+                return -1;
+            }
+            uint8_t invalid = 0;
             for (uint32_t idx = startPos; idx < endPos; ++idx) {
-                qualityFrequnce[*(inBlockPtr->getBuffer() + idx)].second++;
+                const uint8_t b = *(inBlockPtr->getBuffer() + idx);
+                invalid |= (uint8_t)((uint8_t)(b - (uint8_t)'!') > (uint8_t)('~' - '!'));
+                qualityFrequnce[b].second++;
+            }
+            if (invalid) {
+                LOG_ERROR("FASTQ quality line has an invalid QUAL byte");
+                return -1;
             }
             break;
         }
@@ -886,8 +904,8 @@ int32_t FastqCodecActuator::compressId() {
         }
     }
 
-    // ID check invalid, compress as whole block
-    if (idPosLength == UINT32_MAX) {
+    // ID check invalid (or no separators at all): compress as whole block
+    if (idSplitSymbols.empty() || idPosLength == 0 || idPosLength == UINT32_MAX) {
         return compressIdInAll();
     }else {
         // ID check valid, compress in split blocks

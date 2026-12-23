@@ -135,12 +135,16 @@ int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
             snEnd = sqLine.length();
         }
         chrName = sqLine.substr(snPos, snEnd - snPos);
+        if (chrName.empty()) {
+            LOG_ERROR("Invalid empty SN field in @SQ line: %s", sqLine.c_str());
+            return -1;
+        }
     } else {
         LOG_ERROR("Cannot find SN field in @SQ line: %s", sqLine.c_str());
         return -1;
     }
     
-    // Parse LN field (chromosome length)
+    // Parse LN field (chromosome length): positive decimal only, bounded to uint32.
     size_t lnPos = sqLine.find("LN:");
     if (lnPos != std::string::npos) {
         lnPos += 3;
@@ -148,13 +152,28 @@ int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
         if (lnEnd == std::string::npos) {
             lnEnd = sqLine.length();
         }
-        std::string lengthStr = sqLine.substr(lnPos, lnEnd - lnPos);
-        try {
-            chrLength = std::stoul(lengthStr);
-        } catch (const std::exception& e) {
+        while (lnEnd > lnPos &&
+               (sqLine[lnEnd - 1] == '\r' || sqLine[lnEnd - 1] == '\n')) {
+            --lnEnd;
+        }
+        if (lnEnd <= lnPos) {
             LOG_ERROR("Invalid chromosome length in @SQ line: %s", sqLine.c_str());
             return -1;
         }
+        uint64_t parsed = 0;
+        for (size_t i = lnPos; i < lnEnd; ++i) {
+            const uint8_t ch = (uint8_t)sqLine[i];
+            if ((uint8_t)(ch - (uint8_t)'0') > 9 || parsed > (UINT32_MAX - (uint64_t)(ch - '0')) / 10) {
+                LOG_ERROR("Invalid chromosome length in @SQ line: %s", sqLine.c_str());
+                return -1;
+            }
+            parsed = parsed * 10 + (uint64_t)(ch - '0');
+        }
+        if (parsed == 0) {
+            LOG_ERROR("Invalid chromosome length in @SQ line: %s", sqLine.c_str());
+            return -1;
+        }
+        chrLength = (uint32_t)parsed;
     } else {
         LOG_ERROR("Cannot find LN field in @SQ line: %s", sqLine.c_str());
         return -1;

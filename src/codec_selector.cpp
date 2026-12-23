@@ -769,6 +769,11 @@ std::vector<uint8_t> CodecSelector::trainQualPriorModel(const QualPriorAccum& ac
     if (trained == 0) {
         return {};
     }
+    for (size_t b = 0; b < acc.freqByByte.size() && b < 256; ++b) {
+        if (acc.freqByByte[b] > 0 && (b < (size_t)'!' || b > (size_t)'~')) {
+            return {};
+        }
+    }
 
     try {
         std::vector<uint8_t> scratch((size_t)trained * 2 + (1u << 16), 0);
@@ -1748,22 +1753,43 @@ static bool selectQnameLayoutFromColumn(const uint8_t* buffer, const std::vector
     layoutTrials.reserve(3);
     layoutTrials.push_back([&]() {
         const auto t0 = std::chrono::steady_clock::now();
-        lenAffix = encodeQnameSplit(in, analysis, &scratchAffix, &sinkAffix, QNAME_TRIAL_LINES,
-                                    metaAffix, srcAffix);
+        try {
+            lenAffix = encodeQnameSplit(in, analysis, &scratchAffix, &sinkAffix, QNAME_TRIAL_LINES,
+                                        metaAffix, srcAffix);
+        } catch (const std::exception& e) {
+            LOG_WARNING("QNAME affix trial failed: %s", e.what());
+            lenAffix = -1;
+        } catch (...) {
+            lenAffix = -1;
+        }
         affixUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - t0).count();
     });
     layoutTrials.push_back([&]() {
         const auto t0 = std::chrono::steady_clock::now();
-        lenQname = encodeQnameByQname(in, &scratchQname, &sinkQname, QNAME_TRIAL_LINES,
-                                      metaQname, srcQname);
+        try {
+            lenQname = encodeQnameByQname(in, &scratchQname, &sinkQname, QNAME_TRIAL_LINES,
+                                          metaQname, srcQname);
+        } catch (const std::exception& e) {
+            LOG_WARNING("QNAME coder trial failed: %s", e.what());
+            lenQname = -1;
+        } catch (...) {
+            lenQname = -1;
+        }
         qnameUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - t0).count();
     });
     layoutTrials.push_back([&]() {
         const auto t0 = std::chrono::steady_clock::now();
-        lenDedup = encodeQnameDedup(in, analysis, &scratchDedup, &sinkDedup,
-                                    QNAME_TRIAL_LINES, metaDedup, srcDedup);
+        try {
+            lenDedup = encodeQnameDedup(in, analysis, &scratchDedup, &sinkDedup,
+                                        QNAME_TRIAL_LINES, metaDedup, srcDedup);
+        } catch (const std::exception& e) {
+            LOG_WARNING("QNAME dedup trial failed: %s", e.what());
+            lenDedup = -1;
+        } catch (...) {
+            lenDedup = -1;
+        }
         dedupUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - t0).count();
     });
@@ -1921,15 +1947,21 @@ bool CodecSelector::confirmQnameLayout(RoughIOBlock* block, PreprocessInfo& info
     uint32_t srcAffix = 0;
     uint32_t srcQname = 0;
     uint32_t srcDedup = 0;
-    const int32_t lenAffix =
-        encodeQnameSplit(in, analysis, &scratch, &sink, limit, metaAffix, srcAffix);
-    scratch.setDataLen(0);
-    const int32_t lenQname =
-        encodeQnameByQname(in, &scratch, &sink, limit, metaQname, srcQname);
-    scratch.setDataLen(0);
-    const int32_t lenDedup =
-        encodeQnameDedup(in, analysis, &scratch, &sink, limit, metaDedup, srcDedup);
-    scratch.setDataLen(0);
+    int32_t lenAffix = -1;
+    int32_t lenQname = -1;
+    int32_t lenDedup = -1;
+    try {
+        lenAffix = encodeQnameSplit(in, analysis, &scratch, &sink, limit, metaAffix, srcAffix);
+        scratch.setDataLen(0);
+        lenQname = encodeQnameByQname(in, &scratch, &sink, limit, metaQname, srcQname);
+        scratch.setDataLen(0);
+        lenDedup = encodeQnameDedup(in, analysis, &scratch, &sink, limit, metaDedup, srcDedup);
+        scratch.setDataLen(0);
+    } catch (const std::exception& e) {
+        LOG_WARNING("QNAME confirmation trial failed: %s", e.what());
+    } catch (...) {
+        /* A malformed block will be rejected by pre-analysis and stored as binary. */
+    }
     if (lenAffix < 0 || lenQname < 0 || lenDedup < 0) {
         /* One layout cannot address this block; keep the current verdict. */
         info.qnameConfirmed = true;

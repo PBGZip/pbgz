@@ -241,9 +241,33 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
         }
     }
 
+    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    if (bamActuator != nullptr && inBlockPtr != nullptr && outBlockPtr != nullptr) {
+        /* BAM pre-analysis: parse the block's raw record stream once here (the same
+           pass compress() would run). Malformed records fall back to whole-block
+           raw-binary compression instead of failing the file or entering the
+           structured column coders. */
+        BamCodecActuator* bamCodec = bamActuator->getCodecActuator();
+        if (bamCodec == nullptr || bamCodec->prepareColumns() != 0) {
+            LOG_INFO("BAM preAnalysis failed on block %ld; fallback whole block to raw-binary compression.",
+                     (long)inBlockPtr->getBlockId());
+            MemoryUtil::safeDeleteClass(bamActuator);
+            inBlockPtr->setBlockType(BINARY);
+            BamRawBinaryCompressActuator* binaryActuator =
+                MemoryUtil::safeNewClass<BamRawBinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+            if (binaryActuator == nullptr) {
+                return nullptr;
+            }
+            if (binaryActuator->initial() != 0) {
+                MemoryUtil::safeDeleteClass(binaryActuator);
+                return nullptr;
+            }
+            return binaryActuator;
+        }
+    }
+
     /* File-level BAM fallback decision: once binary won the warm-up, skip the
        structured column encode entirely (and vice versa). */
-    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1) {
         uint32_t scanRecords = 0, scanMissing = 0;
@@ -406,7 +430,18 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
             }
         }
     }
-    int32_t ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
+    int32_t ret = 0;
+    try {
+        ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
+    } catch (const std::exception& e) {
+        LOG_ERROR("Coder exception on block(%ld): %s",
+                  (inBlockPtr != nullptr) ? (long)inBlockPtr->getBlockId() : -1L, e.what());
+        ret = -1;
+    } catch (...) {
+        LOG_ERROR("Unknown coder exception on block(%ld)",
+                  (inBlockPtr != nullptr) ? (long)inBlockPtr->getBlockId() : -1L);
+        ret = -1;
+    }
     if (warmupBinaryStarted) {
         warmupBinaryThread.join();
         warmupBinaryStarted = false;
@@ -414,6 +449,70 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
     if (overlapBinaryStarted) {
         overlapBinaryThread.join();
         overlapBinaryStarted = false;
+    }
+    /* A SAM/FASTQ block that failed only after pre-analysis (or hit an I/O error
+       during encoding) is emitted whole as a generic binary block instead of
+       failing the file. Pre-analysis rejects the malformed cases it can detect,
+       so valid blocks never take this path. */
+    const bool textFailed =
+        (ret != 0) || (actuator != nullptr && !actuator->ioError().ok());
+    if (textFailed && actuator != nullptr && inBlockPtr != nullptr && outBlockPtr != nullptr &&
+        inBlockPtr->getBamColumns() == nullptr &&
+        (BlockUtil::isSAMBlock(inputBlockTypeBeforeWarmup) ||
+         BlockUtil::isFastqBlock(inputBlockTypeBeforeWarmup))) {
+        const int64_t blockId = inBlockPtr->getBlockId();
+        const size_t inLen = (size_t)inBlockPtr->getDataLen();
+        const size_t scratchCap =
+            std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+        outBlockPtr->reset();
+        outBlockPtr->setBlockId(blockId);
+        if (outBlockPtr->ensureCapacity(scratchCap) == 0) {
+            inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+            BinaryCompressActuator binary(inBlockPtr, outBlockPtr, this);
+            if (binary.initial() == 0 && binary.process() == 0 && binary.ioError().ok()) {
+                if (auto* samTextActuator = dynamic_cast<SamCompressActuator*>(actuator)) {
+                    if (samTextActuator->getCodecActuator() != nullptr) {
+                        samTextActuator->getCodecActuator()->clearIoError();
+                    }
+                } else if (auto* fastqActuator = dynamic_cast<FastqCompressActuator*>(actuator)) {
+                    if (fastqActuator->getCodecActuator() != nullptr) {
+                        fastqActuator->getCodecActuator()->clearIoError();
+                    }
+                }
+                LOG_INFO("Block %ld compression failed; fallback whole block to binary compression.",
+                         (long)blockId);
+                return 0;
+            }
+        }
+        LOG_ERROR("Block %ld binary fallback failed after text compression failure.",
+                  (long)blockId);
+    }
+    /* Structured BAM failure after pre-analysis (e.g. a later coder error) also
+       falls back to the BAM raw-record binary codec for this whole block. */
+    if (textFailed && actuator != nullptr && inBlockPtr != nullptr && outBlockPtr != nullptr &&
+        inBlockPtr->getBamColumns() != nullptr) {
+        const int64_t blockId = inBlockPtr->getBlockId();
+        const size_t inLen = (size_t)inBlockPtr->getDataLen();
+        const size_t scratchCap =
+            std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+        outBlockPtr->reset();
+        outBlockPtr->setBlockId(blockId);
+        if (outBlockPtr->ensureCapacity(scratchCap) == 0) {
+            inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+            BamRawBinaryCompressActuator binary(inBlockPtr, outBlockPtr, this);
+            if (binary.initial() == 0 && binary.process() == 0 && binary.ioError().ok()) {
+                if (auto* bamTextActuator = dynamic_cast<BamCompressActuator*>(actuator)) {
+                    if (bamTextActuator->getCodecActuator() != nullptr) {
+                        bamTextActuator->getCodecActuator()->clearIoError();
+                    }
+                }
+                LOG_INFO("Block %ld BAM compression failed; fallback whole block to raw binary compression.",
+                         (long)blockId);
+                return 0;
+            }
+        }
+        LOG_ERROR("Block %ld BAM raw binary fallback failed after structured compression failure.",
+                  (long)blockId);
     }
     if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
         return ret;
@@ -1019,6 +1118,14 @@ void CompressEngine::readLoopPostProc() {
 void CompressEngine::workStartBarrier() {
     std::unique_lock<std::mutex> lk(priorMutex);
     priorCv.wait(lk, [this] { return priorSettled; });
+}
+
+void CompressEngine::abortWorkStart() {
+    {
+        std::lock_guard<std::mutex> lk(priorMutex);
+        priorSettled = true;
+    }
+    priorCv.notify_all();
 }
 
 void CompressEngine::emitQualPrior() {

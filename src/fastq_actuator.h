@@ -167,7 +167,7 @@ private:
 private:
     std::vector<uint8_t> idSplitSymbols;
     uint32_t idPosLength;
-    std::vector<uint16_t> idPositions; // Position of each separator in ID field of each record, starting from 0
+    std::vector<uint32_t> idPositions; // Position of each separator in ID field of each record, starting from 0
     std::vector<uint32_t> idSplitMinLen; // Minimum length of each separator
     std::vector<uint32_t> idSplitMaxLen; // Maximum length of each separator
     const std::string idSplitDefault = "/:= _.,-#\r\t\n";

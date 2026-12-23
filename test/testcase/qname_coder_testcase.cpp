@@ -144,3 +144,26 @@ TEST_F(QNameCoderTest, ManyUniqueNames)
     }
     EXPECT_TRUE(roundtrip(lines));
 }
+
+/* A line of MAX_POS bytes would index model_len[256] on the next line; reject it cleanly. */
+TEST_F(QNameCoderTest, RejectsOversizedQNameLine)
+{
+    {
+        coder_io io(compressed_data, BUFFER_SIZE);
+        coder_qname enc(&io);
+        const std::string line(256, 'A');
+        EXPECT_THROW(enc.encode_line((const uint8_t*)line.data(), (uint32_t)line.size()),
+                     coder_exception);
+    }
+
+}
+
+/* The maximum valid line (254 QNAME chars + trailing tab) still round-trips. */
+TEST_F(QNameCoderTest, AllowsMaxLengthQNameLine)
+{
+    std::vector<std::string> lines = {
+        std::string(254, 'A') + "\t",
+        std::string(100, 'B') + "\t",
+    };
+    EXPECT_TRUE(roundtrip(lines));
+}

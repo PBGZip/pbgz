@@ -2448,3 +2448,43 @@ TEST_F(SamActuatorTest, testDecompressWithRefGenePosOverlapSemantics) {
 
     std::remove("overlap_test.sam");
 }
+
+/* Malformed SAM records rejected by pre-analysis, so the engine can store the whole
+   block with the generic binary codec before any column coder sees it. */
+TEST_F(SamActuatorTest, testPreAnalysisRejectsMalformedRecords) {
+    PbgzParameter para;
+    CompressEngine engine(para);
+    auto expectReject = [&](const std::string& content) {
+        const std::string name = "preanalysis_reject.sam";
+        {
+            std::ofstream out(name, std::ios::binary);
+            ASSERT_TRUE(out.is_open());
+            out.write(content.data(), (std::streamsize)content.size());
+        }
+        loadSamData(name);
+        SamCodecActuator actuator(pInBlock, pOutBlock, &engine);
+        EXPECT_EQ(actuator.preAnalysis(), -1);
+        std::remove(name.c_str());
+    };
+
+    const std::string header = "@HD\tVN:1.6\n";
+    const std::string tail = "\t*\t*\t0\t0\tACGT\tIIII\n";
+
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tIII\n"); /* SEQ/QUAL mismatch */
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tII" + std::string(1, '\x01') + "I\n"); /* below '!' */
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tII" + std::string(1, (char)0x80) + "I\n"); /* above '~' */
+    expectReject(header + std::string(255, 'A') + tail); /* QNAME > 254 */
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\tx\tACGT\tIIII\n"); /* non-numeric TLEN */
+    expectReject(header + "r1\t77\t*\t0\tx\t*\t*\t0\t0\tACGT\tIIII\n"); /* non-numeric MAPQ */
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\t0\t\t\t\t\t0@HD\tVN:1.6\n"); /* empty mandatory fields */
+    expectReject(header + "r" + std::string(1, (char)0x80) + "1" + tail); /* invalid QNAME byte */
+    expectReject(header + "r\x01" + tail); /* control byte in QNAME */
+    expectReject(header + "r1\t65536\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n"); /* FLAG > 65535 */
+    expectReject(header + "r1\t0\t*\t2147483648\t0\t*\t*\t0\t0\tACGT\tIIII\n"); /* POS > INT32_MAX */
+    expectReject(header + "r1\t0\t*\t0\t256\t*\t*\t0\t0\tACGT\tIIII\n"); /* MAPQ > 255 */
+    expectReject(header + "r1\t0\t*\t0\t0\t4Z\t*\t0\t0\tACGT\tIIII\n"); /* invalid CIGAR op */
+    expectReject(header + "r1\t0\t*\t0\t0\t0M\t*\t0\t0\tACGT\tIIII\n"); /* zero CIGAR length */
+    expectReject(header + "r1\t0\t*\t0\t0\t4M\t*\t0\t2147483648\tACGT\tIIII\n"); /* TLEN > INT32_MAX */
+    expectReject(std::string("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:-5\n") +
+                 "r1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"); /* negative @SQ LN */
+}
