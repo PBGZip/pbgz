@@ -17,6 +17,27 @@
 #include "sam_info.h"
 #include "io_wrapper.h"
 
+static std::string updateSortHeaderLine(const std::string& line)
+{
+    if (line.rfind("@HD", 0) != 0) {
+        return line;
+    }
+    std::string out = line;
+    const size_t soPos = out.find("\tSO:");
+    if (soPos != std::string::npos) {
+        size_t valStart = soPos + 4;
+        size_t valEnd = out.find('\t', valStart);
+        if (valEnd == std::string::npos) {
+            out.replace(valStart, std::string::npos, "coordinate");
+        } else {
+            out.replace(valStart, valEnd - valStart, "coordinate");
+        }
+    } else {
+        out += "\tSO:coordinate";
+    }
+    return out;
+}
+
 SAMSortActuator::~SAMSortActuator() {
 
 }
@@ -69,12 +90,15 @@ int32_t SAMSortActuator::initial() {
                         }
                     } else if (tabCount == 3) {  ///
                         SamSortItem samItem;
-                        if ((flag & 0x04) == 0 && chrStart != -1) {
-                            int64_t mapPos = std::stoull(line.substr(lastTabPosInlie + 1, i - lastTabPosInlie - 1));
-                            samItem.referencePos = ((chrStart + mapPos) << 16 ) + (flag & ~0x800);
+                        const int64_t mapPos =
+                            std::stoull(line.substr(lastTabPosInlie + 1, i - lastTabPosInlie - 1));
+                        const int64_t rev = (flag & 0x10u) ? 1 : 0;
+                        if (chrStart != -1 && mapPos > 0) {
+                            samItem.referencePos = ((chrStart + mapPos) << 1) | rev;
                             samItem.lineId = idx;
                             mappedSamItem.push_back(samItem);
                         } else {
+                            samItem.referencePos = ((int64_t)1 << 60) | rev;
                             samItem.lineId = idx;
                             unmappedSamItem.push_back(samItem);
                         }
@@ -91,6 +115,7 @@ int32_t SAMSortActuator::initial() {
 
 int32_t SAMSortActuator::process() {
     std::stable_sort(mappedSamItem.begin(), mappedSamItem.end());
+    std::stable_sort(unmappedSamItem.begin(), unmappedSamItem.end());
 
     std::vector<size_t>& npos =  inBlockPtr->getNpos();
     // Write the header separately to the file first
@@ -105,7 +130,13 @@ int32_t SAMSortActuator::process() {
         for (uint32_t lineId = 0; lineId < headLineNum; ++lineId) {
             uint32_t begin = (lineId == 0) ? 0 : npos[lineId - 1] + 1;
             uint32_t lineLength = npos[lineId] - begin + 1;
-            headFileWrite.writeIO(inBlockPtr->getBuffer() + begin,  lineLength);
+            std::string raw((const char*)inBlockPtr->getBuffer() + begin, lineLength);
+            if (!raw.empty() && raw.back() == '\n') {
+                raw.pop_back();
+            }
+            std::string updated = updateSortHeaderLine(raw);
+            updated.push_back('\n');
+            headFileWrite.writeIO(updated.data(), updated.size());
         }
         headFileWrite.closeIO();
     }
@@ -130,7 +161,7 @@ int32_t SAMSortActuator::process() {
         uint32_t lineId = item->lineId;
         uint32_t begin = (lineId == 0) ? 0 : npos[lineId - 1] + 1;
         uint32_t lineLength = npos[lineId] - begin + 1;
-        std::string writeBuff = "-1:";
+        std::string writeBuff = std::to_string(item->referencePos) + ":";
         fileWrite.writeIO(writeBuff.c_str(), writeBuff.length());
         fileWrite.writeIO(inBlockPtr->getBuffer() + begin,  lineLength);
     }

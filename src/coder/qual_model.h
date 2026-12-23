@@ -162,7 +162,6 @@ struct QUAL_MODEL_ENGINE
 public:
     QUAL_MODEL_ENGINE(const SYMFREQ &sf, const int64_t model_cnt)
     {
-        int64_t i;
         sym_freq_initial.assign(sf.begin(), sf.end());
         ctx_cnt = model_cnt;
         pooledF = nullptr;
