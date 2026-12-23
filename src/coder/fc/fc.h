@@ -1,3 +1,14 @@
+/*
+ * fc.h - Frequency compression codec interface
+ * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
+ */
+
 #ifndef _FC_H_
 #define _FC_H_
 

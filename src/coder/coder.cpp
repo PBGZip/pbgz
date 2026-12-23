@@ -2,33 +2,45 @@
  * coder.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include "coder.h"
-#include "coder_fc.h"
+/* fcinit()/FC_OK come through here via fc/pp.h; pinned instead of removed. */
+#include "fc.h"
+#include "fc_header.h"  
 
-coder_exit_func exit_proc = nullptr;
-coder_alloc_func alloc_proc = nullptr;
-coder_realloc_func realloc_proc = nullptr ;
+/* Default implementations for the four allocator/logger callbacks. */
+static uint8_t* defaultAllocProc(size_t size) {
+    return size > 0 ? static_cast<uint8_t*>(calloc(size, 1)) : nullptr;
+}
+
+static uint8_t* defaultReallocProc(size_t& size, uint8_t* ptr, size_t newSize) {
+    if (newSize <= size) {
+        return ptr;
+    }
+    uint8_t* newPtr = static_cast<uint8_t*>(realloc(ptr, newSize));
+    if (newPtr == nullptr) {
+        return ptr;
+    }
+    memset(newPtr + size, 0, newSize - size);
+    size = newSize;
+    return newPtr;
+}
+
+static void defaultFreeProc(void*& ptr) {
+    free(ptr);
+    ptr = nullptr;
+}
+
+coder_alloc_func alloc_proc = defaultAllocProc;
+coder_realloc_func realloc_proc = defaultReallocProc;
 coder_logger_func logger_proc = nullptr;
-coder_free_func free_proc = nullptr;
+coder_free_func free_proc = defaultFreeProc;
 
 namespace coder_ns {
     void register_alloc_proc(coder_alloc_func proc) {
@@ -37,11 +49,6 @@ namespace coder_ns {
 
     void register_realloc_proc(coder_realloc_func proc) {
         realloc_proc = proc;
-    }
-
-    void register_exit_proc(coder_exit_func proc) {
-        exit_proc = proc;
-        return;
     }
 
     void resister_logger_proc(coder_logger_func proc) {
@@ -64,7 +71,8 @@ void* safe_realloc_init(uint32_t& size, uint8_t* ptr, size_t new_size, char ch) 
     }
 
     if (new_size > size) {
-        uint8_t* temp_ptr = realloc_proc((size_t&)size, ptr, new_size);
+        size_t actualSize = size;
+        uint8_t* temp_ptr = realloc_proc(actualSize, ptr, new_size);
         if (temp_ptr == nullptr) {
             return ptr;
         }
@@ -94,7 +102,7 @@ void* safe_alloc_init(size_t size, char ch) {
     if (alloc_proc == nullptr) {
         return nullptr;
     }
-    
+
     void* temp_ptr =  alloc_proc(size);
     if (temp_ptr == nullptr) {
         return nullptr;
@@ -113,7 +121,7 @@ void safe_free(void** ptr) {
         return free_proc(*ptr);
     }
     return;
-} 
+}
 
 void coder_logger(coder_ns::coder_log_level level, const char* log_format, ...) {
     char log_message[2048];
@@ -130,39 +138,29 @@ void coder_logger(coder_ns::coder_log_level level, const char* log_format, ...) 
     return;
 }
 
-// The following functions will trigger process exit, not recommended for use within the coder library
+/* Errors are thrown as exceptions and caught at the engine's processing boundary. */
 void coder_exit(int16_t exit_code, const char* exit_msg_format, ...) {
     char exit_message[2048];
     va_list args;
     va_start(args, exit_msg_format);
     vsnprintf(exit_message, sizeof(exit_message), exit_msg_format, args);
     va_end(args);
-    
-    if (exit_proc != nullptr) {
-        return exit_proc(exit_code, exit_message);
-    }
 
-    fprintf(stderr, "%s\n", exit_message);
-    return exit(exit_code);
+    coder_logger(coder_ns::ERROR, "%s", exit_message);
+    throw coder_exception(exit_code, exit_message);
 }
 
 void check_exit(bool condition, int16_t exit_code, const char* exit_msg_format, ...) {
-    if (!condition) {
-        char exit_message[2048];
-        va_list args;
-        va_start(args, exit_msg_format);
-        vsnprintf(exit_message, sizeof(exit_message), exit_msg_format, args);
-        va_end(args);
-        
-        if (exit_proc != nullptr) {
-            return exit_proc(exit_code, exit_message);
-        }
-
-        fprintf(stderr, "%s\n", exit_message);
-        return exit(exit_code);
+    if (condition) {
+        return;
     }
 
-    return;
+    char exit_message[2048];
+    va_list args;
+    va_start(args, exit_msg_format);
+    vsnprintf(exit_message, sizeof(exit_message), exit_msg_format, args);
+    va_end(args);
+
+    coder_logger(coder_ns::ERROR, "%s", exit_message);
+    throw coder_exception(exit_code, exit_message);
 }
-
-

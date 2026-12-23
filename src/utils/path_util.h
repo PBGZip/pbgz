@@ -2,23 +2,11 @@
  * path_util.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
@@ -101,5 +89,21 @@ namespace PathUtil {
     /// @return File size
     int64_t getFileSize(const std::string& fileName);
 
+    /// @brief Check if file is a gzip file by reading magic bytes
+    /// @param fileName File name to check
+    /// @return bool true if file is gzip format, false otherwise
     bool isGzFile(const std::string& fileName);
+
+    /// @brief Uncompressed size a gzip file stands for, read from its trailer (ISIZE,
+    ///        length modulo 2^32). Returns 0 ("unknown") when the value cannot be trusted
+    ///        (ISIZE smaller than the compressed file, multi-member file, or not gzip).
+    ///
+    /// @param fileName Gzip file name
+    /// @return Uncompressed size in bytes, or 0 when unknown
+    int64_t getGzUncompressedSize(const std::string& fileName);
+
+    /// @brief Extract original filename from gzip file header
+    /// @param fileName Gzip file name
+    /// @return Original filename extracted from gz header or derived from gz filename
+    std::string getFileNameFromGz(const std::string& fileName);
 }

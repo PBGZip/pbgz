@@ -8,23 +8,23 @@ To foster an open and friendly environment, we as contributors and maintainers p
 
 Behaviors that contribute to creating a positive environment include:
 
-### ✅ Encouraged Behaviors
+### Encouraged Behaviors
 
-- 🤝 **Respect and Inclusivity**: Use welcoming and inclusive language
-- 🎯 **Respect Different Viewpoints and Experiences**: Accept different opinions and experiences
-- 🤝 **Gracefully Accept Criticism**: Focus on what is best for the community
-- 🎯 **Focus on What's Best for the Community**: Show empathy towards other community members
-- 🌟 **Be Kind to Other Community Members**: Treat other community members with kindness
+- **Respect and Inclusivity**: Use welcoming and inclusive language
+- **Respect Different Viewpoints and Experiences**: Accept different opinions and experiences
+- **Gracefully Accept Criticism**: Focus on what is best for the community
+- **Focus on What's Best for the Community**: Show empathy towards other community members
+- **Be Kind to Other Community Members**: Treat other community members with kindness
 
-### ❌ Unacceptable Behavior
+### Unacceptable Behavior
 
 Unacceptable behaviors include:
 
-- 🚫 **Sexualized Language or Images**: Use of sexualized language or images, and unwelcome sexual attention or sexual harassment
-- 🚫 **Malicious Comments**: Malicious comments, libelous/defamatory attacks, and personal or political attacks
-- 🚫 **Public or Private Harassment**: Public or private harassment
-- 🚫 **Publishing Private Information**: Publishing others' private information, such as physical or electronic addresses, without explicit permission
-- 🚫 **Other Inappropriate Behavior**: Other behaviors that may be considered inappropriate in a professional environment
+- **Sexualized Language or Images**: Use of sexualized language or images, and unwelcome sexual attention or sexual harassment
+- **Malicious Comments**: Malicious comments, libelous/defamatory attacks, and personal or political attacks
+- **Public or Private Harassment**: Public or private harassment
+- **Publishing Private Information**: Publishing others' private information, such as physical or electronic addresses, without explicit permission
+- **Other Inappropriate Behavior**: Other behaviors that may be considered inappropriate in a professional environment
 
 ## Our Responsibilities
 
@@ -36,10 +36,10 @@ Project maintainers have the right and responsibility to remove, edit, or reject
 
 This Code of Conduct applies to all project spaces, including but not limited to:
 
-- 📁 **Code Repositories**: GitHub repositories, Issues, Pull Requests
-- 💬 **Discussion Areas**: GitHub Discussions, Issue comments
-- 📧 **Private Communications**: Private communications related to the project
-- 🎤 **Public Events**: Project-related public events, presentations, conferences
+- **Code Repositories**: GitHub repositories, Issues, Pull Requests
+- **Discussion Areas**: GitHub Discussions, Issue comments
+- **Private Communications**: Private communications related to the project
+- **Public Events**: Project-related public events, presentations, conferences
 
 This Code of Conduct also applies when an individual represents the project or its community in public spaces. Examples of representing a project or community include using an official project email address, posting via an official social media account, or acting as an appointed representative at an online or offline event.
 
@@ -49,11 +49,11 @@ This Code of Conduct also applies when an individual represents the project or i
 
 If you experience or witness behavior that violates this Code of Conduct, please report it through the following channels:
 
-📧 **Contact Information**:
+**Contact Information**:
 - Email: wenjinyang2729@phytium.com.cn
 - GitHub: [Create a private Issue or contact maintainers]
 
-🔒 **Confidentiality**: All reports will be kept strictly confidential, and we will investigate while protecting the reporter's privacy.
+**Confidentiality**: All reports will be kept strictly confidential, and we will investigate while protecting the reporter's privacy.
 
 ### Handling Process
 
@@ -66,27 +66,27 @@ If you experience or witness behavior that violates this Code of Conduct, please
 
 For violations of the Code of Conduct, we may take the following measures:
 
-- ⚠️ **Formal Warning**: Private formal warning
-- 🚫 **Temporary Ban**: Temporary prohibition from participating in the project
-- 🔴 **Permanent Ban**: Permanent prohibition from participating in the project
-- 📢 **Public Apology**: Requirement for public apology (if applicable)
-- 🗑️ **Content Removal**: Removal of inappropriate content
+- **Formal Warning**: Private formal warning
+- **Temporary Ban**: Temporary prohibition from participating in the project
+- **Permanent Ban**: Permanent prohibition from participating in the project
+- **Public Apology**: Requirement for public apology (if applicable)
+- **Content Removal**: Removal of inappropriate content
 
 ## Guiding Principles
 
-### 🎯 Constructive Dialogue
+### Constructive Dialogue
 
 - Focus on technology and content, not individuals
 - Provide specific, actionable feedback
 - Assume good faith unless there is clear evidence
 
-### 🤝 Mutual Respect
+### Mutual Respect
 
 - Acknowledge and appreciate others' contributions
 - Respect different experiences and backgrounds
 - Patiently help new contributors
 
-### 📚 Continuous Learning
+### Continuous Learning
 
 - Acknowledge that we are all learning
 - Be open to new perspectives
@@ -94,7 +94,7 @@ For violations of the Code of Conduct, we may take the following measures:
 
 ## Specific Scenario Guidelines
 
-### 💻 Code Reviews
+### Code Reviews
 
 **Do**:
 - Provide specific, constructive feedback
@@ -106,7 +106,7 @@ For violations of the Code of Conduct, we may take the following measures:
 - Use derogatory language
 - Disregard others' efforts
 
-### 🐛 Bug Reports
+### Bug Reports
 
 **Do**:
 - Provide detailed reproduction steps
@@ -118,7 +118,7 @@ For violations of the Code of Conduct, we may take the following measures:
 - Ignore the reporter's efforts
 - Expect immediate fixes
 
-### 💡 Feature Requests
+### Feature Requests
 
 **Do**:
 - Clearly describe use cases
@@ -134,33 +134,33 @@ For violations of the Code of Conduct, we may take the following measures:
 
 We are committed to creating a diverse community that welcomes contributors from different backgrounds:
 
-### 🌍 Geographic and Language
+### Geographic and Language
 - Welcome contributors from around the world
 - Support multilingual communication (primarily Chinese and English)
 - Understand cultural differences
 
-### 👥 Skills and Experience
+### Skills and Experience
 - Welcome contributors with different skill levels
 - Encourage mentorship programs
 - Provide learning resources
 
-### ♿ Accessibility
+### Accessibility
 - Ensure the project is accessible to everyone
 - Consider special needs of different users
 - Use accessible documentation formats
 
 ## Community Health
 
-### 🏆 Active Participation
+### Active Participation
 
 We encourage community members to:
 
-- 🎯 **Participate Proactively**: Engage in discussions without waiting to be invited
-- 🤝 **Help Others**: Answer questions, help new contributors
-- 📢 **Share Experiences**: Share usage experiences and best practices
-- 🎉 **Celebrate Success**: Recognize and celebrate project milestones
+- **Participate Proactively**: Engage in discussions without waiting to be invited
+- **Help Others**: Answer questions, help new contributors
+- **Share Experiences**: Share usage experiences and best practices
+- **Celebrate Success**: Recognize and celebrate project milestones
 
-### 🛠️ Conflict Resolution
+### Conflict Resolution
 
 When disagreements arise:
 
@@ -171,19 +171,19 @@ When disagreements arise:
 
 ## Additional Resources
 
-### 📚 Recommended Reading
+### Recommended Reading
 
 - [GitHub Community Guidelines](https://docs.github.com/en/github/site-policy/github-community-guidelines)
 - [Contributor Covenant](https://www.contributor-covenant.org/)
 - [Open Source Community Code of Conduct Best Practices](https://opensource.guide/code-of-conduct/)
 
-### 🆘 Getting Help
+### Getting Help
 
 If you have questions about this Code of Conduct or need help:
 
-- 📧 Contact project maintainers
-- 💬 Discuss in GitHub Discussions
-- 🔍 Review related resources
+- Contact project maintainers
+- Discuss in GitHub Discussions
+- Review related resources
 
 ## License and Attribution
 
@@ -198,4 +198,4 @@ https://www.contributor-covenant.org/translations.
 
 ---
 
-Let's work together to create a friendly, inclusive, and efficient development environment for the PBGZ project! 🌟
+All participants are expected to help maintain a professional, inclusive, and collaborative development environment for the PBGZ project.

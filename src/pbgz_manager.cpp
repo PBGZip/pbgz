@@ -2,23 +2,11 @@
  * pbgz_manager.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 
@@ -26,6 +14,7 @@
 #include <cstring>
 
 #include "pbgz_manager.h"
+#include "coder/coder.h"   /* coder_ns helpers used below */
 #include "pbgz_errno.h"
 #include "utils/path_util.h"
 #include "block_wrapper.h"
@@ -51,6 +40,11 @@ void PbgzManager::exitProc(int errorCode, const char* errorMessage){
     }
 
     _Exit(errorCode);
+}
+
+void PbgzManager::addOutputFile(const std::string& fileName) {
+    /* Registered for deletion on abnormal exit (errorCode < 0). */
+    outfiles.push_back(std::make_pair(fileName, false));
 }
 
 void pbgzExitProc(int errorCode, const char* errorMessage) {
@@ -104,11 +98,13 @@ void PbgzManager::updateWriteDataLen(RoughIOBlock* blockPtr) {
 }   
 
 void PbgzManager::updateDataInfo() {
-    fprintf(stderr, "\033[37m%-s ---[%ld/%ld]---\r", "from/to", totalReadLen, totalWriteLen);
+    /* Refresh the progress bar in place: clear the line, then write with a trailing \r. */
+    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\r", totalReadLen.load(), totalWriteLen);
 }
 
 void PbgzManager::printFileType(BlockType blockType) {
-    fprintf(stderr, "File type: %s\n", BlockUtil::getBlockTypeName(blockType).c_str());
+    /* Return to line start and clear before printing, to avoid overwriting the progress bar. */
+    fprintf(stderr, "\r\033[KFile type: %s\n", BlockUtil::getBlockTypeName(blockType).c_str());
 }
 
 void PbgzManager::printHeadInfo(PbgzParameter& para) {
@@ -117,10 +113,10 @@ void PbgzManager::printHeadInfo(PbgzParameter& para) {
 }
 
 void PbgzManager::printTailInfo(Timer costTime, bool isPrintRatio) {
-    fprintf(stderr, "\033[37m%-s ---[%ld/%ld]---\033[0m\n", "from/to", totalReadLen, totalWriteLen);
+    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\033[0m\n", totalReadLen.load(), totalWriteLen);
     if (isPrintRatio) {
         fprintf(stderr, "\nCompress finish, cost %um%us.\n", (costTime.elapsed() / 1000) / 60, (costTime.elapsed() / 1000) % 60);
-        fprintf(stderr, "Total size_dest size %lu bytes, compressed to %lu bytes, ratio %0.2f%%\n", totalReadLen, totalWriteLen, (totalWriteLen * 1.0) * 100 / totalReadLen);
+        fprintf(stderr, "Total size_dest size %lu bytes, compressed to %lu bytes, ratio %0.2f%%\n", totalReadLen.load(), totalWriteLen, (totalWriteLen * 1.0) * 100 / totalReadLen.load());
     } else {
         fprintf(stderr, "\nDecompress finish, cost %um%us.\n", (costTime.elapsed() / 1000) / 60, (costTime.elapsed() / 1000) % 60);
     }

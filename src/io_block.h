@@ -2,23 +2,11 @@
  * io_block.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
@@ -26,13 +14,26 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <vector>
-#include <algorithm>
-#include <string>
 #include <string.h>
+#include <memory>
+#include <string>
 
 #include "utils/memory_util.h"
+#include "bam_columns.h"
 
-const uint32_t BLOCK_SIZE = 268435456;
+/* One BAM reference-sequence entry (name + length) from the BAM header. */
+struct BamRef {
+    std::string name;
+    int32_t len;
+};
+
+const size_t BLOCK_SIZE = 268435456;
+
+/* Bytes read ahead to detect the file format. */
+const size_t BLOCK_TYPE_DETECT_SIZE = 1 << 20;
+
+/* Initial input block allocation size. */
+const size_t FIXED_INPUT_BLOCK_SIZE = 1 << 20;
 
 typedef enum
 {
@@ -47,6 +48,9 @@ typedef enum
     BAM = (1 << 4),                 // BAM format block (16)
     REFERENCE = (1 << 5),           // 
     REFERENCE_INDEX = 1 << 6,       //
+    SAM = 1 << 7, 
+    SAM_GZIP = (SAM | GZIP),        // SAM block with GZIP compression (129)
+    QUAL_PRIOR = 1 << 8,            // Pre-trained QUAL model snapshot (256)
     PBGZFILE = UINT32_MAX           // Special value for PBGZ file type (4294967295)
 } BlockType;
 
@@ -54,10 +58,10 @@ typedef enum
 class RoughIOBlock /* Rough block */
 {
 public:
-    RoughIOBlock(uint32_t len = BLOCK_SIZE) {
+    RoughIOBlock(size_t len = BLOCK_SIZE) {
         blockSize = len;
         bufferSize = blockSize * 2; // Extra space to handle cases where compressed data is larger than original
-        buffer =  MemoryUtil::safeAlloc<uint8_t>(bufferSize); //static_cast<uint8_t*>(calloc(bufferSize, sizeof(int8_t)));
+        buffer =  MemoryUtil::safeAlloc<uint8_t>(bufferSize);
         reset();
     }
 
@@ -72,13 +76,74 @@ public:
         npos.clear();
         dataLen = 0;
         metaLen = 0;
+        syncAux = false;
+        packageStart = 0;
+        packageIndex = -1;
+        md5Hex.clear();
+        md5Ready = false;
+        bamCols.reset();
+        bamPrebuilt = false;
+        rawBam = false;
+        bamRefs.reset();
+        qnameVerdictSnapshot = kVerdictUnset;
+        qualCoderSnapshot = kVerdictUnset;
+    }
+
+    /* Grow the buffer on demand; returns 0 on success, -1 on realloc failure. */
+    int32_t ensureCapacity(size_t neededSize) {
+        if (bufferSize >= neededSize) {
+            return 0;
+        }
+        size_t newSize = neededSize;
+        if (newSize < bufferSize * 2) {
+            newSize = bufferSize * 2;
+        }
+        if (newSize > ((size_t)2 << 30) || newSize > bufferSize * 16) {
+            LOG_WARNING("ensureCapacity: target %zu bytes (have %zu), abnormally large; "
+                        "block_size may be wrong or coder keeps overflowing", newSize, bufferSize);
+        }
+        uint8_t* newBuffer = static_cast<uint8_t*>(realloc(buffer, newSize));
+        if (newBuffer == nullptr) {
+            LOG_ERROR("ensureCapacity: realloc failed, need %zu, have %zu", neededSize, bufferSize);
+            return -1;
+        }
+        buffer = newBuffer;
+        bufferSize = newSize;
+        return 0;
+    }
+
+    /* Which pbgz package this block belongs to; also the identity of an auxiliary block. */
+    int64_t getPackageIndex() const {
+        return packageIndex;
+    }
+
+    void setPackageIndex(int64_t index) {
+        packageIndex = index;
+    }
+
+    /* Start position of this block's pbgz package in the file. */
+    int64_t getPackageStart() const {
+        return packageStart;
+    }
+
+    void setPackageStart(int64_t start) {
+        packageStart = start;
+    }
+
+    /* True for synchronously emitted auxiliary blocks; cleared by reset(). */
+    bool isSyncAux() const {
+        return syncAux;
+    }
+
+    void setSyncAux(bool flag) {
+        syncAux = flag;
     }
 
     uint8_t* getBuffer() const {
         return buffer;
     }
 
-    uint32_t getBufferSize() {
+    size_t getBufferSize() {
         return bufferSize;
     }
 
@@ -98,7 +163,7 @@ public:
         return dataLen;
     }
 
-    std::vector<uint32_t>& getNpos() {
+    std::vector<size_t>& getNpos() {
         return npos;
     }
 
@@ -110,11 +175,11 @@ public:
         return blockType;
     }
 
-    void setMaxLineLen(uint32_t len) {
+    void setMaxLineLen(size_t len) {
         maxLineLen = len;
     }   
 
-    uint32_t getMaxLineLen() const {
+    size_t getMaxLineLen() const {
         return maxLineLen;
     }
 
@@ -122,7 +187,7 @@ public:
         return buffer + dataLen + metaLen;
     } 
 
-    uint32_t getRemain() {
+    size_t getRemain() {
         return bufferSize - dataLen - metaLen;
     }
 
@@ -130,30 +195,100 @@ public:
         return buffer + dataLen;
     }
 
-    uint32_t getMetaLen(){   
+    size_t getMetaLen(){   
         return metaLen;
     }
 
-    void setMetaLen(uint32_t len){
+    void setMetaLen(size_t len){
         metaLen = len;
     }
 
-    uint32_t  getTotalDataLen() {
+    size_t  getTotalDataLen() {
         return dataLen + metaLen;
     }
 
-    uint32_t getBlockSize() {
+    size_t getBlockSize() const {
         return blockSize;
     }
-    
+
+    /* MD5 of the raw block text, computed by the reader thread. */
+    bool hasMd5() const {
+        return md5Ready;
+    }
+
+    std::string getMd5() const {
+        return md5Hex;
+    }
+
+    void setMd5(const std::string& value) {
+        md5Hex = value;
+        md5Ready = true;
+    }
+
+    /* Structured BAM columns carried alongside the raw record bytes. */
+    std::shared_ptr<BamColumns> getBamColumns() const {
+        return bamCols;
+    }
+
+    void setBamColumns(const std::shared_ptr<BamColumns>& c) {
+        bamCols = c;
+    }
+
+    /* True when the payload already is the BAM byte stream of its records. */
+    bool isBamPrebuilt() const {
+        return bamPrebuilt;
+    }
+
+    void setBamPrebuilt(bool value) {
+        bamPrebuilt = value;
+    }
+
+    /* Archive-mode BAM block: payload is raw records, worker renders to SAM text. */
+    bool isRawBam() const {
+        return rawBam;
+    }
+
+    void setRawBam(bool value) {
+        rawBam = value;
+    }
+
+    /* Shared read-only BAM reference-sequence table for worker-side rendering. */
+    std::shared_ptr<const std::vector<BamRef>> getBamRefs() const {
+        return bamRefs;
+    }
+
+    void setBamRefs(const std::shared_ptr<const std::vector<BamRef>>& refs) {
+        bamRefs = refs;
+    }
+
+    /* Per-block snapshot of the reader-confirmed QNAME/QUAL verdicts.  A later
+       block's confirmation must not retroactively change an earlier block's
+       encoding, so the reader captures the values at dispatch time. */
+    static constexpr int32_t kVerdictUnset = -2147483647 - 1;
+    void setQnameVerdictSnapshot(int32_t v) { qnameVerdictSnapshot = v; }
+    int32_t getQnameVerdictSnapshot() const { return qnameVerdictSnapshot; }
+    void setQualCoderSnapshot(int32_t v) { qualCoderSnapshot = v; }
+    int32_t getQualCoderSnapshot() const { return qualCoderSnapshot; }
+
 private:
     uint8_t *buffer;
-    uint32_t bufferSize;             /* Size of buffer */
+    size_t bufferSize;             /* Size of buffer */
     BlockType blockType;             /* Current block type */
-    uint32_t blockSize;              /* Block size */
-    std::vector<uint32_t> npos;      /* Positions of newline characters in buffer, starting from 0 */
+    size_t blockSize;              /* Block size */
+    std::vector<size_t> npos;      /* Positions of newline characters in buffer, starting from 0 */
     int64_t blockId;
+    bool syncAux = false;
+    int64_t packageStart = 0;
+    int64_t packageIndex = -1;
     int64_t dataLen;
-    uint32_t maxLineLen;
-    uint32_t metaLen;
+    size_t maxLineLen;
+    size_t metaLen;
+    std::string md5Hex;            /* Cached MD5 of the raw block, filled on the read side */
+    bool md5Ready = false;
+    std::shared_ptr<BamColumns> bamCols;
+    bool bamPrebuilt = false;      /* payload already is a BAM byte stream (see setBamPrebuilt) */
+    bool rawBam = false;           /* archive-mode block carries raw BAM records, worker renders to SAM text */
+    std::shared_ptr<const std::vector<BamRef>> bamRefs; /* BAM ref table for worker-side rendering */
+    int32_t qnameVerdictSnapshot = kVerdictUnset;
+    int32_t qualCoderSnapshot = kVerdictUnset;
 };

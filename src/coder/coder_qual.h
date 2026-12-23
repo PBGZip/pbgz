@@ -2,23 +2,11 @@
  * coder_qual.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #ifndef _CODER_QUAL_H_
@@ -57,6 +45,12 @@ public:
 
         Q_MASK = (q_ctx_len > 0) ? ((1 << (Q_LOG * q_ctx_len)) - 1) : 0;
         S_CTX = pow(AMAX, s_ctx_len);
+        /* Precomputed base-context step: (s * AMAX + base) % S_CTX.  S_CTX is a
+           runtime value, so the modulo would otherwise be a real division in the
+           per-quality-symbol hot loop.  s_ctx_len is 1 or 3 here (S_CTX 5 or 125). */
+        for (int v = 0; v < S_CTX * AMAX && v < (int)(sizeof(s_ctx_next)/sizeof(s_ctx_next[0])); ++v) {
+            s_ctx_next[v] = (uint32_t)(v % S_CTX);
+        }
 
         if (is_gen2) {
             SSE_CTX = 1 << 4;
@@ -71,6 +65,11 @@ public:
         this->io->m = coder_io::MUNSET;
         this->io->appen_magic("coder_qual");
 
+        /* Base context is a five-symbol alphabet (A,C,G,T + a bucket for anything
+           else); every byte must get a bucket so both sides agree. */
+        for (int i = 0; i < 256; ++i) {
+            L[i] = 4;
+        }
         L[static_cast<unsigned char>('A')] = L[static_cast<unsigned char>('a')] = 0;
         L[static_cast<unsigned char>('C')] = L[static_cast<unsigned char>('c')] = 1;
         L[static_cast<unsigned char>('G')] = L[static_cast<unsigned char>('g')] = 2;
@@ -86,37 +85,27 @@ public:
         if (model_qual)
             delete model_qual;
     }
-    
+
     uint32_t get_context_gen2(uint8_t s, uint8_t q, uint32_t &s_prev_ctx, uint32_t &q_prev_ctx, uint32_t sse_ctx)
     {
 
-        /* Get quantized value of q, quantization method
-        * QUANT_Q == 1: (q + 1) / 2 , this quantization parameter is used here
-        * QUANT_Q == 2: (q + 2) / 4
-        * QUANT_Q == 3: (q + 4) / 8
-        * QUANT_Q == 4: (q + 8) / 16
-        * */
+        /* Quantize q: (q + ROUND_UP(QUANT_Q)) >> QUANT_Q. */
         //q = (q + ROUND_UP(QUANT_Q)) >> QUANT_Q;
         q = Q_QUANT_GEN2[q];
 
         q_prev_ctx = ((q_prev_ctx << Q_LOG) + q) & Q_MASK;
-        s_prev_ctx = ((s_prev_ctx * AMAX) + L[s]) % S_CTX;
+        s_prev_ctx = s_ctx_next[s_prev_ctx * AMAX + L[s]];
         return (((s_prev_ctx << (q_ctx_len * Q_LOG)) + q_prev_ctx ) << 4) | (sse_ctx);
     }
 
     uint32_t get_context_gen3(uint8_t s, uint8_t q, uint32_t &s_prev_ctx, uint32_t &q_prev_ctx, uint32_t __attribute__ ((unused)) sse_ctx)
     {
-        /* Get quantized value of q, quantization method
-        * QUANT_Q == 1: (q + 1) / 2 , this quantization parameter is used here
-        * QUANT_Q == 2: (q + 2) / 4
-        * QUANT_Q == 3: (q + 4) / 8
-        * QUANT_Q == 4: (q + 8) / 16
-        * */
+        /* Quantize q: (q + ROUND_UP(QUANT_Q)) >> QUANT_Q. */
         q = (q + ROUND_UP(QUANT_Q)) >> QUANT_Q;
 
         q_prev_ctx = ((q_prev_ctx << Q_LOG) + q) & Q_MASK;
-        s_prev_ctx = ((s_prev_ctx * AMAX) + L[s]) % S_CTX;
-        return (s_prev_ctx << (q_ctx_len * Q_LOG)) + q_prev_ctx; 
+        s_prev_ctx = s_ctx_next[s_prev_ctx * AMAX + L[s]];
+        return (s_prev_ctx << (q_ctx_len * Q_LOG)) + q_prev_ctx;
     }
 
     void encode_qual_gen2(uint8_t *seq, uint8_t *qual, uint32_t len) {
@@ -126,7 +115,7 @@ public:
         uint32_t sse_ctx_cur = 0;
 
         if (io->m != coder_io::MENC) {
-            rc.output((char *)(this->io->data));
+            rc.output((char *)io->data, (char *)io->data + io->data_capacity);
             rc.StartEncode();
             io->m = coder_io::MENC;
         }
@@ -143,15 +132,13 @@ public:
             uint8_t q = (qual[i] - '!');
             model_qual->encodeSymbol(&rc, q, ctx);
 
-            // 1) sse ctx 1, initializing context at start has improvement, but used for all contexts
-            // sse_ctx_cur = ((i+1) < qual_len) ? (this->base_match_vec[cur_len][i+1]) : 0;
-
-            // 2) sse ctx 2, take average of all quality rows before current symbol to be compressed, then quantize, obvious improvement
+            /* SSE context: running average of the qualities so far.  A read is far
+               below 16M bases, so the sum fits in 32 bits; keep the 64-bit path only
+               for the (unreachable in practice) overflow case. */
             tot_qual += qual[i];
-            sse_ctx_cur = tot_qual / (i + 1);
-
-            // 3) Based on 2, shifting sse_ctr_cur << 4 can slightly improve by 0.1% (34.906%->34.798%)
-            // sse_ctx_cur = sse_ctx_cur & 0x3FFF; // quality : 33928344/97500000 . ratio : 34.798%
+            sse_ctx_cur = (tot_qual <= 0xFFFFFFFFull)
+                              ? (uint32_t)tot_qual / (i + 1)
+                              : (uint32_t)(tot_qual / (uint64_t)(i + 1));
 
             if (next_s < len)
                 ctx = get_context_gen2(seq[next_s], q, s_prev_ctx, q_prev_ctx, sse_ctx_cur);
@@ -179,16 +166,6 @@ public:
             uint8_t q = (qual[i] - '!');
             model_qual->encodeSymbol(&rc, q, ctx);
 
-            // 1) sse ctx 1, initializing context at start has improvement, but used for all contexts
-            // sse_ctx_cur = ((i+1) < qual_len) ? (this->base_match_vec[cur_len][i+1]) : 0;
-
-            // 2) sse ctx 2, take average of all quality rows before current symbol to be compressed, then quantize, obvious improvement
-            // tot_qual += qual[i];
-            // sse_ctx_cur = tot_qual / (i + 1);
-
-            // 3) Based on 2, shifting sse_ctr_cur << 4 can slightly improve by 0.1% (34.906%->34.798%)
-            // sse_ctx_cur = sse_ctx_cur & 0x3FFF; // quality : 33928344/97500000 . ratio : 34.798%
-
             if (next_s < len)
                 ctx = get_context_gen3(seq[next_s], q, s_prev_ctx, q_prev_ctx, sse_ctx_cur);
             else
@@ -207,7 +184,7 @@ public:
 
         if (io->m != coder_io::MDEC)
         {
-            rc.input((char *)(this->io->data));
+            rc.input((char *)io->data, (char *)io->data + io->data_capacity);
             rc.StartDecode();
             io->m = coder_io::MDEC;
         }
@@ -224,14 +201,11 @@ public:
 
             uint32_t sse_ctx_cur = 0;
 
-            // 1) sse ctx 1, initializing context at start has improvement, but used for all contexts
-            // sse_ctx_cur = ((i+1) < qual_len) ? (this->base_match_vec[cur_len][i+1]) : 0;
-
-            // 2) sse ctx 2, take average of all quality rows before current symbol to be compressed, then quantize, obvious improvement
+            /* SSE context: running average of the qualities so far. */
             tot_qual += q + '!';
-            sse_ctx_cur = tot_qual / (i + 1);
-
-            // sse_ctx_cur = sse_ctx_cur & 0x3FFF;
+            sse_ctx_cur = (tot_qual <= 0xFFFFFFFFull)
+                              ? (uint32_t)tot_qual / (i + 1)
+                              : (uint32_t)(tot_qual / (uint64_t)(i + 1));
 
             if (next_s < len)
                 ctx = get_context_gen2(seq[next_s], q, s_prev_ctx, q_prev_ctx, sse_ctx_cur);
@@ -243,6 +217,10 @@ public:
             // q2 = q1;
             // q1 = q;
 
+        }
+
+        if (rc.FinishDecode() < 0) {
+            io->set_err(coder_io::IO_READ_EMPTY);
         }
     }
 
@@ -266,15 +244,6 @@ public:
         for (i = 0; i < len; i++, next_s++) {
             uint8_t q = (uint8_t) (model_qual->decodeSymbol(&rc, ctx));
 
-            // 1) sse ctx 1, initializing context at start has improvement, but used for all contexts
-            // sse_ctx_cur = ((i+1) < qual_len) ? (this->base_match_vec[cur_len][i+1]) : 0;
-
-            // 2) sse ctx 2, take average of all quality rows before current symbol to be compressed, then quantize, obvious improvement
-            // tot_qual += q + '!';
-            // sse_ctx_cur = tot_qual / (i + 1);
-
-            // sse_ctx_cur = sse_ctx_cur & 0x3FFF;
-
             if (next_s < len)
                 ctx = get_context_gen3(seq[next_s], q, s_prev_ctx, q_prev_ctx, sse_ctx_cur);
             else
@@ -286,6 +255,10 @@ public:
             // q1 = q;
 
         }
+
+        if (rc.FinishDecode() < 0) {
+            io->set_err(coder_io::IO_READ_EMPTY);
+        }
     }
 
     /* Encode unprocessed data */
@@ -295,7 +268,9 @@ public:
             return;
         if (io->m == coder_io::MENC)
         {
-            rc.FinishEncode();
+            if (rc.FinishEncode() < 0) {
+                io->set_err(coder_io::IO_BUF_FULL);
+            }
             io->data_len += rc.size_out();
         }
         flushed = true;
@@ -313,12 +288,15 @@ private:
 private:
 
      /* sequence table lookups ACGTN->0..4 */
-    int32_t L[256];         
+    int32_t L[256];
+
+    /* (base context * AMAX + base) % S_CTX, for s_ctx_len <= 3 (S_CTX <= 125). */
+    uint32_t s_ctx_next[125 * AMAX];
 
     /*  generate Q_QUANT_GEN2 */
     // uint8_t Q_QUANT[128] = {0};
     // for (uint8_t i = 33; i < 128; i++) {
-        
+
     //     uint8_t qq = i - '!';
 
     //     int32_t high = qq >> 1;

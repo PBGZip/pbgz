@@ -1,274 +1,457 @@
-# PBGZ 
+# PBGZ
 
-- 可以理解为： **P**hytium & **B**IG 的研究人员一起发起的一个极具竞争力的高速.高压缩比大型 **G**enomic数据或大型通用数据的压缩(**Z**ip)工具。
-- 也可以理解为：支持PB级别的 **G**enomic数据或大型通用数据的压缩(**Z**ip)工具。
+[English](README.md) | [中文](README.zh-CN.md)
 
-# PBGZ 的优势
+- Can be understood as: A highly competitive, high-speed, high-compression-ratio compression (Zip) tool for large-scale Genomic data or large general-purpose data, jointly launched by researchers from Phytium and BIG.
+- Can also be understood as: A compression (Zip) tool supporting PB-level Genomic data or large general-purpose data.
 
-- 极致压缩率：最高可达 gzip 的8倍。
-- 极致加解压速度：最高可达 gzip 的13倍。
-- 先进算法：采用 Phytium ResearchLab 在2021 全球压缩竞赛中 平衡组第2名的 FC 高效压缩算法
-- 多平台支持：在Intel/AMD等x86_64 和 飞腾等ARMv8体系结构 CPU 上均可高效运行；支持 麒麟.Ubuntu等Linux 和 MAC OSX 操作系统。
-- 多种数据支持：针对基因数据专门优化，但同时支持任意二进制文件的压缩；
-- 完全自由开放：基于 MIT License 开源，允许任何人.任何组织使用.修改和分发。
+# Advantages of PBGZ
+
+- **Extreme compression ratio**: Up to 8 times that of gzip
+- **Extreme compression/decompression speed**: Up to 13 times that of gzip  
+- **Advanced algorithm**: Uses the FC high-efficiency compression algorithm from Phytium ResearchLab, which ranked 2nd in the balanced category of the 2021 Global Compression Championship
+- **Multi-platform support**: Efficiently runs on Intel/AMD x86_64 and Phytium ARMv8 architecture CPUs; supports Linux (Kylin, Ubuntu, etc.) and macOS operating systems
+- **Multiple data support**: Specifically optimized for FASTQ, SAM and BAM genomic data, and also supports compression of arbitrary binary files
+- **Completely free and open**: Source-available under the MIT + NO CLAUDE License (MITNC-1.0), granting MIT-style permissions to everyone except Anthropic, PBC and its affiliates
 
 ![alt text](images/gdcc2021.png)
 
 
-| 指标/特性              | 平台    | GZip (.gz)    | Enancio (.ora)                               | Ours                             |
-|----------------------|---------|---------------|-----------------------------------------------|---------------------------------|
-| **压缩率**            | NovaSeq | 17.01%        | 2.7%                                          | 2.4%                            |
-|                      | T7      | 35.51%        | ---                                           | 17.03%                          |
-| **压缩速度**           | NovaSeq| 19.54MB/s     | 240MB/s (白皮书)                               | **265.84MB/s**                   |
-|                       | T7     | 12.87MB/s     | ---                                           | **144MB/s**                     |
-| **发布包不需要字典数据** |        | Yes           | No, 发布包必须配600MB的字典                      | Yes (直接使用用户的fasta)           |
-| **支持多物种参考基因组** |        | ---           | No, 目前受发布包600MB字典数据影响，实际很难支持多种物种基因数据。 | Yes, 可以广泛支持所有物种  |
-| **支持的体系结构**      |        | x86_64，ARMv8  | x86_64                                        | x86_64，ARMv8                    |
-| **解压不需要参考基因组** |        | Yes           | No，必须依赖发布包的bin数据                       | Yes                              |
-| **支持MD5校验**        |        | No            | Yes                                           | Yes                              |
-| **支持多个压缩包直接合并**|       | Yes             | No                                           | Yes                             |
+| Metric/Feature                          | Platform  | GZip (.gz)    | Enancio (.ora)                               | Ours                             |
+|----------------------------------------|----------|---------------|-----------------------------------------------|---------------------------------|
+| **Compression Ratio**                 | NovaSeq   | 17.01%        | 2.7%                                          | 2.4%                            |
+|                                        | T7        | 35.51%        | ---                                           | 17.03%                          |
+| **Compression Speed**                 | NovaSeq   | 19.54MB/s     | 240MB/s (Whitepaper)                          | **265.84MB/s**                   |
+|                                        | T7        | 12.87MB/s     | ---                                           | **144MB/s**                     |
+| **Release package doesn't need dictionary data** |           | Yes           | No, release package must be paired with 600MB dictionary | Yes (directly uses user's fasta) |
+| **Supports multiple species reference genomes** |           | ---           | No, currently limited by 600MB dictionary data in release package, difficult to support multiple species genomic data | Yes, can widely support all species |
+| **Supported architectures**           |           | x86_64, ARMv8 | x86_64                                        | x86_64, ARMv8                    |
+| **Decompression doesn't need reference genome** |           | Yes           | No, must rely on release package's bin data   | Yes                              |
+| **Supports MD5 verification**         |           | No            | Yes                                           | Yes                              |
+| **Supports direct merging of multiple compressed packages** |         | Yes           | No                                            | Yes                             |
 
-## 安装说明
+## Supported Data and Subcommands
 
-### 系统要求
+- **Input data**: FASTQ (plain or `.gz`), SAM (plain or `.gz`), BAM (BGZF or `.bam.gz`), and arbitrary binary files. Reference genomes are FASTA or `.gz` FASTA files.
+- **Subcommands**:
+  - `compress` – compress a file into a PBGZ archive
+  - `decompress` – restore the original file (including decompression to gzip or BAM)
+  - `index` – create a `.pbgzi` alignment index for a SAM/BAM PBGZ archive
+  - `sort` – sort a SAM file
+  - `makeref` – build a reusable `.ni` reference index from a FASTA file
 
-- **操作系统**: Linux (Ubuntu, 麒麟等), macOS
-- **架构**: x86_64 (Intel/AMD), ARMv8 (飞腾等)
-- **编译器**: GCC 7.0+ 或 Clang 8.0+
-- **CMake**: 版本 3.10 或更高
-- **内存**: 建议 4GB 以上内存用于编译
+> **Index restrictions:** The `-i (index)` option of `compress` and the `-p (position)` option of `decompress` are only valid for SAM/BAM files/archives. The `index` command is only valid for SAM/BAM PBGZ archives. Using them with FASTQ or other non-SAM/BAM data returns a non-zero exit code and an error message without creating an output file.
 
-### 依赖库
+## Installation Instructions
 
-PBGZ 需要以下第三方库支持：
+### System Requirements
 
-- **Intel ISA-L**: 用于优化压缩算法
-- **libdeflate**: 高性能压缩库
-- **HTSlib**: 基因数据处理库
-- **JSONCPP**: JSON 处理库
-- **Zstd**: Zstandard 压缩库
-- **Bzip2**: bzip2 压缩库
-- **Zlib**: zlib 压缩库
+- **Operating System**: Linux (Ubuntu, Kylin, etc.), macOS
+- **Architecture**: x86_64 (Intel/AMD), ARMv8 (Phytium, etc.)
+- **Compiler**: GCC 7.0+ or Clang 8.0+
+- **CMake**: Version 3.10 or higher
+- **Memory**: Recommended 4GB+ memory for compilation
 
-### 快速安装
+### Dependency Libraries
 
-#### 1. 克隆仓库
+PBGZ uses the following third-party libraries. Full attribution, license terms and source locations are documented in [NOTICE.md](NOTICE.md).
+
+Built from the source archives under `3rd_party/`:
+
+- **Intel ISA-L** (2.32.1, BSD-3-Clause): ISA-L inflate support
+- **libdeflate** (1.26, MIT): high-performance DEFLATE compression/decompression
+- **HTSlib** (1.25, MIT/Expat; bundled `cram/` and `htscodecs` components use BSD-3-Clause/Public Domain): genomic data processing and BGZF support
+- **JsonCpp** (1.9.8, Public Domain / MIT): JSON parsing and generation
+- **Zstandard** (1.5.7, BSD-3-Clause OR GPLv2; this project uses the BSD-3-Clause option): Zstandard compression support
+- **bzip2** (1.0.8, bzip2 BSD-style license): bzip2 compression support
+- **zlib** (1.3.2, zlib license): zlib compression support
+
+Vendored in the source tree:
+
+- **FarmHash** and **CityHash** (MIT): hashing and checksum support
+- **libsais** (2.12.1, Apache-2.0 WITH LLVM Exceptions): suffix array and BWT construction
+- **libbsc-derived FC coder sources** (Apache-2.0): FC compression engine
+- **PPMd** (Public Domain): PPMd coding for packed references
+- **cfgpath** (Public Domain): configuration path helpers
+- **GoogleTest** (1.17.0, BSD-3-Clause, test-only): unit testing framework
+
+### Quick Installation
+
+#### 1. Clone Repository
 
 ```bash
 git clone https://github.com/PBGZip/pbgz.git
 cd pbgz
 ```
 
-#### 2. 构建第三方依赖库
+#### 2. Build Third-Party Dependencies
 
 ```bash
-# 首先构建所有第三方依赖库
+# First build all third-party dependencies
 cd 3rd_party
 ./build.all.gcc.sh
 cd ..
 ```
 
-#### 3. 编译主程序
+#### 3. Compile Main Program
 
 ```bash
-# 编译 Release 版本（推荐用于生产环境）
+# Compile Release version (recommended for production environment)
 ./build-release.sh
 
-# 或者编译 Debug 版本（用于开发调试）
+# Or compile Debug version (for development and debugging)
 ./build-debug.sh
+
+# Optional: build a release with debug symbols
+./build-release-profile.sh
 ```
 
-#### 4. 验证安装
+#### 4. Verify Installation
 
 ```bash
-# 检查依赖库
+# Check dependencies
 ./scripts/check_dependencies.sh
 
-# 运行测试
-./test/pbgz_test
+# Run tests (after a debug build; replace the build directory name as needed)
+./build-x86_64-gcc-debug/test/pbgz_test
 ```
 
-### 预编译版本
-
-如果您不想从源码编译，可以使用预编译版本：
+#### Optional: PGO Build (ARM64 Linux + GCC)
 
 ```bash
-# 下载预编译版本
+# Prepare training workloads and reference indexes
+./pgo_prepare.sh --out /path/to/pgo \
+    --pair reads.sam /path/to/ref.fa \
+    --pair reads.bam /path/to/ref.fa
+
+# Build with profile-guided optimization
+./build-release.sh --pgo --pgo-data=/path/to/pgo
+```
+
+### Precompiled Version
+
+If you don't want to compile from source, you can use a precompiled version:
+
+```bash
+# Download precompiled version
 wget https://github.com/PBGZip/pbgz/releases/latest/download/pbgz-linux-x86_64.tar.gz
 
-# 解压
+# Extract
 tar -xzf pbgz-linux-x86_64.tar.gz
 
-# 添加到 PATH
+# Add to PATH
 export PATH=$PWD/pbgz/bin:$PATH
 ```
 
-## 使用指南
+## Usage Guide
 
-### 基本用法
+### Basic Usage
 
-PBGZ 采用子命令设计，支持三种主要操作：压缩、解压和创建索引。
+PBGZ uses a subcommand design with five main operations: compression, decompression, index creation, SAM sorting, and reference index creation.
 
 ```bash
-# 查看帮助
-pbgz help                    # 显示通用帮助
-pbgz help compress           # 显示压缩命令帮助
-pbgz help decompress         # 显示解压命令帮助
+# View help
+pbgz help                    # Display general help
+pbgz help compress           # Display compression command help
+pbgz help decompress         # Display decompression command help
+pbgz help index              # Display index command help
+pbgz help sort               # Display sort command help
+pbgz help makeref            # Display makeref command help
 
-# 查看版本
+# View version
 pbgz version
 ```
 
-#### 压缩文件
+#### Compress Files
 
 ```bash
-# 基本压缩
+# Basic compression
 pbgz compress input.fastq -o output.pbgz
 
-# 使用参考基因组（推荐，可获得更好的压缩比）
+# Use reference genome (recommended for better compression ratio)
 pbgz compress input.fastq -o output.pbgz -r reference.fa
 
-# 指定输出目录
+# Reference-based SAM/BAM compression with creation of a .pbgzi index
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa -i
+pbgz compress input.bam -o input.bam.pbgz -r reference.fa -m fast
+
+# Reuse a reference index built by `pbgz makeref` (must still pass -r)
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
+
+# Specify output directory
 pbgz compress input.fastq -O /output/directory/
 
-# 指定线程数和压缩级别
+# Specify thread count and compression level
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
 
-#### 解压文件
+Compression modes: `-m archive` (default) keeps the highest compression ratio; `-m fast` uses the structured column path for BAM, which is quicker but slightly larger.
+
+#### Decompress Files
 
 ```bash
-# 基本解压
+# Basic decompression
 pbgz decompress input.pbgz
 
-# 指定输出文件名
+# Specify output filename
 pbgz decompress input.pbgz -o output.fastq
 
-# 解压为gzip格式
+# Decompress to gzip format
 pbgz decompress input.pbgz -z
 
-# 使用参考基因组（如果需要）
-pbgz decompress input.pbgz -r reference.fa
+# Decompress a SAM archive to BAM
+pbgz decompress input.sam.pbgz -b -o output.bam
+
+# Extract a SAM/BAM region (requires a .pbgzi index next to the archive)
+pbgz decompress input.sam.pbgz -p chr1:1000-2000 -o region.sam
+
+# Use reference genome (if needed)
+pbgz decompress input.pbgz -r reference.fa --ni reference.fa.ni
 ```
 
-### 命令行参数说明
+Region extraction with `-p` is only available for SAM/BAM archives and requires the `.pbgzi` index (created by `compress -i` or `pbgz index`). For non-SAM/BAM archives, `-p` returns a non-zero exit code with:
 
-PBGZ 使用子命令格式，主要参数如下：
+```text
+The -p (position) parameter is only valid for SAM/BAM files.
+```
 
-#### 压缩参数 (compress)
-- `-o, --outfile`: 指定输出文件名
-- `-O, --outdir`: 指定输出目录
-- `-r, --reference`: 指定参考基因组文件（FASTA格式，基因数据压缩推荐）
-- `-t, --threads`: 指定线程数（默认为CPU核心数）
-- `-l, --level`: 压缩级别（1-9，1最快，9压缩比最好，默认5）
-- `-e, --remove`: 压缩成功后删除原文件
-- `-f, --force`: 强制覆盖输出文件
-- `-i, --index`: 压缩时创建索引文件
+#### Create SAM/BAM Index
 
-#### 解压参数 (decompress)
-- `-o, --outfile`: 指定输出文件名
-- `-O, --outdir`: 指定输出目录
-- `-r, --reference`: 指定参考基因组文件（某些压缩文件需要）
-- `-p, --position`: 指定基因位置范围（如chr1:1000-2000）
-- `-z, --gz`: 解压为gzip格式
-- `-f, --force`: 强制覆盖输出文件
+```bash
+# Creates input.sam.pbgz.pbgzi
+pbgz index input.sam.pbgz
 
-### 使用示例
+# Specify output directory or file
+pbgz index input.bam.pbgz -O /output
+pbgz index input.bam.pbgz -o /path/custom.pbgzi
+```
 
-#### 示例1：压缩 FASTQ 文件
+`pbgz index` and `compress -i` generate the same `.pbgzi` index format. The `index` command fails for FASTQ or other non-SAM/BAM archives with:
+
+```text
+The index command is only valid for SAM/BAM pbgz files.
+```
+
+For FASTQ compression with `-i`, or non-SAM/BAM input to `compress -i`, the command fails with:
+
+```text
+The -i (index) parameter is only valid for SAM/BAM files.
+```
+
+#### Reference Index (`makeref`)
+
+`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. PBGZ never creates an index implicitly, and `--ni` does not replace `-r`; however, when `--ni` is omitted and `<reference>.ni` exists next to the FASTA given by `-r`, PBGZ uses that sibling index automatically. An explicit `--ni` always takes precedence.
+
+```bash
+# Build a reference index
+pbgz makeref reference.fa -o reference.fa.ni
+
+# Use it during compress or decompress
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
+pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sam
+```
+
+`-r` always specifies the reference in use. The `.ni` file only avoids parsing the FASTA again. If the index does not match the reference name or fails its checksum, PBGZ warns and falls back to reading the FASTA. `makeref` uses a two-pass streaming implementation so large references do not need to be held entirely in memory.
+
+#### Sort SAM Files
+
+```bash
+# Sort a SAM file
+pbgz sort input.sam -o sorted.sam
+
+# Write to an output directory (produces input.sort.sam)
+pbgz sort input.sam -O /output
+```
+
+### Command Line Parameters
+
+#### Compression Parameters (compress)
+- `-o, --outfile`: Specify output filename (`-` means output to pipe)
+- `-O, --outdir`: Specify output directory
+- `-r, --reference`: Specify reference genome file (FASTA/FASTA.gz, recommended for genomic data compression)
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
+- `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
+- `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
+- `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
+- `-m, --mode`: Compression mode: `archive` (default, highest ratio) or `fast` (structured column path for BAM)
+- `-e, --remove`: Delete original file after successful compression
+- `-f, --force`: Force overwrite output file
+- `-i, --index`: Create a `.pbgzi` index during compression (SAM/BAM only)
+- `-s, --stat`: Show statistics
+- `-v, --verbose`: Show codec selection per field and compression speed
+- `-g, --loglevel`: Log level 1-6 (debug=1 ... off=6)
+- `-G, --logfile`: Specify log file
+
+#### Decompression Parameters (decompress)
+- `-o, --outfile`: Specify output filename (`-` means output to pipe)
+- `-O, --outdir`: Specify output directory
+- `-r, --reference`: Specify reference genome file (some compressed files require this)
+- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
+- `-p, --position`: Specify genomic region (`chr1:1000-2000`, `chr1:1000`, `chr1:1000-`, or `chr1`); returns records whose reference span overlaps the interval, requires `.pbgzi` index (SAM/BAM archives only)
+- `-z, --gz`: Decompress to gzip format
+- `-b, --bam`: Decompress SAM archive to BAM format
+- `-e, --remove`: Delete original archive after successful decompression
+- `-t, --threads`: Specify thread count
+- `-f, --force`: Force overwrite output file
+- `-v, --verbose`: Show codec selection and statistics
+- `-g, --loglevel`, `-G, --logfile`: Logging options
+
+#### Index Parameters (index)
+- `-o, --outfile`: Specify index output filename
+- `-O, --outdir`: Specify output directory
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: Output and logging options
+
+#### Sort Parameters (sort)
+- `-o, --outfile`: Specify output filename
+- `-O, --outdir`: Specify output directory
+- `-z, --gz`: Write gzip-compressed output
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: Output and logging options
+
+#### Reference Index Parameters (makeref)
+- `-o, --outfile`: Specify output `.ni` filename
+- `-O, --outdir`: Specify output directory
+- `-f, --force`: Force overwrite output file
+- `-t, --threads`: Specify thread count
+- `-g, --loglevel`, `-G, --logfile`: Logging options
+
+### Environment Variables
+
+- `PBGZ_PROF`: set to `1` (or `on`) to run with the built-in pipeline profiler. It times the phases of
+  the read → parallel compress → write pipeline — the reader, worker and writer threads, and the
+  per-column cost inside the SAM/BAM actuator — with only a couple of clock reads per block, and prints a
+  table of total time, call count and share of wall time to **stderr** when the run ends. When the
+  variable is unset the timers are not read at all, so an unprofiled run is unaffected. The categories
+  are documented in `src/profile_stats.h`.
+
+```bash
+PBGZ_PROF=1 pbgz compress sample.bam -r hg38.fa -o sample.pbgz -t 16 -l 9
+```
+
+- `PBGZ_PGO` / `PBGZ_PGO_DATA`: equivalent to `build-release.sh --pgo` / `--pgo-data=DIR` for PGO builds.
+
+### Usage Examples
+
+#### Example 1: Compress FASTQ Files
 
 
 ```bash
-# 压缩基因测序数据
+# Compress genomic sequencing data
 pbgz compress sample_NovaSeq.fastq -o sample_NovaSeq.pbgz -r hg38.fa -l 9 -t 16
 ```
 
-#### 示例2：解压缩
+#### Example 2: Decompression
 
 ```bash
-# 解压并验证
+# Decompress and verify
 pbgz decompress sample_NovaSeq.pbgz -o sample_NovaSeq.fastq -t 16
 ```
 
-### 性能优化建议
+#### Example 3: SAM/BAM Compression, Indexing and Region Extraction
 
-#### 压缩优化
+```bash
+# Compress SAM with reference and generate sample.sam.pbgz.pbgzi
+pbgz compress sample.sam -o sample.sam.pbgz -r hg38.fa -i -t 16
 
-1. **使用参考基因组**: 对于基因数据，使用参考基因组可以显著提高压缩率
-2. **选择合适的压缩级别**: 
-   - 级别 1-3: 速度快，压缩率一般
-   - 级别 4-6: 平衡速度和压缩率（推荐）
-   - 级别 7-9: 压缩率最高，速度较慢
-3. **多线程**: 根据CPU核心数设置合适的线程数
-4. **块大小**: 对于大文件，可以增加块大小以提高压缩效率
+# Build or rebuild the index separately (same .pbgzi format)
+pbgz index sample.sam.pbgz
 
-#### 解压优化
+# Extract a region (writes BAM if -b is given, otherwise SAM)
+pbgz decompress sample.sam.pbgz -p chr20:1000000-2000000 -o region.sam -t 16
+```
 
-1. **多线程解压**: 使用多线程可以显著提高解压速度
-2. **验证选项**: 在生产环境中建议开启 MD5 验证
-3. **内存使用**: 解压过程会使用一定内存，建议系统内存充足
+#### Example 4: Reference Index
 
-### 故障排除
+```bash
+pbgz makeref hg38.fa -o hg38.fa.ni -t 16
+pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
+```
 
-#### 常见问题
+### Performance Optimization Tips
 
-1. **依赖库缺失**
+#### Compression Optimization
+
+1. **Use reference genome**: For genomic data, using a reference genome can significantly improve compression ratio
+2. **Choose appropriate compression level**:
+   - Level 1-3: Fast speed, general compression ratio
+   - Level 4-6: Balance speed and compression ratio (recommended)
+   - Level 7-9: Highest compression ratio, slower speed
+3. **Multi-threading**: Set appropriate thread count based on number of CPU cores
+4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`
+5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker BAM compression
+
+#### Decompression Optimization
+
+1. **Multi-threaded decompression**: Using multiple threads can significantly improve decompression speed
+2. **Verification options**: MD5 verification is recommended in production environments
+3. **Memory usage**: The decompression process will use some memory, so sufficient system memory is recommended
+
+### Troubleshooting
+
+#### Common Issues
+
+1. **Missing dependencies**
    ```bash
-   # 检查依赖
+   # Check dependencies
    ./scripts/check_dependencies.sh
-   
-   # 重新构建依赖
-   cd 3rd_party && ./build.intel.sh
+
+   # Rebuild dependencies
+   cd 3rd_party && ./build.all.gcc.sh
    ```
 
-2. **运行时错误**
+2. **Runtime errors**
    ```bash
-   # 检查库文件路径
+   # Check library file path
    export LD_LIBRARY_PATH=/path/to/pbgz/3rd_party/release/lib:$LD_LIBRARY_PATH
-   
-   # 使用日志模式查看错误信息
+
+   # Use log mode to view error messages
    pbgz compress input.txt -o output.pbgz -g 2
    ```
 
 
-#### 调试模式
+#### Debug Mode
 
-启用详细输出进行问题诊断：
+Enable verbose output for problem diagnosis:
 
 ```bash
 pbgz compress input.fastq -o output.pbgz -g 1
 ```
 
-### 高级功能
+### Advanced Features
 
-#### 流式压缩
+#### Streaming Compression
 
-PBGZ 支持流式压缩，适合处理大文件或管道操作：
+PBGZ supports streaming compression, suitable for processing large files or pipeline operations:
 
 ```bash
-# 从管道压缩
+# Compress from pipeline
 cat large_file.fastq | pbgz compress -o compressed.pbgz
 
-# 解压到管道
+# Decompress to pipeline
 pbgz decompress compressed.pbgz -o - | grep "sequence"
 ```
 
-## 贡献指南
+## Contributing Guide
 
-我们欢迎社区贡献！请查看 [CONTRIBUTING.md](CONTRIBUTING.md) 了解详细信息。
+Contributions are welcome. Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
-## 许可证
+## License
 
-本项目基于 MIT 许可证开源。详见 [LICENSE](LICENSE) 文件。
+This project is source-available under the MIT + NO CLAUDE License (MITNC-1.0, SPDX: `LicenseRef-MITNC-1.0`). See the [LICENSE](LICENSE) file for full terms, including Section 2 (NO CLAUDE EXCLUSION). The license template is from [the-shop/mitnc](https://github.com/the-shop/mitnc).
+Third-party component attribution and license information are listed in [NOTICE.md](NOTICE.md).
 
-## 致谢
+## Acknowledgments
 
-- Intel ISA-L 库用于压缩算法优化
-- HTSlib 库用于基因数据处理
-- FC 算法在 2021 全球压缩竞赛中获得平衡组第2名
+- Intel ISA-L library for compression algorithm optimization
+- HTSlib library for genomic data processing
+- libsais, libbsc/FC coder sources, FarmHash, CityHash, libdeflate, Zstandard, bzip2, zlib, JsonCpp, PPMd and other third-party components listed in [NOTICE.md](NOTICE.md)
+- FC algorithm, which ranked 2nd in the balanced category of the 2021 Global Compression Championship
 
-## 联系我们
+## Contact Us
 
-- 项目主页: https://github.com/PBGZip/pbgz
-- 问题报告: https://github.com/PBGZip/pbgz/issues
-- 邮箱: wenjinyang2729@phytium.com.cn
+- Project homepage: https://github.com/PBGZip/pbgz
+- Issue reporting: https://github.com/PBGZip/pbgz/issues
+- Email: wenjinyang2729@phytium.com.cn

@@ -2,40 +2,84 @@
  * decompress_engine.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
+#include <set>
+#include <cstring>
 
 #include "decompress_engine.h"
+#include "pbgz_index.h"   /* SamIndex, used by the index paths below */
+#include "genomic_region.h"
 #include "utils/path_util.h"
-#include "coder.h"
 #include "coder_json.h"
 #include "coder_ppmd.h"
-#include <set>
-#include "fastq_actuator.h"
 #include "pbgz_types.h"
+#include "codec_actuator_adapter.h"
+#include "sam_info.h"
+#include "utils/checksum.h"
+
+#include <bzlib.h>
 
 BlockReader* DecompressEngine::createBlockReader() {
     PbgzBlockReader* pbgzReader = MemoryUtil::safeNewClass<PbgzBlockReader>(ioReader);
     pbgzReader->init();
     baseFileMeta = pbgzReader->getBaseFileMeta();
+    // Block-size upper bound written during compression, for the actuator's output buffer
+    if (baseFileMeta.getMetaData().isMember("block_size")) {
+        fileBlockSize = baseFileMeta.getMetaData("block_size").asUInt();
+    }
     dynamicFileMeta = pbgzReader->getDynamicFileMeta();
+    if (!parameter.refeGenePos.empty()) {
+        auto srcTypeOf = [](const Json::Value& m) -> BlockType {
+            if (m.isMember("srcFileType")) {
+                return (BlockType)m["srcFileType"].asUInt();
+            }
+            return TYPE_UNKNOW;
+        };
+        BlockType srcType = srcTypeOf(baseFileMeta.getMetaData());
+        if (srcType == TYPE_UNKNOW) {
+            srcType = srcTypeOf(dynamicFileMeta.getMetaData());
+        }
+        if (srcType != SAM && srcType != BAM) {
+            fprintf(stderr, "The -p (position) parameter is only valid for SAM/BAM files.\n");
+            MemoryUtil::safeDeleteClass(pbgzReader);
+            return nullptr;
+        }
+    }
+    if (dynamicFileMeta.getMetaData().isMember("qual_prior")) {
+        (void)unpackQualPrior(pbgzReader, dynamicFileMeta.getMetaData("qual_prior"));
+    }
+    /* POS delta prior: hex-encoded in the file meta, parsed once here. */
+    if (dynamicFileMeta.getMetaData().isMember("pos_prior")) {
+        const std::string& hex = dynamicFileMeta.getMetaData("pos_prior").asString();
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        bool ok = (hex.size() % 2 == 0);
+        std::vector<uint8_t> prior;
+        prior.reserve(hex.size() / 2);
+        for (size_t i = 0; ok && i + 1 < hex.size(); i += 2) {
+            int h = nib(hex[i]), l = nib(hex[i + 1]);
+            if (h < 0 || l < 0) {
+                ok = false;
+                break;
+            }
+            prior.push_back((uint8_t)((h << 4) | l));
+        }
+        if (ok && !prior.empty()) {
+            posPriorBlob = std::make_shared<const std::vector<uint8_t>>(std::move(prior));
+            LOG_INFO("Loaded POS prior: %zu bytes", posPriorBlob->size());
+        }
+    }
+
     if (!initRefGene(pbgzReader)) {
         LOG_INFO("Init reference for decompress failed");
         MemoryUtil::safeDeleteClass(pbgzReader);
@@ -44,7 +88,24 @@ BlockReader* DecompressEngine::createBlockReader() {
 
     if (parameter.inputFile != STDIN && !parameter.refeGenePos.empty()) {
         if (!initRefeIndex()) {
-            LOG_INFO("Init reference index for decompress failed");
+            LOG_ERROR("Init reference index for decompress failed");
+            MemoryUtil::safeDeleteClass(pbgzReader);
+            return nullptr;
+        }
+        GenomicRegion region;
+        if (!parseGenomicRegion(parameter.refeGenePos, region)) {
+            LOG_WARNING("Invalid region \"%s\"; no records will be selected", parameter.refeGenePos.c_str());
+            refPosChrName.clear();
+            refPosBegin = 0;
+            refPosEnd = 0;
+            refPosRegionValid = false;
+        } else {
+            refPosChrName = region.chrom;
+            refPosBegin = region.begin;
+            refPosEnd = region.end;
+            refPosRegionValid = true;
+            LOG_DEBUG("refPosChrName = %s, refPosBegin = %u, refPosEnd = %u",
+                      refPosChrName.c_str(), refPosBegin, refPosEnd);
         }
     }
 
@@ -52,34 +113,127 @@ BlockReader* DecompressEngine::createBlockReader() {
 }
 
 BlockWriter* DecompressEngine::createBlockWriter() {
-    BlockWriter* blockWriter = MemoryUtil::safeNewClass<BlockWriter>(ioWriter);
+    if (parameter.isDecToBam) {
+        /* -b: write BAM. BGZF deflate workers are sized at one per three coding
+           threads, rounded up (see bamDeflateThreadNum). */
+        BlockWriter* blockWriter = MemoryUtil::safeNewClass<BamWriter>(
+            ioWriter, bamDeflateThreadNum(parameter.threadNum));
+        if (blockWriter == nullptr) {
+            LOG_ERROR("Failed to create bam writer.");
+            return nullptr;
+        }
+        return blockWriter;
+    }
+    BlockWriter* blockWriter = BlockFactory::createBlockWriter(ioWriter);
     if (blockWriter == nullptr) {
         LOG_ERROR("Failed to create block writer.");
         return nullptr;
     }
-    blockWriter->init();
     return blockWriter;
+}
+
+void DecompressEngine::releaseBlockReader(BlockReader* &blockReader) {
+    MemoryUtil::safeDeleteClass(blockReader);
+}
+
+void DecompressEngine::releaseBlockWriter(BlockWriter* &blockWriter) {
+    /* Under -b, finish the BamWriter: flush the residual BGZF block and append the EOF marker. */
+    BamWriter* bamWriter = dynamic_cast<BamWriter*>(blockWriter);
+    if (bamWriter != nullptr && 0 != bamWriter->finish()) {
+        LOG_ERROR("Bam writer finish failed.");
+    }
+    MemoryUtil::safeDeleteClass(blockWriter);
+}
+
+/* Load the QUAL prior on demand for random access: seek to its package-relative offset,
+   read the block, and claim it. The read position is restored afterward. */
+bool DecompressEngine::unpackQualPrior(PbgzBlockReader* blockReader, Json::Value& priorMeta) {
+    if (blockReader == nullptr || !priorMeta.isMember("offset")) {
+        return false;
+    }
+
+    SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
+    if (fileReader == nullptr) {
+        LOG_DEBUG("Input is not seekable, qual prior stays on the streaming path");
+        return false;
+    }
+
+    const int64_t offset = priorMeta["offset"].asInt64();
+    const int64_t packageStart = (int64_t)blockReader->getCurrentFileStart();
+    const int64_t blockAddress = packageStart + offset;
+    const int64_t packageIndex = blockReader->getCurrentFileIndex();
+    /* The offset is only used to seek; registration and lookup use the package index. */
+    if (qualPriorConsumer.forPackage(packageIndex) != nullptr) {
+        return true;
+    }
+
+    const uint32_t dstLen = (uint32_t)priorMeta["dstlen"].asUInt();
+    RoughIOBlock* block = MemoryUtil::safeNewClass<RoughIOBlock>(dstLen + (1u << 16));
+    if (block == nullptr) {
+        return false;
+    }
+
+    const size_t readPos = fileReader->getCurrentPos();
+    fileReader->seekIO(blockAddress);
+    bool ok = (blockReader->readBlock(block) > 0) &&
+              qualPriorConsumer.claim(block, packageIndex);
+    fileReader->seekIO((int64_t)readPos);
+    MemoryUtil::safeDeleteClass(block);
+
+    if (!ok) {
+        LOG_ERROR("Read qual prior at offset %ld failed", (long)blockAddress);
+    }
+    return ok;
 }
 
 bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
     if (blockReader == nullptr) {
         return false;
     }
-    if (!baseFileMeta.getMetaData("refe").isObject()) {
+
+    /* refe metadata may live in baseFileMeta or dynamicFileMeta. */
+    bool hasRefe = baseFileMeta.getMetaData("refe").isObject();
+    if (!hasRefe) {
+        hasRefe = dynamicFileMeta.getMetaData().isMember("refe");
+    }
+    if (!hasRefe) {
         LOG_DEBUG("No reference");
         return true;
     }
-    Json::Value& metaRefe = baseFileMeta.getMetaData("refe");
-    if (dynamicFileMeta.getMetaData().isMember("refe")) {
-        LOG_DEBUG("Read meta data from dynamic file meta");
-        metaRefe = dynamicFileMeta.getMetaData("refe");
-    }
+
+    Json::Value& metaRefe = dynamicFileMeta.getMetaData().isMember("refe")
+        ? dynamicFileMeta.getMetaData("refe")
+        : baseFileMeta.getMetaData("refe");
 
     std::string fastaName = metaRefe["fasta_name"].asString();
     int64_t fastaLength = metaRefe["fasta_len"].asInt64();
-    std::string niName = metaRefe["ni_name"].asString();
+
+    /* Reference checksum algorithm: new files mark it explicitly; old files
+       without a marker keep the legacy MD5 behavior. */
+    const std::string refeHashName =
+        metaRefe.isMember(kChecksumMethodKey)
+            ? metaRefe[kChecksumMethodKey].asString()
+            : (baseFileMeta.getMetaData().isMember(kChecksumMethodKey)
+                   ? baseFileMeta.getMetaData(kChecksumMethodKey).asString()
+                   : std::string());
+    const ChecksumType refeChecksumType = checksumTypeFromName(refeHashName);
+    const char* refeHashKey = (refeChecksumType == ChecksumType::FarmHash128)
+                                  ? "fasta_hash" : "fasta_md5";
+    const std::string expectedRefeHash = metaRefe.isMember(refeHashKey)
+                                             ? metaRefe[refeHashKey].asString()
+                                             : std::string();
 
     LOG_DEBUG("Reference blocks = %d", metaRefe["blocks"].asInt64());
+
+    /* New archives record whether the encoder actually used the reference. An external
+       reference (-n / --refunpack) is then optional when it was never needed. Older
+       archives have no flag and keep the historical mandatory-reference behaviour. */
+    const bool refeRequired = !metaRefe.isMember("required") ||
+                              metaRefe["required"].asBool();
+    if (metaRefe["blocks"].asInt64() == 0 && !refeRequired) {
+        LOG_INFO("Reference was not used by the encoder; no external reference needed");
+        return true;
+    }
 
     if (metaRefe["blocks"].asInt64() > 0) {
         /*  There is pack reference in compression package, directly unpack */
@@ -90,10 +244,7 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
 
     std::string fastaNameInput = parameter.referenceGenic;
     if (fastaNameInput.empty()) { /* No reference file specified */
-        fprintf(stderr, "need to specify the following FASTA file:\n\n");
-        fprintf(stderr, "\t%-12s : %s\n", "File Name", metaRefe["fasta_name"].asString().c_str());
-        fprintf(stderr, "\t%-12s : %ld\n", "File Length", metaRefe["fasta_len"].asInt64());
-        fprintf(stderr, "\t%-12s : %s\n", "File MD5", metaRefe["fasta_md5"].asString().c_str());
+        printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("reference file needs to be specified to complete decompression");
         return false;
     }
@@ -103,64 +254,500 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
     /* check whether fasta is matched */
     if (PathUtil::getFileName(fastaNameInput) != fastaName) {
         fastaNameInput = PathUtil::getAbsPath(fastaNameInput);
+        printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("initialize reference failed: used fasta %s, should be %s", fastaNameInput.c_str(), fastaName.c_str());
         return false;
     }
     if (fastaLength != fastqFileLenInput) {
+        printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("initialize reference failed: used fasta file len %ld, should be %ld", fastqFileLenInput, fastaLength);
         return false;
     }
 
-    Reference refeCheck(parameter.referenceGenic, parameter.threadNum);
-    std::string niNameInput;
-    refeCheck.getNiFileFromReference(niNameInput);
-    niNameInput = PathUtil::getAbsPath(niNameInput);
-    if (PathUtil::getFileName(niNameInput) != niName)  {
-        LOG_ERROR("initialize reference failed: used ni file %s, should be %s", niNameInput.c_str(), niName.c_str());
-        return false;
-    }
-    /* matched, do make index */
-    pRefGene = MemoryUtil::safeNewClass<Reference>(parameter.referenceGenic, parameter.threadNum);
+    pRefGene = MemoryUtil::safeNewClass<Reference>(parameter.referenceGenic, parameter.threadNum,
+                                                   refeChecksumType);
     if (pRefGene == nullptr) {
         return false;
     }
-    if (!pRefGene->initSquashByNiFile()) {
+    pRefGene->setNiFile(parameter.niIndexFile);
+    /* SAM/BAM need only the reference base sequence, so skip the read-mapping index;
+       the type comes from srcFileType, defaulting conservatively to unknown. */
+    BlockType srcType = TYPE_UNKNOW;
+    {
+        const Json::Value* meta = nullptr;
+        if (baseFileMeta.getMetaData().isMember("srcFileType")) {
+            meta = &baseFileMeta.getMetaData();
+        } else if (dynamicFileMeta.getMetaData().isMember("srcFileType")) {
+            meta = &dynamicFileMeta.getMetaData();
+        }
+        if (meta != nullptr) {
+            const uint32_t v = (*meta)["srcFileType"].asUInt();
+            if (v == (uint32_t)SAM || v == (uint32_t)BAM || v == (uint32_t)FASTQ_GEN2 ||
+                v == (uint32_t)FASTQ_GEN3 || v == (uint32_t)BINARY) {
+                srcType = (BlockType)v;
+            }
+        }
+    }
+    const bool needIndex = !(srcType == SAM || srcType == BAM);
+    /* Decoding never packs the reference: BAM/SAM can read the squash on demand. */
+    pRefGene->setDemandMode(!needIndex);
+    const bool ok = needIndex ? pRefGene->makeIndex() : pRefGene->makeSquashIndex();
+    if (!ok) {
         LOG_ERROR("initialize reference failed");
+        MemoryUtil::safeDeleteClass(pRefGene);
+        pRefGene = nullptr;
         return false;
     }
-    
+
+    /* Verify the supplied FASTA when the file carries a checksum.  NI-backed
+       references were already verified by the NI payload checksum. */
+    if (!expectedRefeHash.empty() && !pRefGene->loadedFromNiFile()) {
+        const std::string actualRefeHash = pRefGene->getFastaChecksum();
+        if (actualRefeHash.empty() || actualRefeHash != expectedRefeHash) {
+            printFastqFileNotMatchInfo(metaRefe);
+            LOG_ERROR("initialize reference failed: %s checksum mismatch (expected %s, got %s)",
+                      checksumTypeName(refeChecksumType), expectedRefeHash.c_str(),
+                      actualRefeHash.c_str());
+            MemoryUtil::safeDeleteClass(pRefGene);
+            pRefGene = nullptr;
+            return false;
+        }
+    }
+
     return true;
+}
+
+void DecompressEngine::printFastqFileNotMatchInfo(const Json::Value& metaRefe) {
+    fprintf(stderr, "need to specify the following FASTA file:\n\n");
+    fprintf(stderr, "\t%-12s : %s\n", "File Name", metaRefe["fasta_name"].asString().c_str());
+    fprintf(stderr, "\t%-12s : %ld\n", "File Length", metaRefe["fasta_len"].asInt64());
+    const ChecksumType infoType = checksumTypeFromName(
+        metaRefe.isMember(kChecksumMethodKey)
+            ? metaRefe[kChecksumMethodKey].asString()
+            : std::string());
+    const char* infoKey = (infoType == ChecksumType::FarmHash128) ? "fasta_hash" : "fasta_md5";
+    fprintf(stderr, "\t%-12s : %s\n", "File Hash",
+            metaRefe.isMember(infoKey) ? metaRefe[infoKey].asString().c_str() : "");
 }
 
 bool DecompressEngine::initRefeIndex() {
-    if (pbgzIndex.initIndex() != 0) {
+    const std::string indexFileName = parameter.inputFile + ".pbgzi";
+    if (!PathUtil::fileExists(indexFileName)) {
+        LOG_ERROR("Index file(%s) is not exists.", indexFileName.c_str());
+        return false;
+    }
+    if (!PathUtil::fileReadble(indexFileName)) {
+        LOG_ERROR("no permission to access index file %s.", indexFileName.c_str());
+        return false;
+    }
+    if (!SamIndex::getInstance().loadFromFile(indexFileName)) {
+        LOG_ERROR("Load index file(%s) failed.", indexFileName.c_str());
         return false;
     }
     return true;
 }
 
-void DecompressEngine::readBlocks(BlockReader* blockReader)  {
-    if (!parameter.refeGenePos.empty() && pRefGene) {
+int64_t DecompressEngine::readBlocks(BlockReader* blockReader)  {
+    if (!parameter.refeGenePos.empty()) {
         return readBlockByPostition(blockReader);
     } else {
-        return PbgzEngine::readBlocks(blockReader);
+        return CodecEngine::readBlocks(blockReader);
     }
 }
 
-void DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
-    if (blockReader == nullptr) {
+bool DecompressEngine::archiveIsBamArchive() {
+    const Json::Value& base = baseFileMeta.getMetaData();
+    if (base.isMember("srcFileType")) {
+        const uint32_t v = base["srcFileType"].asUInt();
+        if (v == (uint32_t)BAM) {
+            return true;
+        }
+        if (v == (uint32_t)SAM) {
+            return false;
+        }
+    }
+    const Json::Value& dyn = dynamicFileMeta.getMetaData();
+    if (dyn.isMember("srcFileType")) {
+        const uint32_t v = dyn["srcFileType"].asUInt();
+        if (v == (uint32_t)BAM) {
+            return true;
+        }
+        if (v == (uint32_t)SAM) {
+            return false;
+        }
+    }
+    return archiveIsBamFallback.load(std::memory_order_relaxed);
+}
+
+/*
+ * Output routing.  A native BAM block (BamDecompressActuator or a BAM-archive
+ * binary fallback) is already record bytes: with -b it goes straight to the
+ * BGZF writer; with SAM output it goes through the independent BAM->SAM stage.
+ * SAM text blocks keep their original path (direct when writing SAM, through
+ * the independent SAM->BAM stage when writing BAM).
+ */
+void DecompressEngine::dispatchOutputBlock(RoughIOBlock* blockPtr) {
+    if (blockPtr == nullptr) {
+        return;
+    }
+    if (blockPtr->getBlockType() == BINARY && blockPtr->getDataLen() > 0 &&
+        !blockPtr->isBamPrebuilt() && blockPtr->getBlockId() != 0 &&
+        archiveIsBamArchive()) {
+        /* BAM structured block that fell back to the generic binary coder:
+           its payload is the raw BAM record stream of that block. */
+        blockPtr->setBamPrebuilt(true);
+    }
+
+    if (parameter.isDecToBam) {
+        if (blockPtr->isBamPrebuilt()) {
+            const uint8_t* buf = blockPtr->getBuffer();
+            const bool isHeader = blockPtr->getDataLen() >= 4 &&
+                                  memcmp(buf, "BAM\1", 4) == 0;
+            if (!isHeader) {
+                outputDataPool->push(blockPtr);
+                return;
+            }
+        }
+        if (bamConvertPool == nullptr) {
+            outputDataPool->push(blockPtr);
+        } else {
+            bamConvertPool->push(blockPtr);
+        }
         return;
     }
 
-    return PbgzEngine::readBlocks(blockReader);
+    if (blockPtr->isBamPrebuilt() && blockPtr->getDataLen() > 0) {
+        if (ensureBamToSamStage() != 0) {
+            LOG_ERROR("Failed to start BAM->SAM conversion stage.");
+            taskFailed.store(true);
+            outputDataPool->push(blockPtr);
+            return;
+        }
+        bamToSamPool->push(blockPtr);
+    } else {
+        outputDataPool->push(blockPtr);
+    }
 }
 
-Actuator* DecompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock*, RoughIOBlock*) {
-    return actuator;
+int32_t DecompressEngine::startOutputStage() {
+    if (!parameter.isDecToBam) {
+        return 0;
+    }
+    bamConvertPool = std::make_unique<BlockingQueueType>();
+    /* Keep the in-flight window at least as wide as the worker set, so coder threads do
+       not stall waiting for the converter's queue. */
+    bamConvertPool->setCapility((parameter.threadNum << 1) + 2);
+    bamConvertThreads.emplace_back(&DecompressEngine::bamConvertWorker, this);
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] SAM->BAM conversion stage up (1 thread)\n");
+    }
+    return 0;
 }
 
-int32_t DecompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock*, RoughIOBlock*) {
-    return actuator->decompress();
+int32_t DecompressEngine::ensureBamToSamStage() {
+    if (bamToSamStageUp.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(convertStageMutex);
+    if (bamToSamPool != nullptr) {
+        bamToSamStageUp.store(true, std::memory_order_release);
+        return 0;
+    }
+    bamToSamPool = std::make_unique<BlockingQueueType>();
+    bamToSamPool->setCapility((parameter.threadNum << 1) + 2);
+    bamToSamThreads.emplace_back(&DecompressEngine::bamToSamWorker, this);
+    bamToSamStageUp.store(true, std::memory_order_release);
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] BAM->SAM conversion stage up (1 thread)\n");
+    }
+    return 0;
+}
+
+void DecompressEngine::drainOutputStage() {
+    auto drain = [](std::unique_ptr<BlockingQueueType>& pool, std::vector<std::thread>& threads) {
+        if (pool == nullptr || threads.empty()) {
+            return;
+        }
+        pool->push(nullptr);
+        for (auto& t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        threads.clear();
+        pool.reset();
+    };
+    drain(bamConvertPool, bamConvertThreads);
+    drain(bamToSamPool, bamToSamThreads);
+    bamToSamStageUp.store(false, std::memory_order_release);
+}
+
+void DecompressEngine::bamConvertWorker() {
+    pthread_setname_np(pthread_self(), "sam2bam");
+    /* The per-block line conversion keeps its own small budget; the stage itself is the
+       dedicated thread that decouples it from the writer. */
+    SamToBamConverter converter(bamConvertThreadNum(parameter.threadNum));
+    std::map<int64_t, RoughIOBlock*> pending;
+    bool headerDone = false;
+
+    auto forward = [this, &converter](RoughIOBlock* block) {
+        if (converter.convert(block) != 0) {
+            LOG_ERROR("SAM->BAM conversion failed for block(%ld)", (long)block->getBlockId());
+            taskFailed.store(true);
+        }
+        outputDataPool->push(block);
+    };
+    auto flushPending = [&]() {
+        for (auto& entry : pending) {
+            forward(entry.second);
+        }
+        pending.clear();
+    };
+
+    while (true) {
+        RoughIOBlock* block = bamConvertPool->get();
+        if (block == nullptr) {
+            break;
+        }
+
+        if (!headerDone) {
+            const bool alignment = BlockUtil::isSAMBlock(block->getBlockType()) ||
+                                   BlockUtil::isBAMBlock(block->getBlockType());
+            /* Block 0 carries the SAM header; a data block can still overtake it in the
+               completion queue, so hold such blocks until the header is converted. */
+            const bool headerCandidate = block->getBlockId() == 0 ||
+                (alignment && block->getDataLen() > 0 && block->getBuffer()[0] == '@');
+            if (alignment && !headerCandidate) {
+                pending[block->getBlockId()] = block;
+                /* Region/partial streams may have no header block; after an in-flight
+                   window, synthesize one instead of waiting forever. */
+                if (pending.size() >= (size_t)parameter.threadNum + 1) {
+                    headerDone = true;
+                    auto it = pending.begin();
+                    RoughIOBlock* first = it->second;
+                    pending.erase(it);
+                    forward(first);
+                    flushPending();
+                }
+                continue;
+            }
+            headerDone = true;
+        }
+
+        forward(block);
+        if (!pending.empty()) {
+            flushPending();
+        }
+    }
+    flushPending();
+}
+
+void DecompressEngine::bamToSamWorker() {
+    pthread_setname_np(pthread_self(), "bam2sam");
+    BamToSamConverter converter;
+    while (true) {
+        RoughIOBlock* block = bamToSamPool->get();
+        if (block == nullptr) {
+            break;
+        }
+        if (converter.convert(block) != 0) {
+            LOG_ERROR("BAM->SAM conversion failed for block(%ld)", (long)block->getBlockId());
+            taskFailed.store(true);
+        }
+        outputDataPool->push(block);
+    }
+}
+
+int64_t DecompressEngine::readBlockByPostition(BlockReader* blockReader) {
+    if (blockReader == nullptr) {
+        return -1;
+    }
+
+    // Read the first block to parse the Pbgz file header
+    std::unique_ptr<RoughIOBlock> inBlockPtr = std::make_unique<RoughIOBlock>(getBlockSize());
+    if (inBlockPtr == nullptr) {
+        LOG_ERROR("Get free block failed.");
+        return -1;
+    }
+    std::unique_ptr<RoughIOBlock> outBlockPtr = std::make_unique<RoughIOBlock>(getBlockSize());
+    if (outBlockPtr == nullptr) {
+        LOG_ERROR("Get free block failed.");
+        return -1;
+    }
+
+    std::unique_ptr<SamCodecActuator> actuator;
+    std::vector<uint8_t> headerText;
+    do {
+        inBlockPtr->reset();
+        int64_t ret = blockReader->readBlock(inBlockPtr.get(), TYPE_UNKNOW);
+        if (ret <= 0) {
+            break;
+        }
+        if (BlockUtil::isAuxiliaryBlock(inBlockPtr->getBlockType())) {
+            /* Auxiliary blocks (e.g. the QUAL prior) are not data blocks; hand them to
+               the consumer rather than parsing them as a SAM header. */
+            PbgzBlockReader* pbgzReader = dynamic_cast<PbgzBlockReader*>(blockReader);
+            (void)offerAuxBlock(inBlockPtr.get(),
+                                pbgzReader ? pbgzReader->getCurrentFileIndex() : 0);
+            continue;
+        }
+        outBlockPtr->reset();
+        actuator = std::make_unique<SamCodecActuator>(inBlockPtr.get(), outBlockPtr.get(), this, pRefGene);
+        actuator->initMetaInfo();
+        if (actuator->getHeadLineNumber() > 0) {
+            actuator->decompressHeader(outBlockPtr.get());
+            if (headerText.empty() && outBlockPtr->getDataLen() > 0) {
+                headerText.assign(outBlockPtr->getBuffer(),
+                                  outBlockPtr->getBuffer() + outBlockPtr->getDataLen());
+            }
+        }
+        if (actuator->getHeadLineNumber() == 0 || actuator->getSamLineNumber() > 0) {
+            break;
+        }
+    } while (true);
+
+    uint16_t chrIndex = 65535;
+    if (refPosRegionValid && !refPosChrName.empty()) {
+        chrIndex = SamInfo::getInstance().getChrNameIndex(refPosChrName);
+    }
+
+    /* Region streams have no header block in the selected block list; emit a synthetic
+       BAM header block (blockId 0) so both SAM and BAM output remain valid complete files.
+       This happens even for an invalid/unknown region, matching CRAM's header-only output. */
+    if (!headerText.empty()) {
+        std::vector<uint8_t> bamHeader;
+        if (buildBamHeaderFromSamText(headerText.data(), headerText.size(), bamHeader) == 0 &&
+            !bamHeader.empty()) {
+            RoughIOBlock* hdr = freeOutputPool->get();
+            if (hdr != nullptr) {
+                hdr->reset();
+                if (hdr->ensureCapacity(bamHeader.size()) == 0) {
+                    memcpy(hdr->getBuffer(), bamHeader.data(), bamHeader.size());
+                    hdr->setDataLen((int64_t)bamHeader.size());
+                    hdr->setBlockId(0);
+                    hdr->setBlockType(BAM);
+                    hdr->setBamPrebuilt(true);
+                    dispatchOutputBlock(hdr);
+                } else {
+                    freeOutputPool->push(hdr);
+                }
+            }
+        }
+    }
+
+    if (!refPosRegionValid) {
+        return 0;
+    }
+    if (chrIndex == 65535) {
+        LOG_WARNING("Region \"%s\" specifies an invalid region or unknown reference; no records selected",
+                    parameter.refeGenePos.c_str());
+        return 0;
+    }
+
+    std::set<std::pair<uint32_t, int64_t>> blockList;
+    SamIndex::getInstance().getSamBlockByRef(chrIndex, refPosBegin, refPosEnd, blockList);
+
+    SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
+    if (fileReader != nullptr) {
+        BlockType fileType = TYPE_UNKNOW;
+        for (auto block : blockList) {
+            fileReader->seekIO(block.second);
+            int64_t ret = readOneBlock(blockReader, fileType);
+            if (ret <= 0) {
+                break;
+            }
+        }
+    } else {
+        PipeReader* pipeReader = dynamic_cast<PipeReader*>(ioReader);
+        if (pipeReader != nullptr) {
+            BlockType fileType = TYPE_UNKNOW;
+            int64_t ret = 0;
+            do {
+                RoughIOBlock* blockPtr = freeInputPool->get();
+                if (blockPtr == nullptr) {
+                    LOG_ERROR("Get free block failed.");
+                    return -1;
+                }
+                blockPtr->reset();
+
+                int64_t ret = blockReader->readBlock(blockPtr, fileType);
+                if (ret <= 0) {
+                    freeInputPool->push(blockPtr);
+                    return ret;
+                }
+
+                if (BlockUtil::isAuxiliaryBlock(blockPtr->getBlockType())) {
+                    PbgzBlockReader* pbgzReader = dynamic_cast<PbgzBlockReader*>(blockReader);
+                    (void)offerAuxBlock(blockPtr, pbgzReader ? pbgzReader->getCurrentFileIndex() : 0);
+                    freeInputPool->push(blockPtr);
+                    continue;
+                }
+
+                bool isMatch = false;
+                for (auto block : blockList) {
+                    if (blockPtr->getBlockId() == block.first) {
+                        updateInputStatics(blockPtr);
+                        inputDataPool->push(blockPtr);
+                        if (ret > 0) {
+                            blockCount++;
+                        }
+                        isMatch = true;
+                        break;
+                    }
+                }
+                if (!isMatch) {
+                    freeInputPool->push(blockPtr);
+                }
+            } while (ret > 0 || ret == -2);
+        }
+    }
+    return 0;
+}
+
+bool QualPriorConsumer::claim(RoughIOBlock* blockPtr, int64_t packageIndex) {
+    if (blockPtr == nullptr || blockPtr->getBlockType() != QUAL_PRIOR) {
+        return false;
+    }
+
+    {
+        /* Already cached (e.g. fetched by a random-access seek): claim without re-decompressing. */
+        std::lock_guard<std::mutex> lock(mutex);
+        if (byPackage.find(packageIndex) != byPackage.end()) {
+            return true;
+        }
+    }
+
+    coder_json cmeta;
+    Json::Value meta;
+    cmeta.decoder(blockPtr->getMetaBuffer(), blockPtr->getMetaLen(), meta);
+    if (meta["coder"]["magic"].asString() != "bzip2") {
+        LOG_ERROR("Unknown qual prior coder: %s", meta["coder"]["magic"].asString().c_str());
+        return true;
+    }
+
+    const unsigned int srcLen = (unsigned int)meta["srclen"].asUInt64();
+    const unsigned int dstLen = (unsigned int)meta["dstlen"].asUInt();
+    if (srcLen == 0 || dstLen == 0 || blockPtr->getDataLen() < dstLen) {
+        LOG_ERROR("Qual prior block malformed: srclen=%u dstlen=%u datalen=%u",
+                  srcLen, dstLen, blockPtr->getDataLen());
+        return true;
+    }
+
+    std::vector<uint8_t> plain(srcLen);
+    unsigned int outLen = srcLen;
+    int rc = BZ2_bzBuffToBuffDecompress((char*)plain.data(), &outLen,
+                                        (char*)(void*)blockPtr->getBuffer(), dstLen, 0, 0);
+    if (rc != BZ_OK || outLen != srcLen) {
+        LOG_ERROR("Decompress qual prior failed, rc=%d, outLen=%u, expect=%u", rc, outLen, srcLen);
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        byPackage[packageIndex] = std::make_shared<const std::vector<uint8_t> >(std::move(plain));
+    }
+    LOG_INFO("Qual prior loaded for package %lld: %u -> %u bytes", (long long)packageIndex, dstLen, srcLen);
+    return true;
 }
 
 bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value& refeMeta) {
@@ -178,18 +765,21 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
         LOG_INFO("Reference offset = %lld", offset);
     }
 
-    FileReader* fileReader = nullptr;
+    SeekableReader* fileReader = nullptr;
     size_t readPos = 0;
     if (offset > 0) {
-        fileReader = dynamic_cast<FileReader*>(ioReader);
+        fileReader = dynamic_cast<SeekableReader*>(ioReader);
         if (fileReader == nullptr) {
             return false;
         }
         readPos = fileReader->getCurrentPos();
-        fileReader->seekIO(offset);
+        /* refe offset is relative to this package's start, not absolute; add the
+           package start so concatenated packages still resolve. */
+        fileReader->seekIO((int64_t)blockReader->getCurrentFileStart() + offset);
     }
-    int64_t pcnt = parameter.threadNum;
-    RoughIOBlock* block[pcnt];
+    const int64_t pcnt = parameter.threadNum;
+    /* Heap vector because pcnt is runtime-dependent (no VLA). */
+    std::vector<RoughIOBlock*> block((size_t)pcnt);
     for (int64_t n = 0; n < pcnt; n++) {
         block[n] = MemoryUtil::safeNewClass<RoughIOBlock>(maxLen);
     }
@@ -204,13 +794,13 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
         if (n < pcnt) {
             blockReader->readBlock(block[n]);
             inputPool.push(block[n]);
-            tpools.push_back(std::thread([&inputPool, &inputBlock, &refeSquash, &n]() {
+            tpools.push_back(std::thread([&inputPool, &inputBlock, &refeSquash]() {
                 for (;;) {
                     RoughIOBlock* currBlock = inputPool.get();
                     if (currBlock == nullptr) {
                         return;
                     }
-                    /* First parse out current block's meta information, get corresponding line's stream information and encoder information */
+                    /* Parse this block's meta to get its stream and encoder info */
                     coder_json cmeta;
                     Json::Value refBlockMeta;
                     cmeta.decoder(currBlock->getMetaBuffer(), currBlock->getMetaLen(), refBlockMeta);
@@ -219,7 +809,7 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
                         int32_t srcLen = refBlockMeta["srclen"].asInt();
                         int32_t dstLen = refBlockMeta["dstlen"].asInt();
 
-                        /* Point to the position of data to be decompressed in current block of reference */
+                        /* Destination offset within the reference squash */
                         if (currBlock->getDataLen() != dstLen) {
                             LOG_ERROR("reference unpack failed in block %ld: encoded length expect %ld, actual is %ld",
                                 refBlockMeta["block"].asInt(), dstLen, currBlock->getDataLen());
@@ -241,8 +831,7 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
                     inputBlock.push(currBlock);
                 }
             }));
-        }
-        else {
+        } else {
             RoughIOBlock* current = inputBlock.get(); 
             blockReader->readBlock(current);
             inputPool.push(current);
@@ -269,4 +858,90 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
         MemoryUtil::safeDeleteClass(block[n]);
     }
     return true;
+}
+
+Actuator* DecompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) {
+     if (parameter.isMakeIndex) {
+        fprintf(stderr, "Binary file will not make index.");
+        parameter.isMakeIndex = false;
+    }
+
+    Actuator* pActuator = nullptr;
+    const BlockType type = inBlockPtr->getBlockType();
+    if (inBlockPtr->getBlockId() == 0) {
+        archiveIsBamFallback.store(type == BAM, std::memory_order_relaxed);
+    }
+    if (BlockUtil::isFastqBlock(type)) {
+        pActuator = MemoryUtil::safeNewClass<FastqDecompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
+    } else if (BlockUtil::isSAMBlock(type) || BlockUtil::isBAMBlock(type)) {
+        /* Route strictly by the block's own codec meta: BAM-codec blocks go to
+           BamDecompressActuator, everything else (SAM records and SAM headers) goes to
+           SamDecompressActuator.  The decoded meta is handed over so it is decoded once. */
+        Json::Value blockMeta;
+        {
+            coder_json metaCoder;
+            metaCoder.decoder(inBlockPtr->getMetaBuffer(), (int32_t)inBlockPtr->getMetaLen(),
+                              blockMeta);
+        }
+        if (blockMeta.isMember("bam")) {
+            auto* bam = MemoryUtil::safeNewClass<BamDecompressActuator>(
+                inBlockPtr, outBlockPtr, this, pRefGene);
+            if (bam == nullptr) {
+                return nullptr;
+            }
+            if (bam->initial() != 0) {
+                LOG_ERROR("actuator initial failed");
+                MemoryUtil::safeDeleteClass(bam);
+                return nullptr;
+            }
+            bam->getCodecActuator()->setMeta(std::move(blockMeta));
+            return bam;
+        }
+        auto* sam = MemoryUtil::safeNewClass<SamDecompressActuator>(
+            inBlockPtr, outBlockPtr, this, pRefGene);
+        if (sam == nullptr) {
+            return nullptr;
+        }
+        if (sam->initial() != 0) {
+            LOG_ERROR("actuator initial failed");
+            MemoryUtil::safeDeleteClass(sam);
+            return nullptr;
+        }
+        sam->getCodecActuator()->setMeta(std::move(blockMeta));
+        return sam;
+    } else if (type == BINARY) {
+        /* BAM raw-record blocks use the BAM-specific binary codec when their
+           meta carries the record transform.  Legacy BINARY blocks have no
+           marker and keep the original generic BinaryDecompressActuator path. */
+        Json::Value blockMeta;
+        if (BamRawBinaryCodecActuator::blockHasBamXform(inBlockPtr, &blockMeta)) {
+            auto* bamRaw = MemoryUtil::safeNewClass<BamRawBinaryDecompressActuator>(
+                inBlockPtr, outBlockPtr, this);
+            if (bamRaw == nullptr) {
+                return nullptr;
+            }
+            if (bamRaw->initial() != 0) {
+                LOG_ERROR("actuator initial failed");
+                MemoryUtil::safeDeleteClass(bamRaw);
+                return nullptr;
+            }
+            bamRaw->getCodecActuator()->setMeta(std::move(blockMeta));
+            return bamRaw;
+        }
+        pActuator = MemoryUtil::safeNewClass<BinaryDecompressActuator>(inBlockPtr, outBlockPtr, this);
+    }
+
+    if (pActuator == nullptr) {
+        /* Don't release blocks here; cleanup is handled uniformly by startWorkTask. */
+        LOG_ERROR("Not support block type: %d, blockId=%ld", (int)type, inBlockPtr->getBlockId());
+        return nullptr;
+    }
+
+    if (pActuator->initial() != 0) {
+        LOG_ERROR("actuator initial failed");
+        MemoryUtil::safeDeleteClass(pActuator);
+        return nullptr;
+    }
+
+    return pActuator;
 }

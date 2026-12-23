@@ -3,12 +3,13 @@
 # Source files
 set(CODER_SOURCES
     coder_json.cpp
-    bcm_libsais.cpp
     coder.cpp
+    coder_fcv2.cpp
 )
 
 # Add subdirectories
 add_subdirectory(ppmd)
+add_subdirectory(libsais)
 add_subdirectory(fc)
 
 # Create coder library
@@ -25,4 +26,5 @@ target_include_directories(pbgz_coder PUBLIC
 target_link_libraries(pbgz_coder
     pbgz_coder_ppmd
     pbgz_coder_fc
+    pbgz_libsais
 )

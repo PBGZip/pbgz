@@ -2,28 +2,17 @@
  * path_util.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include <cstring>
 #include <filesystem>
 #include <system_error>
+#include <fstream>
 #include <pwd.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -31,6 +20,7 @@
 
 #include "path_util.h"
 #include "log/logger.h"
+#include <vector>
 
 
 namespace PathUtil {
@@ -154,26 +144,162 @@ namespace PathUtil {
         return st.st_size;
     }
 
+    int64_t getGzUncompressedSize(const std::string& fileName) {
+        struct stat st;
+        if (0 != stat(fileName.c_str(), &st)) {
+            return 0;
+        }
+        const int64_t fileSize = st.st_size;
+        /* The trailer is ISIZE(4) + CRC32(4); a smaller file cannot carry one. */
+        if (fileSize <= 8) {
+            return 0;
+        }
+
+        FILE* fp = fopen(fileName.c_str(), "rb");
+        if (fp == nullptr) {
+            LOG_ERROR("File %s open failed.", fileName.c_str());
+            return 0;
+        }
+        uint8_t trailer[4] = {0};
+        const bool readOk = (0 == fseek(fp, (long)(fileSize - 4), SEEK_SET)) &&
+                            (4 == fread(trailer, 1, 4, fp));
+        fclose(fp);
+        if (!readOk) {
+            return 0;
+        }
+
+        /* ISIZE is little-endian. */
+        const uint32_t isize = (uint32_t)trailer[0] | ((uint32_t)trailer[1] << 8) |
+                               ((uint32_t)trailer[2] << 16) | ((uint32_t)trailer[3] << 24);
+
+        /* A length that does not even reach the compressed size is untrustworthy (wrapped past
+           4 GiB, or a multi-member file where ISIZE covers the last member only): report unknown. */
+        if ((int64_t)isize < fileSize) {
+            return 0;
+        }
+        return (int64_t)isize;
+    }
+
     bool isGzFile(const std::string& fileName) {
-        FILE* fp = fopen64(fileName.c_str(), "rb");
+        // Open file in binary mode for reading
+        FILE* fp = fopen(fileName.c_str(), "rb");
         if (fp == nullptr) {
             LOG_ERROR("File %s open failed.", fileName.c_str());
             return false;
         }
+        
+        // Get file status to check file size
         struct stat st;
         if (0 != stat(fileName.c_str(), &st)) {
             fclose(fp);
             return false;
         }
+        
         int64_t fileSize = st.st_size;
+        // Check if file has at least 3 bytes for gzip header magic number
         if (fileSize > 3) {
             uint8_t tmpBuf[3] = {0};
-            fread(tmpBuf, 3, 1, fp);
+            if (fread(tmpBuf, 3, 1, fp) != 1) {
+                fclose(fp);
+                return false;
+            }
             fclose(fp);
+            // Check for gzip magic bytes: 0x1F 0x8B
             return (tmpBuf[0] == 0x1F && tmpBuf[1] == 0x8B);
         }
         fclose(fp);
         return false;
+    }
+
+    std::string getFileNameFromGz(const std::string& gzFileName) {
+        std::string originalName;
+        do {
+            std::ifstream file(gzFileName, std::ios::binary);
+            if (!file.is_open()) {
+                LOG_ERROR("Cannot open file:%s", gzFileName.c_str());
+                break;
+            }
+            
+            // Read gzip header
+            unsigned char header[10];
+            file.read(reinterpret_cast<char*>(header), 10);
+            if (file.gcount() != 10) {
+                LOG_ERROR("Not a valid gz file: %s", gzFileName.c_str());
+                break;
+            }
+            
+            // Check gzip magic bytes
+            if (header[0] != 0x1F || header[1] != 0x8B) {
+                LOG_ERROR("Not a valid gz file: %s", gzFileName.c_str());
+                break;
+            }
+            
+            // Check compression method (must be 8 = DEFLATE)
+            if (header[2] != 8) {
+                LOG_ERROR("Not supported compress format for gz file: %s", gzFileName.c_str());
+                break;
+            }
+            
+            // Get flags
+            uint8_t flags = header[3];
+            
+            // Skip modification time (4 bytes), extra flags (1 byte), operating system (1 byte)
+            // File pointer is already after the 10th byte
+            
+            // If extra field exists
+            if (flags & 0x04) {
+                uint8_t xlen[2];
+                file.read(reinterpret_cast<char*>(xlen), 2);
+                if (file.gcount() != 2) {
+                    LOG_ERROR("Get extend info failed for gz file: %s", gzFileName.c_str());
+                    break;
+                }
+                uint16_t extra_len = xlen[0] | (xlen[1] << 8);
+                // Skip extra field
+                file.seekg(extra_len, std::ios::cur);
+            }
+            
+            // Read original filename (if exists)
+            if (flags & 0x08) {
+                std::vector<char> name;
+                char ch;
+                while (file.get(ch)) {
+                    if (ch == '\0') {
+                        break;
+                    }
+                    name.push_back(ch);
+                }
+                
+                if (file.eof()) {
+                    LOG_ERROR("Not a valid gz file: %s", gzFileName.c_str());
+                    break;
+                }
+                
+                originalName.assign(name.begin(), name.end());
+                break;
+            } else {
+                LOG_ERROR("Cannot find file name in gz file: %s", gzFileName.c_str());
+                break;
+            }
+        } while(0);
+
+        
+        if (originalName.empty()) {
+            std::string gzName = getFileName(gzFileName);
+            // Remove .gz extension
+            if (gzName.length() > 3 && gzName.substr(gzName.length() - 3) == ".gz") {
+                originalName = gzName.substr(0, gzName.length() - 3);
+            } 
+            // Remove .tgz extension and add .tar
+            else if (gzName.length() > 4 && gzName.substr(gzName.length() - 4) == ".tgz") {
+                originalName = gzName.substr(0, gzName.length() - 4) + ".tar";
+            } 
+            else {
+                originalName = gzName;
+            }
+        }
+
+        return originalName;
     }
 }
 

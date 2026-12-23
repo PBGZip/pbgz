@@ -1,21 +1,17 @@
 /*
  *--------------------------------------------------------------------------
- * A simple frequency model.
- *
- * This keeps a list of symbols and their frequencies, approximately
- * sorted by symbol frequency. We allow for a single symbol to periodically
- * move up the list when emitted, effectively doing a single step of
- * bubble sort periodically. This means it's largely the same complexity
- * irrespective of alphabet size.
- * It's more efficient on strongly biased distributions than random data.
- *
- * There is no escape symbol, so the model is tailored to relatively
- * stationary samples (although we do have occasional normalisation to
- * avoid frequency counters getting too high).
+ * A simple frequency model: symbols are kept approximately sorted by
+ * frequency, with a periodic single bubble-sort step. No escape symbol;
+ * occasional normalization keeps counters bounded.
  *--------------------------------------------------------------------------
+ * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
-
-// Shrinking this to 1<<10 gives 2-3% smaller qualities, but 50% longer
 
 #ifndef _SIMPLE_MODEL_H_
 #define _SIMPLE_MODEL_H_

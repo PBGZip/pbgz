@@ -1,13 +1,13 @@
 # Contributing Guidelines
 
-Thank you for your interest in the PBGZ project! We welcome various forms of contributions, including but not limited to:
+Contributions to the PBGZ project are welcome. Contribution types include, but are not limited to:
 
-- 🐛 Bug reports
-- 💡 New feature suggestions
-- 📝 Documentation improvements
-- 🔧 Code contributions
-- 🧪 Test cases
-- 🌐 Translation work
+- Bug reports
+- New feature suggestions
+- Documentation improvements
+- Code contributions
+- Test cases
+- Translation work
 
 ## Development Environment Setup
 
@@ -21,16 +21,19 @@ Thank you for your interest in the PBGZ project! We welcome various forms of con
 
 ### Dependencies
 
-PBGZ depends on the following third-party libraries:
+PBGZ depends on the following third-party libraries built from source archives under `3rd_party/`:
 
-- **zlib** (1.2.11) - Compression library
-- **bzip2** - Compression library
-- **zstd** (1.5.0) - Zstandard compression library
-- **libdeflate** (1.7) - High-performance compression library
-- **htslib** (1.12) - Genomic data processing library
-- **jsoncpp** (1.9.4) - JSON processing library
+- **Intel ISA-L** (2.32.1) - Optimized inflate / gzip header support
+- **libdeflate** (1.26) - High-performance DEFLATE compression library
+- **htslib** (1.25) - Genomic data processing library
+- **jsoncpp** (1.9.8) - JSON processing library
+- **zstd** (1.5.7) - Zstandard compression library
+- **bzip2** (1.0.8) - bzip2 compression library
+- **zlib** (1.3.2) - Compression library
 
-All dependency source code is included in the `3rd_party/` directory.
+The source tree also vendors **FarmHash** and **CityHash** (MIT), **libsais** 2.12.1 (Apache-2.0 WITH LLVM Exceptions), libbsc-derived **FC coder** sources (Apache-2.0), **PPMd** (Public Domain), **cfgpath** (Public Domain), and **GoogleTest** 1.17.0 (BSD-3-Clause, test-only).
+
+All dependency source code is included in the `3rd_party/` directory or vendored under `src/`/`test/`. When adding or updating a third-party component, update [NOTICE.md](NOTICE.md) and preserve the upstream license and copyright notices.
 
 ### Build Steps
 
@@ -91,11 +94,10 @@ git checkout -b fix/your-bug-fix
 - Ensure all existing tests pass
 
 ```bash
-# Run tests
-cd build
-make test
-# or
-ctest
+# Run tests (after a debug build, for example build-x86_64-gcc-debug)
+./build-x86_64-gcc-debug/test/pbgz_test
+# or from a configured build directory:
+ctest --test-dir build-x86_64-gcc-debug
 ```
 
 ### 4. Commit Code
@@ -181,12 +183,11 @@ PBGZ is a performance-sensitive project, please pay special attention to:
 ### Running Tests
 
 ```bash
-# Build tests
-cd build
-make test
+# Build tests (after a debug build, for example build-x86_64-gcc-debug)
+./build-x86_64-gcc-debug/test/pbgz_test
 
 # Run specific tests
-./test/pbgz_test --gtest_filter=YourTestCase
+./build-x86_64-gcc-debug/test/pbgz_test --gtest_filter=YourTestCase
 ```
 
 ### Adding Tests
@@ -250,25 +251,21 @@ The project's release process:
 
 ## Community Guidelines
 
-- 🤝 **Respect**: Respect all participants, maintain friendliness and professionalism
-- 🧠 **Learn**: Continuous learning, willing to share knowledge
-- 🎯 **Focus**: Maintain focus on project goals
-- 📈 **Improve**: Continuously improve code and processes
-- 🤲 **Collaborate**: Encourage collaboration, avoid duplicate work
+- **Respect**: Respect all participants, maintain friendliness and professionalism
+- **Learn**: Continuous learning, willing to share knowledge
+- **Focus**: Maintain focus on project goals
+- **Improve**: Continuously improve code and processes
+- **Collaborate**: Encourage collaboration, avoid duplicate work
 
 ## Getting Help
 
 If you need help or have questions:
 
-1. Check [documentation](../docs/)
+1. Check [documentation](docs/)
 2. Search [Issues](https://github.com/PBGZip/pbgz/issues)
 3. Create a new Issue
 4. Discuss in GitHub Discussions
 
 ## Acknowledgments
 
-Thank you to all developers who have contributed to the PBGZ project! Your contributions make this project better.
-
----
-
-Thank you again for your contribution! 🎉
+The PBGZ project acknowledges all developers who have contributed to the project.

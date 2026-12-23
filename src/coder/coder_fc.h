@@ -2,24 +2,14 @@
  * coder_fc.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
+
+#pragma once
 
 #include "coder_io.h"
 #include "coder.h"
@@ -47,13 +37,6 @@ public:
         {
             this->ppHashSize = 17;
             this->ppMinLen = 28;
-            // 29 -> 123616168, better than 28
-            // 27 -> 75368634
-            // 26 -> 75365398
-            // 20 -> 75350908
-            // 18 -> 75347944
-            // 17 -> 75361248
-            // 16 -> 75540925
         }
         else
             check_exit(false,  coder_ns::CODER_ERR_INNER, "Currently level %d is not enabled", this->io->get_level());
@@ -68,7 +51,10 @@ public:
             encode_flush();
     }
 
-    void encode_line(const uint8_t *in, const uint32_t in_len, bool need2hold __attribute__ ((unused)) = false)
+    /* Only supports whole-block compression, not line mode. */
+    bool supportsLineMode() const override { return false; }
+
+    void encode_line(const uint8_t *in, const uint32_t in_len, bool need2hold __attribute__ ((unused)) = false) override
     {
         check_exit(io->m != coder_io::MENC, coder_ns::CODER_ERR_INNER, "only support block compress, not support line method"); // Not yet extended to line method
         check_exit(in_len > FC_MIN_LEN && in_len < FC_MAX_LEN,  coder_ns::CODER_ERR_INNER, "check failed (%d) : %d", __LINE__, in_len);
@@ -100,7 +86,7 @@ public:
 
         // Then compress
         uint8_t *fc_buff;
-        bool need_alloc = (lzSize + 4096) > in_len;
+        bool need_alloc = (static_cast<uint32_t>(lzSize) + 4096) > in_len;
         if (need_alloc)
         {
             fc_buff = static_cast<uint8_t*>(safe_alloc((lzSize << 1) + 4096));
@@ -126,7 +112,7 @@ public:
         // fprintf(stderr, "done\n");
     }
 
-    void encode_flush()
+    void encode_flush() override
     {
         if (io->m != coder_io::MENC || flushed)
             return;
@@ -142,8 +128,8 @@ public:
         flushed = true;
     }
 
-    /* External decompression interface, returns actual decompressed length, exits when encountering split_ch during decompression */
-    int32_t decode_line(uint8_t *out, uint32_t out_len, uint8_t split_ch = UINT8_MAX, bool need2hold __attribute__ ((unused)) = false)
+    /* Decompress; returns actual length. */
+    int32_t decode_line(uint8_t *out, uint32_t out_len, uint8_t split_ch = UINT8_MAX, bool need2hold __attribute__ ((unused)) = false) override
     {
         check_exit(io->m != coder_io::MDEC, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "only support block decompress, not support line method"); // Not yet extended to line method
         check_exit(split_ch == UINT8_MAX, coder_ns::CODER_ERR_INNER, "check failed (%d) : %d", __LINE__, split_ch);
@@ -158,7 +144,7 @@ public:
 
         int result = fc_decode(io->data + 1, lout);
         int lzSize = result;
-        check_exit(lzSize > 0 && lzSize <= out_len, coder_ns::CODER_ERR_INNER, "check failed (%d) : %d", __LINE__, lzSize);
+        check_exit(lzSize > 0 && static_cast<uint32_t>(lzSize) <= out_len, coder_ns::CODER_ERR_INNER, "check failed (%d) : %d", __LINE__, lzSize);
 
         index = io->meta["coder"]["bi"].asInt();
         num_indexes = io->meta["coder"]["bn"].asInt();

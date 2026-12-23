@@ -1,3 +1,15 @@
+/*
+ * io_wrapper_testcase.cpp - Test cases for the io_wrapper module
+ * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
+ */
+
+ 
 #include "gtest/gtest.h"
 #include "io_wrapper.h"
 

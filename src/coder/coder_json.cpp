@@ -2,26 +2,15 @@
  * coder_json.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include "coder_json.h"
+#include "coder.h"   /* coder_ns helpers (safe_alloc/safe_free/check_exit) used below */
 
 coder_json::coder_json(int32_t level) : cLevel(level)
 {
@@ -31,13 +20,12 @@ coder_json::~coder_json()
 {
 }
 
-/* Compress JSON data, return compressed length. If negative, it means out space is insufficient, 
- * e.g., return -28 means out_len needs to be increased by 28.
- * This function assumes out_len is sufficient, otherwise it will report an error and exit if out_len is insufficient.
- */
+/* Compress JSON data, returns compressed length; a negative value means the out buffer is too small. */
 int64_t coder_json::encoder(const Json::Value &in, uint8_t *out, const int64_t out_len)
 {
     Json::StreamWriterBuilder builder;
+    /* Write compact JSON: indentation only adds whitespace that zstd still pays for. */
+    builder["indentation"] = "";
     if (in.empty())
         return 0;
     const std::string encjson = Json::writeString(builder, in);
@@ -72,6 +60,7 @@ void coder_json::encoder(const Json::Value &in, std::string &out)
 {
     out.clear();
     Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
     if (in.empty())
         return;
     const std::string encjson = Json::writeString(builder, in);
@@ -91,9 +80,7 @@ void coder_json::encoder(const Json::Value &in, std::string &out)
     int32_t finished;
     do
     {
-        /* Compress into the output buffer and write all of the output to
-             * the file so we can reuse the buffer next iteration.
-             */
+        /* Compress into the output buffer, appending it to `out` so the buffer can be reused. */
         ZSTD_outBuffer output = {buffOut, buffOutSize, 0};
         size_t const remaining = ZSTD_compressStream2(cctx, &output, &input, mode);
         if (ZSTD_isError(remaining))
@@ -102,10 +89,7 @@ void coder_json::encoder(const Json::Value &in, std::string &out)
             coder_exit(coder_ns::CODER_ERR_INNER, "ZSTD_compressStream2 error : %s \n", ZSTD_getErrorName(remaining));
         }
         out += std::string((char *)buffOut, output.pos);
-        /* If we're on the last chunk we're finished when zstd returns 0,
-             * which means its consumed all the input AND finished the frame.
-             * Otherwise, we're finished when we've consumed all the input.
-             */
+        /* On the last chunk, finished when zstd consumed all input and finished the frame. */
         finished = (remaining == 0);
     } while (!finished);
 
@@ -152,10 +136,7 @@ void coder_json::decoder(const uint8_t *in, const int64_t in_len, Json::Value &o
 
     if (lastRet != 0)
     {
-        /* The last return value from ZSTD_decompressStream did not end on a
-         * frame, but we reached the end of the file! We assume this is an
-         * error, and the input was truncated.
-         */
+        /* The last decompress did not end on a frame: the input was truncated. */
         ZSTD_freeDCtx(dctx);
         safe_free((void**)&buffOut);
         coder_exit(coder_ns::CODER_ERR_INNER, "EOF before end of stream: %zu\n", lastRet);

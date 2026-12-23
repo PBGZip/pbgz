@@ -2,51 +2,68 @@
  * pbgz_file_handler.cpp - CPP file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include "pbgz_file_wrapper.h"
+#include "io_block.h"
 #include "log/logger.h"
 #include "coder_json.h"
-#include "utils/memory_util.h"
 
-// Buffer as temporary storage for parsing meta and other information, no need to be too large
+// Temporary buffer for parsing meta; a fixed moderate size suffices
 const uint32_t PBGZ_FILE_READ_BUFFER_LENGTH = 16 * 1024 * 1024;
 
 uint8_t* PbgzFileReader::getFileReadBuffer(){
-	// Thread-local smart pointer: automatically manages memory, destructs and releases when thread exits
+	// Thread-local buffer, freed on thread exit
     thread_local static std::unique_ptr<uint8_t[]> pReadBuffer;
     
     if (!pReadBuffer) {
-        // Allocate memory with unique_ptr (no need for manual delete)
+        // Allocate the buffer
         pReadBuffer = std::make_unique<uint8_t[]>(PBGZ_FILE_READ_BUFFER_LENGTH);
-        if (!pReadBuffer) { // make_unique returns null pointer when it fails (C++17+)
+        if (!pReadBuffer) { // make_unique returns null on failure
             LOG_ERROR("Failed to allocate memory for write buffer.");
         }
     }
 
-    // Return the raw buffer address pointed by the smart pointer (for business use)
+    // Return the raw buffer
     return pReadBuffer.get();
 }
 
+void PbgzFileReader::setPreReadData(const uint8_t* data, size_t len) {
+    preReadPos = 0;
+    preReadSize = 0;
+    if (data != nullptr && len > 0) {
+        const size_t toCopy = (len <= sizeof(preReadBuf)) ? len : sizeof(preReadBuf);
+        memcpy(preReadBuf, data, toCopy);
+        preReadSize = toCopy;
+    }
+}
+
+/* Regular read entry: consume the prefetch buffer first, then read ioReader. */
+size_t PbgzFileReader::readFromSource(void* pBuffer, size_t n) {
+    size_t got = 0;
+    if (pBuffer == nullptr) {
+        return 0;
+    }
+    while (got < n && preReadSize > 0) {
+        const size_t toCopy = (n - got < preReadSize) ? (n - got) : preReadSize;
+        memcpy((uint8_t*)pBuffer + got, preReadBuf + preReadPos, toCopy);
+        preReadPos += toCopy;
+        preReadSize -= toCopy;
+        got += toCopy;
+    }
+    if (got < n) {
+        got += ioReader->readIO((uint8_t*)pBuffer + got, n - got);
+    }
+    return got;
+}
+
 int32_t PbgzFileReader::open() {
-     // Implement the read logic for PBGZ file format
+     // Read the PBGZ file header and meta
     if (0 != initFileHeadAndMeta()) {
         LOG_ERROR("Create PbgzFileReader, load head and meta failed");
         return -1;
@@ -59,6 +76,17 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
         LOG_ERROR("IO reader is NULL.");
         return -1;
     }
+
+    /* Record the start position of this package in the input stream. */
+    uint64_t fileStartPos = 0;
+    SeekableReader* posReader = dynamic_cast<SeekableReader*>(ioReader);
+    if (posReader != nullptr) {
+        const uint64_t curPos = (uint64_t)posReader->getCurrentPos();
+        const uint64_t realPos = (curPos >= preReadSize) ? (curPos - preReadSize) : 0;
+        const uint64_t consumed = isCheckMagic ? PBGZ_FILE_MAGIC_LENGTH : 0;
+        fileStartPos = (realPos >= consumed) ? (realPos - consumed) : 0;
+    }
+
     // Read the file header
     uint8_t* pReadBuffer = getFileReadBuffer();
     if (pReadBuffer == nullptr) {
@@ -67,25 +95,25 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
     }
 
     PbgzFileHeader fileHeader;
-    // Read the magic value, 4 byte
+    // Read the 4-byte magic value
     size_t readLen = 0;
     // If isCheckMagic is true, we will not read the magic value again
     if (!isCheckMagic) {
-        readLen = ioReader->readIO(pReadBuffer, PBGZ_FILE_MAGIC_LENGTH);
+        readLen = readFromSource(pReadBuffer, PBGZ_FILE_MAGIC_LENGTH);
         if (readLen !=  PBGZ_FILE_MAGIC_LENGTH) {
             LOG_ERROR("Failed to read file header from io, readLen=%d", readLen);
             return -1; // File read error
         }
         if (memcmp(pReadBuffer, PBGZ_FILE_MAGIC.c_str(), PBGZ_FILE_MAGIC_LENGTH) != 0) {
-            // Print in hexadecimal format, parse manually
+            // Log the unexpected magic
             LOG_ERROR("IO is not a valid pbgz format, magic no is %X", (uint32_t)(*(uint32_t*)pReadBuffer));
             return -1; // Invalid magic
         }
     }
     fileHeader.setBlockType(FILE_HEADER);
 
-    // Read the version number, 3 byte
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_FILE_VERSION_LENGTH);
+    // Read the 3-byte version
+    readLen = readFromSource(pReadBuffer, PBGZ_FILE_VERSION_LENGTH);
     if (readLen != PBGZ_FILE_VERSION_LENGTH) {
         LOG_ERROR("Failed to read file version from IO");
         return -1; // File read error
@@ -94,11 +122,11 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
     fileHeader.setVersion(pReadBuffer + PBGZ_FILE_MAGIC_LENGTH, PBGZ_FILE_VERSION_LENGTH);
     
     // Read file header extension part
-    readLen = ioReader->readIO(pReadBuffer, sizeof(uint32_t));
+    readLen = readFromSource(pReadBuffer, sizeof(uint32_t));
     if (readLen > 0) {    
         uint32_t fileHeadSize = *(uint32_t*)pReadBuffer;
         if (fileHeadSize > 0) {
-            readLen = ioReader->readIO(pReadBuffer, fileHeadSize);
+            readLen = readFromSource(pReadBuffer, fileHeadSize);
             if (readLen >= sizeof(uint64_t)) {
                 fileHeader.setDynamicMetaOffset(*(uint64_t*)pReadBuffer);
             }
@@ -106,6 +134,7 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
     }
     
     fileHeaderMap[++currentFileIndex] = fileHeader; 
+    fileStartMap[currentFileIndex] = fileStartPos;
 
     // Read file meta information
     PbgzFileMeta baseFileMeta;
@@ -114,24 +143,26 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
         LOG_ERROR("Read base file meta failed.");
         return -1;
     }
-    // Keep the same serial number as header
+    // Keyed by the same index as the header
     baseFileMetaMap[currentFileIndex] = baseFileMeta;
 
     if (fileHeader.getDynamicMetaOffset() == 0) {
         return 0;
     }
     uint64_t dynamicOffset = fileHeader.getDynamicMetaOffset();
-    FileReader* fileReader = dynamic_cast<FileReader*>(ioReader);
+    SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
     if (fileReader == nullptr) {
         return 0;   // If reading from pipe, conversion will fail, this is normal
     }
 
     size_t readOffset = fileReader->getCurrentPos(); // Backup current read position
-    fileReader->seekIO(dynamicOffset);
+    /* Package offsets are relative; add the package start to get the real position. */
+    fileReader->seekIO((int64_t)(fileStartPos + dynamicOffset));
 
     PbgzFileMeta dyncFileMeta;
     dyncFileMeta.setMetaType(DYNAMIC_FILE_META);
-    if (0 != readFileMeta(dyncFileMeta)) {
+    /* Already seeked, so read ioReader directly, bypassing the prefetch buffer */
+    if (0 != readFileMeta(dyncFileMeta, true, false)) {
         LOG_ERROR("Read dynamic file meta failed. offset = %llu", dynamicOffset);
         return -1;
     }
@@ -141,7 +172,7 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
     return 0;
 }       
 
-int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic) {
+int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic, bool usePreRead) {
      if (ioReader == nullptr) {
         LOG_ERROR("IO reader is NULL.");
         return -1;
@@ -157,7 +188,8 @@ int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic) 
 
     // read file meta magic
     if (isCheckMagic) {
-        readLen = ioReader->readIO(pReadBuffer, PBGZ_FILE_META_MAGIC_LENGTH);
+        readLen = usePreRead ? readFromSource(pReadBuffer, PBGZ_FILE_META_MAGIC_LENGTH)
+                             : ioReader->readIO(pReadBuffer, PBGZ_FILE_META_MAGIC_LENGTH);
         if (readLen == 0) {
             LOG_INFO("No file meta information found in IO");
             return 0; // No file meta information, not an error
@@ -175,7 +207,8 @@ int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic) 
     fileMeta.setBlockType(FILE_META);
 
     // read file meta length
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_FILE_META_SIZE_LENGTH);
+    readLen = usePreRead ? readFromSource(pReadBuffer, PBGZ_FILE_META_SIZE_LENGTH)
+                         : ioReader->readIO(pReadBuffer, PBGZ_FILE_META_SIZE_LENGTH);
     if (readLen != PBGZ_FILE_META_SIZE_LENGTH) {
         LOG_ERROR("Failed to read file meta length from IO.");
         return -1; // File read error       
@@ -183,7 +216,8 @@ int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic) 
 
     const uint32_t metaLength = (uint32_t)(*(uint32_t*)(pReadBuffer));
     // read the the meta data 
-    readLen = ioReader->readIO(pReadBuffer, metaLength);
+    readLen = usePreRead ? readFromSource(pReadBuffer, metaLength)
+                         : ioReader->readIO(pReadBuffer, metaLength);
     if (readLen != metaLength) {
         LOG_ERROR("Failed to read file meta data from IO.");
         return -1; // File read error   
@@ -191,7 +225,8 @@ int32_t PbgzFileReader::readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic) 
     coder_json fileMetaCoder;
     fileMetaCoder.decoder(pReadBuffer, metaLength, fileMeta.getMetaData());
 
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_FILE_META_CHECKSUM_LENGTH);
+    readLen = usePreRead ? readFromSource(pReadBuffer, PBGZ_FILE_META_CHECKSUM_LENGTH)
+                         : ioReader->readIO(pReadBuffer, PBGZ_FILE_META_CHECKSUM_LENGTH);
     if (readLen != PBGZ_FILE_META_CHECKSUM_LENGTH) {
         LOG_ERROR("Failed to read file meta data from IO.");
         return -1; // File read error   
@@ -232,8 +267,15 @@ PbgzFileMeta& PbgzFileReader::getBaseFileMeta() {
     return baseFileMetaMap[currentFileIndex];
 }
 
-PbgzFileMeta& PbgzFileReader::getDynamicFileMeta() {
-     // if currentFileIndex is -1, it means no file has been read yet
+uint64_t PbgzFileReader::getCurrentFileStart() const {
+    if (currentFileIndex < 0) {
+        return 0;
+    }
+    std::map<int32_t, uint64_t>::const_iterator it = fileStartMap.find(currentFileIndex);
+    return (it == fileStartMap.end()) ? 0 : it->second;
+}
+
+PbgzFileMeta& PbgzFileReader::getDynamicFileMeta() {     // if currentFileIndex is -1, it means no file has been read yet
     if (currentFileIndex < 0) {
         LOG_ERROR("No file has been read yet.");
         throw std::runtime_error("No file has been read yet.");
@@ -242,7 +284,7 @@ PbgzFileMeta& PbgzFileReader::getDynamicFileMeta() {
     return dynamicFileMetaMap[currentFileIndex];
 }
 
-int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
+int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock, RoughIOBlock* dst) {
     if (!ioReader) {
         LOG_ERROR("File is not open.");
         return -1; // File not open
@@ -254,8 +296,16 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
         return -1; // Memory allocation error
     }
 
-    // Read the data block magic value, 4byte
-    size_t readLen = ioReader->readIO(pReadBuffer, PBGZ_DATA_BLOCK_MAGIC_LENGTH);
+    SeekableReader* seekableReader = dynamic_cast<SeekableReader*>(ioReader);
+    if (seekableReader != nullptr) {
+        const uint64_t curPos = (uint64_t)seekableReader->getCurrentPos();
+        currentBlockStart = (curPos >= preReadSize) ? (curPos - preReadSize) : 0;
+    } else {
+        currentBlockStart = 0;
+    }
+
+    // Read the 4-byte block magic
+    size_t readLen = readFromSource(pReadBuffer, PBGZ_DATA_BLOCK_MAGIC_LENGTH);
     if (readLen == 0) { // Indicates read completion
         return 0;
     }
@@ -267,31 +317,31 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
 
     if (memcmp(pReadBuffer, &PBGZ_DATA_BLOCK_MAGIC, PBGZ_DATA_BLOCK_MAGIC_LENGTH) != 0) {
         LOG_DEBUG("Not a magic value for PBGZ data block. %X", (uint32_t)(*(uint32_t*)pReadBuffer));
-        // It maybe a new file, try to parse the file header and meta information
+        // Possibly a new concatenated file; parse its header and meta
         if (memcmp(pReadBuffer, &PBGZ_FILE_MAGIC, PBGZ_FILE_MAGIC_LENGTH) == 0) {
             LOG_INFO("Detected a new PBGZ file format, reinitializing file header and meta.");
-            // Since the file Magic value has already been read, no need to read again
+            // The file magic is already read
             if (0 != initFileHeadAndMeta(true)) {
                 LOG_ERROR("Failed to initialize file header and meta.");
                 return -1; // Initialization error
             }
 
             // continue to read the data block from new file
-            return readDataBlock(dataBlock); 
+            return readDataBlock(dataBlock, dst); 
         } else if (memcmp(pReadBuffer, &PBGZ_FILE_META_MAGIC, PBGZ_FILE_MAGIC_LENGTH) == 0) {
             PbgzFileMeta tmpMete;
             if (0 != readFileMeta(tmpMete, false)) {
                 LOG_INFO("Failed to read file dynamic file meta.");
             }
-            return readDataBlock(dataBlock);
+            return readDataBlock(dataBlock, dst);
         }
-        return -1; // Unexpect block, maybe meta, should ignore
+        return -1; // Unknown block; ignore
     }
 
     dataBlock.setBlockType(FILE_DATA);
 
-    // Read the meta length, 4byte
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_DATA_BLOCK_META_SIZE_LENGTH);
+    // Read the 4-byte meta length
+    readLen = readFromSource(pReadBuffer, PBGZ_DATA_BLOCK_META_SIZE_LENGTH);
     if (readLen != PBGZ_DATA_BLOCK_META_SIZE_LENGTH) {
         LOG_ERROR("Failed to read PBGZ data block meta size.");
         return -1; // File read error           
@@ -302,7 +352,7 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
         return -1; // Invalid meta length       
     }
     // Read the meta data
-    readLen = ioReader->readIO(pReadBuffer, metaLength);
+    readLen = readFromSource(pReadBuffer, metaLength);
     if (readLen != metaLength) {
         LOG_ERROR("Failed to read PBGZ data block meta data."); 
         return -1; // File read error   
@@ -310,16 +360,16 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
     coder_json blockMetaCoder;
     blockMetaCoder.decoder(pReadBuffer, metaLength, dataBlock.getMetaData());
    
-    // Read the meta checksum, 8byte
-    readLen = ioReader->readIO(pReadBuffer , PBGZ_DATA_BLOCK_META_CHECKSUM_LENGTH);
+    // Read the 8-byte meta checksum
+    readLen = readFromSource(pReadBuffer , PBGZ_DATA_BLOCK_META_CHECKSUM_LENGTH);
     if (readLen != PBGZ_DATA_BLOCK_META_CHECKSUM_LENGTH) {
         LOG_ERROR("Failed to read PBGZ data block meta checksum.");
         return -1; // File read error
     }
     dataBlock.setMetaCheckSum(*(uint64_t*)pReadBuffer);
 
-    // Read the data length, 4byte
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_DATA_BLOCK_DATA_SIZE_LENGTH);
+    // Read the 4-byte data length
+    readLen = readFromSource(pReadBuffer, PBGZ_DATA_BLOCK_DATA_SIZE_LENGTH);
     if (readLen != PBGZ_DATA_BLOCK_DATA_SIZE_LENGTH) {
         LOG_ERROR("Failed to read PBGZ data block data length.");
         return -1; // File read error
@@ -331,16 +381,24 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
     }
     dataBlock.setDataLength(dataLength);
 
-    // Read the block data
-    // PbgzDataBlock data storage is not memory allocated by itself, the address is passed in from external, reducing copying
-    readLen = ioReader->readIO(dataBlock.getDataPtr(), dataLength);
+    /* Resize dst before reading: the file's block may exceed the input buffer. */
+    if (dst != nullptr) {
+        if (0 != dst->ensureCapacity(dataLength)) {
+            LOG_ERROR("Failed to ensure input block capacity %u", dataLength);
+            return -1;
+        }
+        dataBlock.setDataPtr(dst->getBuffer());   // the pointer may have changed after realloc
+    }
+
+    // Read the block data into the externally supplied buffer
+    readLen = readFromSource(dataBlock.getDataPtr(), dataLength);
     if (readLen != dataLength) {
         LOG_ERROR("Failed to read PBGZ data block data. expect %d, actual %d", dataLength, readLen);
         return -1; // File read error
     }
 
-    // Read the data block checksum, 8byte
-    readLen = ioReader->readIO(pReadBuffer, PBGZ_DATA_BLOCK_CHECKSUM_LENGTH);
+    // Read the 8-byte block checksum
+    readLen = readFromSource(pReadBuffer, PBGZ_DATA_BLOCK_CHECKSUM_LENGTH);
     if (readLen != PBGZ_DATA_BLOCK_CHECKSUM_LENGTH) {
         LOG_ERROR("Failed to read PBGZ data block checksum.");
         return -1; // File read error
@@ -351,18 +409,18 @@ int32_t PbgzFileReader::readDataBlock(PbgzDataBlock& dataBlock) {
 
 
 uint8_t* PbgzFileWriter::getFileWriteBuffer() {
-    // Thread-local smart pointer: automatically manages memory, destructs and releases when thread exits
+    // Thread-local buffer, freed on thread exit
     thread_local static std::unique_ptr<uint8_t[]> pWriteBuffer;
     
     if (!pWriteBuffer) {
-        // Allocate memory with unique_ptr (no need for manual delete)
+        // Allocate the buffer
         pWriteBuffer = std::make_unique<uint8_t[]>(PBGZ_FILE_READ_BUFFER_LENGTH);
-        if (!pWriteBuffer) { // make_unique returns null pointer when it fails (C++17+)
+        if (!pWriteBuffer) { // make_unique returns null on failure
             LOG_ERROR("Failed to allocate memory for write buffer.");
         }
     }
 
-    // Return the raw buffer address pointed by the smart pointer (for business use)
+    // Return the raw buffer
     return pWriteBuffer.get();
 }
 
@@ -387,7 +445,7 @@ int32_t PbgzFileWriter::initFileHead() {
     }
 
     uint32_t writeLen = 0;
-    // Serialize block type, 4 byte without '\0'
+    // Serialize the 4-byte block type
     writeLen += ioWriter->writeIO(PBGZ_FILE_MAGIC.c_str(), PBGZ_FILE_MAGIC_LENGTH);
     // Serialize version
     writeLen += ioWriter->writeIO(fileHeader.getVerion(), PBGZ_FILE_VERSION_LENGTH);
@@ -404,6 +462,10 @@ int32_t PbgzFileWriter::writeFileMeta(PbgzFileMeta& fileMeta){
     if (!ioWriter) {
         LOG_ERROR("IO is not open.");
         return -1; // File not open
+    }
+
+    if (fileMeta.getMetaData().empty()) {
+        return 0;
     }
 
     coder_json fileMetaCoder;
@@ -476,7 +538,7 @@ int32_t PbgzFileWriter::writeBlockData(PbgzDataBlock& dataBlock) {
 }
 
 void PbgzFileWriter::updateMetaOffset(uint64_t dynamicMetaOffset) {
-    FileWriter* pFileWrite = dynamic_cast<FileWriter*>(ioWriter);
+    SeekableWriter* pFileWrite = dynamic_cast<SeekableWriter*>(ioWriter);
     if (pFileWrite == nullptr) {
         return;
     }

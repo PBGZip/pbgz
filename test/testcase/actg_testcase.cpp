@@ -1,9 +1,19 @@
+/*
+ * actg_testcase.cpp - Test case for actg module
+ * Copyright (C) 2025 PBGZip
+ * 
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
+ */
+
 #include <gtest/gtest.h>
-#include <memory>
 #include <cstring>
-#include <algorithm>
 #include <random>
 #include <chrono>
+#include <vector>
 
 // Include the header with the functions to test
 #include "actg.h"
@@ -209,6 +219,58 @@ TEST_F(ActgTest, ActgPair) {
         uint8_t output[1];
         actgPair(output, nullptr, 0);
         // Should not crash
+    }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// The NEON actgPair must reproduce the table-based reference byte for byte, including the
+// <16-byte tail and non-ACTG bytes (N, lower case), because callers hash the result.
+TEST_F(ActgTest, ActgPairSimdMatchesScalar) {
+    std::mt19937 rng(0x5eed);
+    static const char kBases[8] = {'A', 'C', 'T', 'G', 'N', 'a', 'c', 't'};
+    for (size_t len = 0; len <= 512; ++len) {
+        std::vector<uint8_t> in(len), scalar(len), neon(len);
+        for (size_t i = 0; i < len; ++i) {
+            in[i] = (uint8_t)kBases[rng() % 8];
+        }
+        actgPairScalar(scalar.data(), in.data(), len);
+        actgPairNeon(neon.data(), in.data(), len);
+        ASSERT_EQ(scalar, neon) << "length " << len;
+    }
+    // Boundary patterns for the bulk/tail split.
+    for (size_t len : {7u, 8u, 15u, 16u, 17u, 23u, 24u, 31u, 32u, 33u}) {
+        std::vector<uint8_t> in(len, 'A'), scalar(len, 0), neon(len, 0);
+        for (size_t i = 0; i < len; ++i) {
+            in[i] = (uint8_t)"ACGT"[i % 4];
+        }
+        actgPairScalar(scalar.data(), in.data(), len);
+        actgPairNeon(neon.data(), in.data(), len);
+        ASSERT_EQ(scalar, neon) << "pattern length " << len;
+    }
+}
+
+#endif
+
+// actgSquashDiffCnt's NEON path must return exactly the scalar count, including
+// across the 4096-iteration accumulator flush.
+TEST_F(ActgTest, ActgSquashDiffCntSimdMatchesScalar) {
+    std::mt19937 rng(0xc0ffee);
+    std::vector<size_t> lengths;
+    for (size_t len = 0; len <= 512; ++len) {
+        lengths.push_back(len);
+    }
+    for (size_t len : {4095u, 4096u, 4097u, 65535u, 65536u, 65537u, 70000u, 131072u}) {
+        lengths.push_back(len);
+    }
+    for (size_t len : lengths) {
+        std::vector<uint8_t> a(len), b(len);
+        for (size_t i = 0; i < len; ++i) {
+            a[i] = (uint8_t)(rng() & 0xff);
+            b[i] = (uint8_t)((rng() & 1) ? a[i] : (rng() & 0xff));
+        }
+        ASSERT_EQ(actgSquashDiffCntScalar(a.data(), b.data(), (uint32_t)len),
+                  actgSquashDiffCnt(a.data(), b.data(), (uint32_t)len))
+            << "length " << len;
     }
 }
 
@@ -430,8 +492,10 @@ TEST_F(ActgTest, ActgStretchMappingXor) {
     // Test case 4: Various lengths
     {
         for (int len = 1; len <= 10; ++len) {
-            uint8_t base[len];
-            uint8_t refe[len];
+            // Fixed-size buffers, only the first len bytes are used: a variable-length array is not
+            // standard C++ (clang: -Wvla-cxx-extension).
+            uint8_t base[10];
+            uint8_t refe[10];
             uint8_t output[40];  // Enough for 10 bytes max
             
             for (int i = 0; i < len; ++i) {
@@ -529,9 +593,10 @@ TEST_F(ActgTest, ActgXor) {
     // Test case 3: Various lengths
     {
         for (int len = 1; len <= 20; ++len) {
-            uint8_t x1[len];
-            uint8_t x2[len];
-            uint8_t output[len];
+            // Fixed-size buffers, only the first len bytes are used (no VLAs, see above).
+            uint8_t x1[20];
+            uint8_t x2[20];
+            uint8_t output[20];
             
             for (int i = 0; i < len; ++i) {
                 x1[i] = i % 256;
@@ -683,5 +748,47 @@ TEST_F(ActgTest, EdgeCases) {
         
         delete[] largeInput;
         delete[] largeOutput;
+    }
+}
+
+/*
+ * Every SIMD path must produce exactly the same bytes as the scalar path:
+ * same input -> same packed squash, same diff count, same stretch output.
+ * On non-ARM builds this compares the scalar code with itself; on ARM it
+ * guards the NEON implementations (including the <16/<8 byte tails).
+ */
+TEST_F(ActgTest, SimdMatchesScalar) {
+    std::mt19937 rng(20261028u);
+    std::uniform_int_distribution<int> byte(0, 255);
+
+    for (int len = 0; len <= 600; ++len) {
+        SCOPED_TRACE(::testing::Message() << "len=" << len);
+
+        std::vector<uint8_t> a((size_t)len);
+        std::vector<uint8_t> b((size_t)len);
+        for (int i = 0; i < len; ++i) {
+            a[i] = (uint8_t)byte(rng);
+            b[i] = (uint8_t)byte(rng);
+        }
+
+        const size_t squashCap = (size_t)((len + 3) / 4) + 4;
+        std::vector<uint8_t> squashSimd(squashCap, 0xAA);
+        std::vector<uint8_t> squashScalar(squashCap, 0xAA);
+        const int64_t nSimd = actgSquash(a.data(), len, squashSimd.data());
+        const int64_t nScalar = actgSquashScalar(a.data(), len, squashScalar.data());
+        ASSERT_EQ(nSimd, nScalar);
+        ASSERT_EQ(0, memcmp(squashSimd.data(), squashScalar.data(), (size_t)nScalar));
+
+        ASSERT_EQ(actgSquashDiffCnt(a.data(), b.data(), (uint32_t)len),
+                  actgSquashDiffCntScalar(a.data(), b.data(), (uint32_t)len));
+
+        std::vector<uint8_t> stretchSimd((size_t)len * 4 + 8, 0xAA);
+        std::vector<uint8_t> stretchScalar(stretchSimd.size(), 0xAA);
+        const uint32_t outSimd = actgStretchMappingXor(
+            a.data(), b.data(), (uint32_t)len, stretchSimd.data());
+        const uint32_t outScalar = actgStretchMappingXorScalar(
+            a.data(), b.data(), (uint32_t)len, stretchScalar.data());
+        ASSERT_EQ(outSimd, outScalar);
+        ASSERT_EQ(0, memcmp(stretchSimd.data(), stretchScalar.data(), outScalar));
     }
 }

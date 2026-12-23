@@ -2,23 +2,11 @@
  * fastq_actuator.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
@@ -27,20 +15,30 @@
 
 #include "io_block.h"
 #include "reference.h"
-#include "actuator.h"
+#include "codec_actuator.h"
 #include "coder.h"
 #include "coder_io.h"
-#include "coder_qual.h"
+
+// Forward declaration
+class CompressEngine;
+
+#ifdef __SSE4_2__
+#include <emmintrin.h>
+#endif
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 
 enum class CommentType {
     PLUS_ONLY,     // Comment line contains only a '+' sign
     SAME_AS_ID,    // Comment line is the same as ID line
-    OTHER,         // Comment line is neither of the above, could be any other string including empty string
+    OTHER,         // Comment line is neither of the above
     UNKNOWN        // Unknown type
 };
 
-typedef struct {
+typedef struct Mapping {
     void set(uint8_t *_squashBuffer, uint32_t _squashBufferLen, uint8_t *_squashBuffCmplt, uint32_t __squashBuffCmpltLen, uint32_t _offset) {
         squashBuffer[0] = _squashBuffer;
         squashBufferLen[0] = _squashBufferLen;
@@ -66,9 +64,9 @@ typedef struct {
 } Mapping;
 
 
-class FastqActuator : public Actuator {
+class FastqCodecActuator : public CodecActuator {
 public:
-    FastqActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, Reference* pRef = nullptr): Actuator(inPtr, outPtr) {
+    FastqCodecActuator(RoughIOBlock* inPtr, RoughIOBlock* outPtr, PbgzEngine* engine = nullptr, Reference* pRef = nullptr): CodecActuator(inPtr, outPtr, engine) {
         idPosLength = 0;
         minBaseLength = INT32_MAX;
         maxBaseLength = 0;
@@ -90,12 +88,15 @@ public:
         baseMappedPairBuffer = nullptr;
         baseStripNBuffer = nullptr;
         baseNPosBuffer = nullptr;
-        baseLengthGen2Buffer = nullptr;
-        baseLengthGen3Buffer = nullptr;
         refeStretchBuffer = nullptr;
+        baseMatchRle = false;
+        baseMatchBlock = nullptr;
+        baseMatchBlockLen = 0;
+        baseMatchBlockOffset = 0;
+        baseLitBases = false;
     }
 
-    virtual ~FastqActuator() {
+    virtual ~FastqCodecActuator() {
         qualityDecoder.reset();
         baseDecoder.reset();
         commentDecoder.reset();
@@ -103,6 +104,7 @@ public:
 
         ioVecters.clear();
         MemoryUtil::safeFree(mappingBuffer);
+        MemoryUtil::safeFree(baseMatchBlock);
     }
 
     int32_t decompress() override ;
@@ -129,8 +131,7 @@ private:
 
     int32_t compressIdInSplit();
 
-    template <typename TCoder>
-    int32_t compressIdStream(coder_io* idIo, TCoder* idCoder, Json::Value& streamMeta, uint32_t& srcDataLen, int32_t splitSymIdx);
+    int32_t compressIdStream(coder_io* idIo, coder* idCoder, Json::Value& streamMeta, uint32_t& srcDataLen, int32_t splitSymIdx);
 
     int32_t compressBase();
 
@@ -144,11 +145,24 @@ private:
 
     int32_t initDecoder(RoughIOBlock* outputBlock);
 
-    void (FastqActuator::*mapping)(const uint8_t*, uint32_t, uint8_t*&, uint32_t&, uint64_t&, uint8_t&);
+    /* Rebuild the split match stream from the "m"/"mval" sub-streams into matchBlock. Returns 0, or -1 with the reason logged. */
+    int32_t initRleMatchStream(const Json::Value& metaStreams, uint32_t& id, uint32_t& readOffset);
+
+    /* One read's match bytes: from the rebuilt stream when split, else from its coder. Returns bytes read or a negative error. */
+    int32_t pullMatchBytes(uint8_t* dst, uint32_t len);
+
+    /* Decode one auxiliary sub-stream whole into dst; the coder and level come from the stream meta. */
+    int32_t decodeWholeStream(const Json::Value& streamMeta, const uint8_t* src, uint32_t srcLen,
+                              uint8_t* dst, uint32_t dstLen, const char* tag);
+
 
     void mappingFastqGen2(const uint8_t* base, uint32_t baseLength, uint8_t*& out, uint32_t& outLength, uint64_t& mappingPos, uint8_t& mappingDir);
 
-    void mappingFastQGen3(const uint8_t* base, uint32_t baseLength, uint8_t*& out, uint32_t& outLength, uint64_t& mappingPos, uint8_t& mappingDir);
+
+    // SIMD-optimized N character counting methods
+    static inline uint32_t countN_SSE2(const uint8_t* data, size_t length);
+    static inline uint32_t countN_Unrolled(const uint8_t* data, size_t length);
+    static inline uint32_t countN_Optimized(const uint8_t* data, size_t length);
 
 private:
     std::vector<uint8_t> idSplitSymbols;
@@ -168,7 +182,7 @@ private:
     std::vector<std::shared_ptr<coder_io>> ioVecters;
     std::shared_ptr<coder> baseDecoder;
     std::shared_ptr<coder> commentDecoder;
-    std::shared_ptr<coder_qual> qualityDecoder;
+    std::shared_ptr<qual_record_decoder> qualityDecoder;
 
     bool isGen2;
 
@@ -183,7 +197,19 @@ private:
     uint8_t* baseMappedPairBuffer;
     uint8_t* baseStripNBuffer;
     uint32_t* baseNPosBuffer;
-    uint16_t* baseLengthGen2Buffer;
-    uint32_t* baseLengthGen3Buffer;
     uint8_t* refeStretchBuffer;
+
+    /* Auxiliary columns of the reference layout, expanded once per block; the vectors own the storage the pointers point into. */
+    std::vector<uint32_t> baseNPosVec;
+    std::vector<uint32_t> baseLengthVec;
+    std::vector<uint64_t> baseMappedPosVec;
+
+    /* Whether this block's match stream arrived split into runs and values (see splitSeqMatchStream). */
+    bool baseMatchRle;
+    uint8_t* baseMatchBlock;
+    uint32_t baseMatchBlockLen;
+    uint32_t baseMatchBlockOffset;
+
+    /* Whether this block's "no match" records carry their own characters rather than two-bit codes. */
+    bool baseLitBases;
 };

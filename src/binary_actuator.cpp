@@ -2,36 +2,25 @@
  * binary_actuator.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include "binary_actuator.h"
 #include "coder_io.h"
 #include "coder_fc.h"
 #include "coder_bwt_cm.h"
-#include "utils/md5_util.h"
+#include "utils/checksum.h"
 #include "coder_json.h"
 #include "log/logger.h"
 
 
-int32_t BinaryActuator::compress() {
+int32_t BinaryCodecActuator::compress() {
     coder_io io (outBlockPtr->getCurrent(), outBlockPtr->getRemain());
+    CoderFactory::applyLevel(&io, CoderType::BWT_CM, engineCompressLevel());
     uint32_t srcLength = inBlockPtr->getDataLen();
     if (srcLength <= FC_MIN_LEN || srcLength > FC_MAX_LEN) {
         coder_bwt_cm coder(&io);
@@ -44,6 +33,10 @@ int32_t BinaryActuator::compress() {
     }
 
     outBlockPtr->setDataLen(io.data_len);
+    if (inBlockPtr->getBlockType() != BINARY) {
+        LOG_DEBUG("Reset block type to %d", BINARY);
+        inBlockPtr->setBlockType(BINARY);
+    }
 
     Json::Value subMeta;
     Json::Value meta;
@@ -52,9 +45,9 @@ int32_t BinaryActuator::compress() {
     subMeta["coder"] = io.meta;
     meta["streams"] = subMeta;
 
-    std::string md5;
-    calcMd5sum(md5, inBlockPtr->getBuffer(), inBlockPtr->getDataLen());
-    meta["md5"] = md5;
+    const std::string blockHash = checksumHex(
+        ChecksumType::FarmHash128, inBlockPtr->getBuffer(), (size_t)inBlockPtr->getDataLen());
+    setChecksumMeta(meta, ChecksumType::FarmHash128, blockHash);
 
     // Compress meta information
     coder_json metaCoder;
@@ -64,10 +57,11 @@ int32_t BinaryActuator::compress() {
         return -1;
     }
     outBlockPtr->setMetaLen((uint32_t)metaLength);
+    LOG_DEBUG("Compress binary from %d to %d.", srcLength, io.data_len);
     return 0;
 }
 
-int32_t BinaryActuator::decompress() {
+int32_t BinaryCodecActuator::decompress() {
     if (inBlockPtr == nullptr || outBlockPtr == nullptr) {
         LOG_ERROR("Invalid parameter , inBlockPtr or outBlockPtr is nullptr");
         return -1;
@@ -83,6 +77,11 @@ int32_t BinaryActuator::decompress() {
         LOG_ERROR("Dst length not match.");
         return -1;
     }
+    /* Size the output block for decSrcLen bytes before decoding, so expanded payloads cannot overflow it. */
+    if (0 != outBlockPtr->ensureCapacity(((size_t)decSrcLen) * 2)) {
+        LOG_ERROR("Binary decompress: cannot size output block for %u bytes", decSrcLen);
+        return -1;
+    }
     coder_io io(inBlockPtr->getBuffer(), inBlockPtr->getDataLen());
     if (meta["streams"]["coder"]["magic"] == "coder_bwt_cm") {
         coder_bwt_cm coder(&io);
@@ -96,15 +95,20 @@ int32_t BinaryActuator::decompress() {
         return -1;
     }
 
-    outBlockPtr->setDataLen(outBlockPtr->getDataLen() + decoderLen);
+    /* The binary block decodes to exactly decoderLen bytes; do not add to a stale
+       dataLen left in a reused output block. */
+    outBlockPtr->setDataLen(decoderLen);
     outBlockPtr->setBlockId(inBlockPtr->getBlockId());
     outBlockPtr->setBlockType(inBlockPtr->getBlockType());
     
-    // Check checksum of source content
-    std::string md5;
-    calcMd5sum(md5, outBlockPtr->getBuffer(), outBlockPtr->getDataLen());
-    if (md5 != meta["md5"].asString()) {
-        LOG_ERROR("check md5 failed, blockid = %d", outBlockPtr->getBlockId());
+    // Check checksum of source content (MD5 for old files, FarmHash128 for new ones)
+    ChecksumType checksumType = ChecksumType::MD5;
+    const std::string expected = getChecksumMeta(meta, checksumType);
+    const std::string actual = checksumHex(
+        checksumType, outBlockPtr->getBuffer(), (size_t)outBlockPtr->getDataLen());
+    if (expected.empty() || actual != expected) {
+        LOG_ERROR("checksum check failed, blockid = %d, method = %s",
+                  outBlockPtr->getBlockId(), checksumTypeName(checksumType));
         return -1;
     }
 

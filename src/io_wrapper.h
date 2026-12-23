@@ -2,66 +2,42 @@
  * io_wrapper.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 
 #pragma once
 
+#include "io_interface.h"
+#include "portable_file_io.h"
+
 #include <string>
-#include <fcntl.h>
-#include <sys/mman.h>
 #include <stdint.h>
+#include <cerrno>
 #include <htslib/bgzf.h>
 #include <isa-l/igzip_lib.h>
 #include <zlib.h>
+#include <cstring>
 
-enum class IOWhence {
-    IO_WHENCE_SET = 0,
-    IO_WHENCE_CUR = 1,
-    IO_WHENCE_END = 2, 
-};
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 
-class IOReader {
-public:
-    virtual int32_t openIO() = 0;
+// Architecture detection - header only, no optimizations yet
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(_X86_)
+    #define ARCH_X86_64
+    #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__aarch64__)
+    #define ARCH_ARM64
+    #include <arm_neon.h>
+#endif
 
-    virtual void closeIO() = 0;
-
-    virtual size_t readIO(void* pBuffer, size_t readSize) = 0;
-
-    virtual ~IOReader() {};
-
-    virtual size_t readLine(std::string& line) = 0;
-};
-
-class IOWriter {
-public:
-    virtual int32_t openIO() = 0;
-
-    virtual void closeIO() = 0;
-
-    virtual size_t writeIO(const void* pBuffer, size_t writeLen) = 0;
-
-    virtual ~IOWriter() {}
-};
-
+#if !defined(_WIN32)
 class FileOperator {
 public:
     friend class FileReader;
@@ -80,9 +56,9 @@ public:
 
     virtual ~FileOperator() {
         closeIO();
-    } 
+    }
 
-    int32_t seekIO(size_t seekOffset, IOWhence whence);
+    int32_t seekIO(uint64_t seekOffset, IOWhence whence);
 
 protected:
     int32_t mmapFile(size_t mapFileSize);
@@ -97,14 +73,14 @@ protected:
     int32_t openMode;
 };
 
-class FileReader : public IOReader {
+class FileReader : public IOReader, public SeekableReader {
 
 public:
-    int32_t openIO();
+    int32_t openIO() override;
 
-    void closeIO() {return fo.closeIO();}
+    void closeIO() override {return fo.closeIO();}
 
-    size_t readIO(void* pBuffer, size_t readSize);
+    size_t readIO(void* pBuffer, size_t readSize) override;
 
     size_t readLine(std::string& line) override;
 
@@ -115,15 +91,16 @@ public:
 
     void* getAt(size_t pos);
 
-    int32_t seekIO(uint64_t seekOffset, IOWhence whence = IOWhence::IO_WHENCE_SET) {
+    int32_t seekIO(uint64_t seekOffset,
+                   IOWhence whence = IOWhence::IO_WHENCE_SET) override {
         return fo.seekIO(seekOffset, whence);
     }
 
-    size_t getFileSize() {
+    size_t getFileSize() override {
         return fo.fileSize;
     }
 
-    size_t getCurrentPos() {
+    size_t getCurrentPos() override {
         return fo.position;
     }
 
@@ -131,7 +108,7 @@ private:
     FileOperator fo;
 };
 
-class FileWriter : public IOWriter {
+class FileWriter : public IOWriter, public SeekableWriter {
 public:
     int32_t openIO();
 
@@ -143,16 +120,27 @@ public:
         fo.openMode = O_RDWR | O_CREAT;
         fo.mapMode = PROT_READ|PROT_WRITE;
         mapSize = 0;
+        initialMapSize = 0;
     }
 
-    int32_t seekIO(size_t seekOffset, IOWhence whence = IOWhence::IO_WHENCE_SET) {
-        return fo.seekIO( seekOffset, whence);
+    int32_t seekIO(uint64_t seekOffset,
+                   IOWhence whence = IOWhence::IO_WHENCE_SET) override {
+        return fo.seekIO(seekOffset, whence);
     }
 
-    int32_t writeIOAt(size_t seekOffset, const void* pBuffer, size_t writeLen);
+    int32_t seekToEnd() override {
+        return fo.seekIO(fo.fileSize, IOWhence::IO_WHENCE_SET);
+    }
 
-    void flushIO() {
-        msync(fo.mappedAddress, fo.fileSize, MS_SYNC);
+    int32_t writeIOAt(size_t seekOffset, const void* pBuffer, size_t writeLen) override;
+
+    void flushIO() override {
+        if (fo.mappedAddress != nullptr && fo.fileSize > 0) {
+            /* Synchronous write-back: data must be durable before the call returns. */
+            if (0 != msync(fo.mappedAddress, fo.fileSize, MS_SYNC)) {
+                latchWriteError(errno);
+            }
+        }
     }
 
     ~FileWriter() {
@@ -160,26 +148,48 @@ public:
 
     size_t getMappedSize(size_t fileSize);
 
-    size_t getCurrentPos() {
+    size_t calculateNextMapSize();
+
+    size_t getCurrentPos() override {
         return fo.position;
+    }
+
+    size_t getFileSize() override {
+        return fo.fileSize;
     }
 
 protected:
     FileOperator fo;
     size_t mapSize;
+    size_t initialMapSize;
 };
+
+#endif  /* !_WIN32 */
+
+/*
+ * Default file implementation used by the engines.  Streaming is the default so
+ * resident memory stays bounded; define PBGZ_USE_MMAP_IO=1 to use the original
+ * mmap implementation on POSIX platforms.
+ */
+#if !defined(_WIN32) && defined(PBGZ_USE_MMAP_IO) && (PBGZ_USE_MMAP_IO)
+using DefaultFileReader = FileReader;
+using DefaultFileWriter = FileWriter;
+#else
+using DefaultFileReader = BufferedFileReader;
+using DefaultFileWriter = BufferedFileWriter;
+#endif
 
 class PipeReader : public IOReader {
 public:
     PipeReader() : lineBuffer(nullptr), bufferSize(0), bufferPos(0), bytesRead(0) { }
 
     // Pipe reading does not require open and close operations
-    int openIO() { return 0; }
-    void closeIO() { return; }
+    int openIO() override { return 0; }
+    void closeIO() override { return; }
 
-    size_t readIO(void* pBuffer, size_t readSize);
+    size_t readIO(void* pBuffer, size_t readSize) override;
     size_t readLine(std::string& line) override;
-    
+
     ~PipeReader();
 
 private:
@@ -217,6 +227,7 @@ public:
     size_t readIO(void* pBuffer, size_t readSize) override;
 
     size_t readLine(std::string& line) override;
+    size_t readLine(std::string& line, ChecksumStream* sink) override;
 
     void closeIO() override;
 
@@ -227,7 +238,7 @@ private:
     std::string gzFileName;
     BGZF* fpGz;
     uint32_t parallel;
-    
+
     // Buffer state management
     char* lineBuffer;      // Buffer pointer
     size_t bufferSize;     // Buffer size
@@ -273,6 +284,7 @@ public:
     size_t readIO(void* pBuffer, size_t readSize) override;
 
     size_t readLine(std::string& line) override;
+    size_t readLine(std::string& line, ChecksumStream* sink) override;
 
     void closeIO() override;
 
@@ -282,7 +294,7 @@ public:
 
 private:
     std::string gzFileName;
-    FileReader fileReader;
+    DefaultFileReader fileReader;
 
     struct inflate_state isalState;
     struct isal_gzip_header isalHeader;
@@ -297,7 +309,7 @@ private:
     char* lineBuffer;      // Buffer pointer
     size_t bufferSize;     // Buffer size
     size_t bufferPos;      // Current buffer position
-    ssize_t bytesRead;     // Number of bytes read this time
+    size_t bytesRead;     // Number of bytes read this time
 
     // Helper function
     bool readMoreDataAndReset(uint8_t* isalIn, uint32_t isalInLen, uint8_t* isalOut, uint32_t isalOutLen, bool isMultipleHeaders);
@@ -315,14 +327,14 @@ public:
     size_t readLine(std::string& line) override;
 
     void closeIO() override;
-    
+
     ~GzPipeReader() {
         closeIO();
     }
 private:
     BGZF* fpGz;
     uint32_t parallel;
-    
+
     // Buffer state management
     char* lineBuffer;      // Buffer pointer
     size_t bufferSize;     // Buffer size
@@ -339,7 +351,7 @@ public:
     size_t writeIO(const void* pBuffer, size_t writeLen) override;
 
     void closeIO() override;
-    
+
     ~GzPipeWriter() {
         closeIO();
     }
@@ -362,14 +374,14 @@ public:
     }
 private:
     PipeReader pipeReader;
-    
+
     // ISAL decompression state
     struct inflate_state state;
     bool stateInitialized;
-    
+
     // ISAL gzip header
     struct isal_gzip_header gzipHeader;
-    
+
     // Buffers
     uint8_t* inputBuffer;
     uint8_t* outputBuffer;
@@ -378,7 +390,7 @@ private:
     size_t outputBufferSize;
     size_t remainingBufferSize;
     size_t remainingSize;
-    
+
     // Status flags
     bool streamEnded;
 };

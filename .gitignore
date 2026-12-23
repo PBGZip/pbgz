@@ -23,6 +23,8 @@
 # other
 *.DS_Store
 Thumbs.db
+# Resource-fork sidecars macOS generates per file on exFAT/NTFS volumes; `git add <dir>` would pick them up
+._*
 
 # IDE files
 .vscode/
@@ -161,7 +163,46 @@ release-release-profile/
 # Test data directories
 test-data/
 
-
-
 # File
 pbgz
+
+#MCP config
+*mcprules*
+
+ # Gradle
+.gradle/
+ci/.gradle/**
+ci/.gradle/
+# Gradle wrapper jar is intentionally not committed
+ci/gradle/wrapper/gradle-wrapper.jar
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Development files
+.clinerules
+memory-bank/
+memory-bank/*
+
+
+# Test data files must not be committed
+test/*.sam
+test/*.pbgz
+test/*.fastq
+test/*.cram
+test/*.gz
+test/*.fa
+test/*.fai
+test/*.ni
+test/con_sorted*
+test/bt_*
+test/a1.*
+test/.*
+
+# Local memorybank / algorithm notes (kept out of version control)
+docs/MEMORYBANK.md
+docs/compression_algorithms.md

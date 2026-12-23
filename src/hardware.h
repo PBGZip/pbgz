@@ -2,33 +2,21 @@
  * hardware.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
 
 /* Instruction set detection */
 
-#include <stdio.h>
 #include <stdint.h>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <emmintrin.h>
-#include <exception>
 
 #define CPUID_REGION_SHIFT_POS 0
 #define CPUID_REGION_SHIFT_REG 10
@@ -146,3 +134,41 @@ private:
         return 0;
     }
 };
+
+/*
+ * Whether the ISA-L accelerated gzip reader (FastGzFileReader) is usable.
+ * On x86 it needs the SSE4.2/AVX2 feature set probed above; on AArch64 the
+ * bundled ISA-L is built with NEON inflate kernels (igzip_inflate_*_arm64,
+ * igzip_decode_huffman_code_block_aarch64, ...) so it is always usable there.
+ */
+static inline bool useIsalGzReader()
+{
+    return Hardware::isSupportSimd();
+}
+
+#else
+/* ARM / other architectures: no x86 SIMD */
+class Hardware
+{
+public:
+    Hardware() {}
+    static bool isSupportSimd()
+    {
+        return false;
+    }
+};
+
+/*
+ * AArch64 builds link an ISA-L static archive that carries NEON/AArch64
+ * deflate+inflate kernels, so the accelerated gzip reader is always usable.
+ * (x86_64 decides at runtime via CPUID in the branch above.)
+ */
+static inline bool useIsalGzReader()
+{
+#if defined(__aarch64__)
+    return true;
+#else
+    return false;
+#endif
+}
+#endif

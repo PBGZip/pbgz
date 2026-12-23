@@ -2,31 +2,25 @@
  * reference.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
-#include <fstream>
+#include <algorithm>   /* std::sort */
+#include <atomic>
+#include <cstring>
+#include <cstdio>      /* rename/remove */
+#include <sys/stat.h>  /* stat/chmod */
+#include <fcntl.h>     /* open */
+#include <unistd.h>    /* getpid */
+#include "profile_stats.h"
 #include <utility>
 
 #include "spinlock/spinlock-pthread.h"
 #include "city.h"
-#include "cfgpath/cfgpath.h"
 #include "utils/md5_util.h"
 #include "reference.h"
 #include "pbgz_errno.h"
@@ -36,23 +30,113 @@
 #include "utils/memory_util.h"
 #include "coder_json.h"
 #include "utils/path_util.h"
-#include "utils/file_lock.h"
 #include "pbgz_manager.h"
 #include "actg.h"
-#ifdef __SSE4_2__
 #include "hardware.h"
-#endif
 
-Reference::Reference(const std::string& fastaName, uint32_t threadNum) {
-    // Initialize all pointers to nullptr to avoid wild pointers
+namespace {
+
+/* Stream a FASTA from an IOReader without holding the whole reference in memory.
+   Sequence lines are delivered as contiguous base runs after CR/LF removal; raw
+   chunks include headers/newlines so callers can compute the FASTA checksum. */
+template <typename HeaderFn, typename SequenceFn, typename RawFn>
+bool parseFastaChunks(IOReader* reader, HeaderFn onHeader, SequenceFn onSequence,
+                      RawFn onRaw) {
+    if (reader == nullptr) {
+        return false;
+    }
+    std::vector<uint8_t> readBuf(4u << 20);
+    bool atLineStart = true;
+    bool inHeader = false;
+    bool headerNameDone = false;
+    std::string headerName;
+    for (;;) {
+        const size_t nread = reader->readIO(readBuf.data(), readBuf.size());
+        if (nread == (size_t)-1) {
+            return false;
+        }
+        if (nread == 0) {
+            break;
+        }
+        if (!onRaw(readBuf.data(), nread)) {
+            return false;
+        }
+        const uint8_t* p = readBuf.data();
+        size_t i = 0;
+        while (i < nread) {
+            if (inHeader) {
+                while (i < nread) {
+                    const uint8_t c = p[i++];
+                    if (c == '\n') {
+                        if (!onHeader(headerName)) return false;
+                        inHeader = false;
+                        atLineStart = true;
+                        break;
+                    }
+                    if (!headerNameDone) {
+                        if (c == ' ' || c == '\t' || c == '\r') {
+                            headerNameDone = true;
+                        } else {
+                            headerName.push_back((char)c);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (atLineStart) {
+                if (p[i] == '\n') { ++i; atLineStart = true; continue; }
+                if (p[i] == '\r') { ++i; continue; }
+                if (p[i] == '>') {
+                    ++i;
+                    inHeader = true;
+                    headerNameDone = false;
+                    headerName.clear();
+                    continue;
+                }
+                atLineStart = false;
+            }
+            const void* nl = memchr(p + i, '\n', nread - i);
+            const size_t lineSpan = nl ? (size_t)((const uint8_t*)nl - (p + i)) : (nread - i);
+            const size_t lineEnd = i + lineSpan;
+            if (memchr(p + i, '\r', lineSpan) == nullptr) {
+                if (lineEnd > i && !onSequence(p + i, lineSpan)) return false;
+            } else {
+                size_t start = i;
+                for (size_t k = i; k < lineEnd; ++k) {
+                    if (p[k] == '\r') {
+                        if (k > start && !onSequence(p + start, k - start)) return false;
+                        start = k + 1;
+                    }
+                }
+                if (lineEnd > start && !onSequence(p + start, lineEnd - start)) return false;
+            }
+            if (nl != nullptr) {
+                i = lineEnd + 1;
+                atLineStart = true;
+            } else {
+                i = nread;
+            }
+        }
+    }
+    if (inHeader && !onHeader(headerName)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+Reference::Reference(const std::string& fastaName, uint32_t threadNum, ChecksumType checksumType)
+    : fastaChecksumType(checksumType) {
+    // Initialize pointers to nullptr
     refGeneSquash = nullptr;
     refGeneSquashlen = 0;
     hashBucketCnt = nullptr;
     hashTableBuffer = nullptr;
     refGeneSquashMatched = nullptr;
     refGeneSquashMatchedlen = 0;
-    
-    // Set reference genome file path and thread count
+
+    // Set reference file path and thread count
     refGeneFile = fastaName;
     parallel = threadNum;
     guardBar = nullptr;
@@ -77,8 +161,17 @@ int32_t Reference::referencCheck() {
     return pbgz::PBGZ_ERR_OK;
 }
 
+Reference::SquashCacheState::~SquashCacheState() {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
 Reference::~Reference() {
-    // Free all dynamically allocated memory to avoid memory leaks
+    /* Join the background checksum pass before teardown, or its thread would outlive the object. */
+    ensureFastaInfo();
+    // Free allocated memory
     MemoryUtil::safeFree(refGeneSquash);
     MemoryUtil::safeFree(hashBucketCnt);
     MemoryUtil::safeFree(hashTableBuffer);
@@ -86,94 +179,529 @@ Reference::~Reference() {
     MemoryUtil::safeDeleteClass(guardBar);
 }
 
-bool Reference::initSquashByNiFile() {
-    std::string niFileName;
-    getNiFileFromReference(niFileName);
-    fprintf(stderr, "Reference index path: %s\n", niFileName.c_str());
-    if (!isNiFileValid(niFileName)) {
-        fprintf(stderr, "Begin to make ni file...\n");
-        if(!makeNiFile(niFileName)) {
-            LOG_ERROR("Make ni file failed.");
-            return false;
-        }
-        if (!isNiFileValid(niFileName)) {
-            LOG_ERROR("Check ni file failed after maked. niFileName = %s.", niFileName.c_str());
-            return false;
-        }
-    } 
+/* Index identity name: the reference basename with a trailing gzip suffix
+   removed.  The index stores the decompressed squash, so an index built from
+   ref.fa must serve -r ref.fa.gz too (and the other way round). */
+static std::string niReferenceIdentity(const std::string& path) {
+    std::string name = PathUtil::getFileName(path);
+    if (name.size() > 3 && name.compare(name.size() - 3, 3, ".gz") == 0) {
+        name.resize(name.size() - 3);
+    } else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".bgz") == 0) {
+        name.resize(name.size() - 4);
+    } else if (name.size() > 5 && name.compare(name.size() - 5, 5, ".gzip") == 0) {
+        name.resize(name.size() - 5);
+    }
+    return name;
+}
 
-    FileReader niReader(niFileName);
+/* Read the whole index, verify its checksum, and detach from disk. */
+bool Reference::loadFromNiFile(const std::string& niFile) {
+    const int64_t magicLen = (int64_t)PBGZ_FILE_MAGIC.length();
+    const int64_t headerLen = magicLen + 3 + 2 + (int64_t)sizeof(int64_t);
+    uint8_t* image = nullptr;
+
+    /* An unusable index is not fatal: warn and fall back to the FASTA. */
+    auto reject = [&](const std::string& why) {
+        MemoryUtil::safeFree(image);
+        fprintf(stderr, "warning: index %s is unusable (%s), building the index from %s instead.\n",
+                niFile.c_str(), why.c_str(), refGeneFile.c_str());
+        LOG_WARNING("ni file %s rejected: %s", niFile.c_str(), why.c_str());
+        return false;
+    };
+
+    DefaultFileReader niReader(niFile);
     if (0 != niReader.openIO()) {
-        LOG_ERROR("Open ni file %s failed.", niFileName.c_str());
-        return false;
+        return reject("cannot be opened");
     }
 
-    uint8_t buffer[4096];
-    // Read magic number
-    int64_t readLen = niReader.readIO(buffer, PBGZ_FILE_MAGIC.length());
-    int64_t buffOffset = readLen;
-    if (readLen != (int64_t)PBGZ_FILE_MAGIC.length() || 0 != memcmp(PBGZ_FILE_MAGIC.c_str(), buffer, PBGZ_FILE_MAGIC.length())) {
-        LOG_ERROR("ni file format error in file magic header.");
-        return false;
+    const int64_t fileSize = niReader.getFileSize();
+    if (fileSize <= headerLen) {
+        niReader.closeIO();
+        return reject("too short to be an index");
     }
 
-    // Read version number
-    readLen =  niReader.readIO(buffer, 3);
-    buffOffset += readLen;
-    if (readLen != 3) {
-        LOG_ERROR("ni file format error in file version.");
-        return false;
+    image = MemoryUtil::safeAlloc<uint8_t>(fileSize);
+    if (image == nullptr) {
+        niReader.closeIO();
+        return reject("cannot be loaded into memory");
     }
 
-    readLen = niReader.readIO(buffer, 2);
-    buffOffset += readLen;
-    if (readLen != 2 || 0 != memcmp(buffer, "ni", 2)) {
-        LOG_ERROR("ni file format error in magic.");
-        return false;
+    const int64_t readLen = niReader.readIO(image, fileSize);
+    niReader.closeIO();
+    if (readLen != fileSize) {
+        return reject("is being written or was truncated while reading");
     }
 
-    int64_t dataLen;
-    readLen = niReader.readIO(&dataLen, sizeof(dataLen));
-    buffOffset += readLen;
-    if (readLen != sizeof(int64_t)) {
-        LOG_ERROR("ni file format error in meta offset.");
-        return false;
+    if (0 != memcmp(image, PBGZ_FILE_MAGIC.c_str(), magicLen)) {
+        return reject("is not a pbgz index");
     }
 
+    int64_t squashOff = 0;
+    int64_t dataLen = 0;
+    int64_t metaOff = 0;
+    int64_t metaLen = 0;
+    if (0 == memcmp(image + magicLen + 3, "ni2", 3)) {
+        const int64_t h = magicLen + 3 + 3 + 16;
+        int64_t idxLen = 0;
+        memcpy(&idxLen, image + magicLen + 3 + 3, sizeof(idxLen));
+        memcpy(&dataLen, image + magicLen + 3 + 3 + 8, sizeof(dataLen));
+        if (fileSize <= h || idxLen < 0 || dataLen <= 0 ||
+            h + idxLen + dataLen >= fileSize) {
+            return reject("declares an NI v2 layout that does not fit the file");
+        }
+        squashOff = h + idxLen;
+        metaOff = squashOff + dataLen;
+        metaLen = fileSize - metaOff;
+    } else if (0 == memcmp(image + magicLen + 3, "ni", 2)) {
+        const int64_t h = magicLen + 3 + 2 + (int64_t)sizeof(int64_t);
+        memcpy(&dataLen, image + magicLen + 3 + 2, sizeof(dataLen));
+        if (dataLen <= 0 || dataLen >= fileSize - h) {
+            return reject("declares a payload length that does not fit the file");
+        }
+        squashOff = h;
+        metaOff = h + dataLen;
+        metaLen = fileSize - metaOff;
+    } else {
+        return reject("is not a pbgz index");
+    }
+
+    Json::Value niMeta;
+    try {
+        coder_json cmCoder;
+        cmCoder.decoder(image + metaOff, metaLen, niMeta);
+    } catch (const std::exception& e) {
+        return reject(std::string("carries unreadable metadata: ") + e.what());
+    }
+
+    /* The index must have been built from the reference selected by -r.  The
+       squash is built from the decompressed bases, so the .gz/plain spellings of
+       the same reference are interchangeable. */
+    const std::string wantName = PathUtil::getFileName(refGeneFile);
+    const std::string haveName = niMeta["refe_name"].asString();
+    if (niReferenceIdentity(haveName) != niReferenceIdentity(wantName)) {
+        return reject("was built from '" + haveName + "', not from '" + wantName + "'");
+    }
+
+    /* Old indexes have no marker: use MD5 for them. */
+    ChecksumType niChecksumType = checksumTypeFromName(
+        niMeta.isMember(kChecksumMethodKey) ? niMeta[kChecksumMethodKey].asString()
+                                            : std::string());
+    const char* niHashKey = (niChecksumType == ChecksumType::FarmHash128)
+                                ? "ni_data_hash" : "ni_data_md5";
+    const std::string expectHash =
+        niMeta.isMember(niHashKey) ? niMeta[niHashKey].asString() : std::string();
+    if (expectHash.empty()) {
+        return reject("carries no payload checksum");
+    }
+    const std::string actualHash =
+        checksumHex(niChecksumType, image + squashOff, (size_t)dataLen);
+    if (expectHash != actualHash) {
+        return reject("failed its own checksum, it was modified or written concurrently");
+    }
+
+    memmove(image, image + squashOff, dataLen);
+    refGeneSquash = image;
     refGeneSquashlen = dataLen;
+    const ChecksumType refeChecksumType = checksumTypeFromName(
+        niMeta.isMember("refe_hashmethod") ? niMeta["refe_hashmethod"].asString()
+                                           : std::string());
+    fastaChecksumType = refeChecksumType;
+    const char* fastaHashKey = (refeChecksumType == ChecksumType::FarmHash128)
+                                   ? "refe_orgfile_hash" : "refe_orgfile_md5";
+    fastaChecksum = niMeta.isMember(fastaHashKey) ? niMeta[fastaHashKey].asString()
+                                                  : std::string();
+    fastaLength = niMeta["refe_len"].asInt64();
+    /* Restore the contig list written by makeref, so the reference/@SQ check in
+       referenceLinesUpWithHeader() behaves exactly as for a FASTA-backed load.
+       Indexes written by older pbgz have no such field: read the list from the
+       reference FASTA and write it back into the index (see below). */
+    refSequences.clear();
+    if (niMeta.isMember("refe_seqs") && niMeta["refe_seqs"].isArray()) {
+        const Json::Value& seqs = niMeta["refe_seqs"];
+        refSequences.reserve(seqs.size());
+        for (Json::ArrayIndex i = 0; i < seqs.size(); ++i) {
+            const Json::Value& e = seqs[i];
+            if (!e.isArray() || e.size() != 3) {
+                continue;
+            }
+            refSequences.emplace_back(e[0].asString(), e[1].asUInt64(), e[2].asUInt64());
+        }
+    } else {
+        /* Index written by an older pbgz: it carries no contig list, so read the
+           names/offsets/lengths from the reference FASTA (-r) instead.  Only the
+           headers and line lengths are parsed; the squash still comes from the
+           index.  Then write the list back into the index so later runs do not
+           touch the FASTA at all.  If the FASTA cannot be read, fall back to the
+           historical behaviour (unverifiable -> accepted) with a warning. */
+        if (loadSequenceSpansFromFasta()) {
+            if (rewriteNiFileWithContigNames(niFile, niChecksumType, expectHash)) {
+                fprintf(stderr, "Updated index %s with the contig list read from %s.\n",
+                        niFile.c_str(), refGeneFile.c_str());
+            } else {
+                fprintf(stderr, "note: index %s carries no contig names and could not be "
+                                "rewritten; the list was read from %s for this run only.\n",
+                        niFile.c_str(), refGeneFile.c_str());
+            }
+        } else {
+            fprintf(stderr, "warning: index %s carries no contig names and %s could not be read; "
+                            "the reference/@SQ check is skipped for this run.\n",
+                    niFile.c_str(), refGeneFile.c_str());
+        }
+    }
+    loadedFromNi = true;
+
+    fprintf(stderr, "Using index %s for reference %s (verified in memory).\n",
+            niFile.c_str(), refGeneFile.c_str());
+    return true;
+}
+
+/* NI-backed demand load: read only the header, the tail metadata (and the v2 index),
+   then serve squash bytes with seek+read through a small block cache.  This is the
+   squash analogue of CRAM's load_ref_portion(): the reference is never mapped or
+   fully read, and the whole-payload checksum is skipped (the archive carries its own). */
+bool Reference::loadFromNiFileDemand(const std::string& niFile) {
+    int fd = open(niFile.c_str(), O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "warning: cannot open index %s; falling back to %s.\n",
+                niFile.c_str(), refGeneFile.c_str());
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    const int64_t fileSize = (int64_t)st.st_size;
+    const int64_t magicLen = (int64_t)PBGZ_FILE_MAGIC.length();
+    uint8_t head[64] = {0};
+    const int64_t want = std::min<int64_t>(fileSize, (int64_t)sizeof(head));
+    if (pread(fd, head, (size_t)want, 0) != want ||
+        memcmp(head, PBGZ_FILE_MAGIC.c_str(), magicLen) != 0) {
+        close(fd);
+        return false;
+    }
+    const bool ni2 = (want >= magicLen + 6 && memcmp(head + magicLen + 3, "ni2", 3) == 0);
+    const bool ni1 = (want >= magicLen + 5 && memcmp(head + magicLen + 3, "ni", 2) == 0);
+    if (!ni2 && !ni1) {
+        close(fd);
+        return false;
+    }
+
+    int64_t squashOff = 0, squashLen = 0, metaOff = 0, metaLen = 0;
+    if (ni2) {
+        int64_t idxLen = 0;
+        memcpy(&idxLen, head + magicLen + 3 + 3, sizeof(idxLen));
+        memcpy(&squashLen, head + magicLen + 3 + 3 + 8, sizeof(squashLen));
+        const int64_t headerLen = magicLen + 3 + 3 + 16;
+        if (idxLen < 0 || squashLen <= 0 || headerLen + idxLen + squashLen > fileSize) {
+            close(fd);
+            return false;
+        }
+        squashOff = headerLen + idxLen;
+        metaOff = squashOff + squashLen;
+        metaLen = fileSize - metaOff;
+    } else {
+        int64_t dataLen = 0;
+        memcpy(&dataLen, head + magicLen + 3 + 2, sizeof(dataLen));
+        const int64_t headerLen = magicLen + 3 + 2 + 8;
+        if (dataLen <= 0 || headerLen + dataLen > fileSize) {
+            close(fd);
+            return false;
+        }
+        squashOff = headerLen;
+        squashLen = dataLen;
+        metaOff = headerLen + dataLen;
+        metaLen = fileSize - metaOff;
+    }
+    if (metaLen <= 0) {
+        close(fd);
+        return false;
+    }
+    std::vector<uint8_t> meta((size_t)metaLen);
+    if (pread(fd, meta.data(), (size_t)metaLen, metaOff) != metaLen) {
+        close(fd);
+        return false;
+    }
+    Json::Value niMeta;
+    try {
+        coder_json cmCoder;
+        cmCoder.decoder(meta.data(), metaLen, niMeta);
+    } catch (const std::exception&) {
+        close(fd);
+        return false;
+    }
+
+    const std::string wantName = PathUtil::getFileName(refGeneFile);
+    const std::string haveName = niMeta["refe_name"].asString();
+    if (niReferenceIdentity(haveName) != niReferenceIdentity(wantName)) {
+        close(fd);
+        return false;
+    }
+
+    refGeneSquash = nullptr;
+    refGeneSquashlen = squashLen;
+    {
+        auto st = std::make_shared<SquashCacheState>();
+        st->fd = fd;
+        st->squashOffset = squashOff;
+        st->squashLen = squashLen;
+        squashCacheState = st;
+    }
+
+    const ChecksumType refeChecksumType = checksumTypeFromName(
+        niMeta.isMember("refe_hashmethod") ? niMeta["refe_hashmethod"].asString()
+                                           : std::string());
+    fastaChecksumType = refeChecksumType;
+    const char* fastaHashKey = (refeChecksumType == ChecksumType::FarmHash128)
+                                   ? "refe_orgfile_hash" : "refe_orgfile_md5";
+    fastaChecksum = niMeta.isMember(fastaHashKey) ? niMeta[fastaHashKey].asString()
+                                                  : std::string();
+    fastaLength = niMeta["refe_len"].asInt64();
+    refSequences.clear();
+    if (niMeta.isMember("refe_seqs") && niMeta["refe_seqs"].isArray()) {
+        const Json::Value& seqs = niMeta["refe_seqs"];
+        refSequences.reserve(seqs.size());
+        for (Json::ArrayIndex i = 0; i < seqs.size(); ++i) {
+            const Json::Value& e = seqs[i];
+            if (!e.isArray() || e.size() != 3) {
+                continue;
+            }
+            refSequences.emplace_back(e[0].asString(), e[1].asUInt64(), e[2].asUInt64());
+        }
+    }
+    loadedFromNi = true;
+    fprintf(stderr, "Using index %s for reference %s (demand read, %lld MB squash, %lld MB blocks).\n",
+            niFile.c_str(), refGeneFile.c_str(), (long long)(squashLen >> 20),
+            (long long)((squashCacheState ? squashCacheState->blockBytes : 0) >> 20));
+    return true;
+}
+
+bool Reference::initSquashFromFasta() {
+    /* Hash the FASTA while the squash is built when the uncompressed length is
+       known in advance: Fingerprint128 mixes the length into its state, and a
+       plain file or a single-member gzip trailer provides it.  Unusual gzip
+       streams (multi-member, wrapped past 4 GiB) fall back to the old
+       background pass, which decompresses the file a second time. */
+    const bool isGz = PathUtil::isGzFile(refGeneFile);
+    int64_t totalLen = 0;
+    bool inlineChecksum = (fastaChecksumType == ChecksumType::MD5);
+    if (!inlineChecksum) {
+        if (isGz) {
+            totalLen = PathUtil::getGzUncompressedSize(refGeneFile);
+            inlineChecksum = totalLen > 0;
+        } else {
+            totalLen = PathUtil::getFileSize(refGeneFile);
+            inlineChecksum = totalLen >= 0;
+        }
+    }
+
+    std::unique_ptr<ChecksumStream> checksumStream;
+    if (inlineChecksum) {
+        checksumStream = std::make_unique<ChecksumStream>(fastaChecksumType,
+                                                          (uint64_t)totalLen);
+    } else {
+        checksumJob = std::make_shared<ChecksumJob>();
+        const std::string checksumInput = refGeneFile;
+        const ChecksumType checksumType = fastaChecksumType;
+        std::shared_ptr<ChecksumJob> job = checksumJob;
+        job->thread = std::thread([job, checksumInput, checksumType]() {
+            calculateReferenceChecksum(checksumInput, checksumType, job->value, job->len);
+        });
+    }
+
+    std::unique_ptr<IOReader> reader = createIOReader(refGeneFile);
+    if (reader == nullptr || reader->openIO() != 0) {
+        ensureFastaInfo();
+        LOG_ERROR("Failed to open reference FASTA: %s", refGeneFile.c_str());
+        return false;
+    }
+
+    /* Build squash in memory: 4 bases per byte (2 bits each). */
+    std::vector<uint8_t> squash;
+    {
+        const int64_t expectLen = (totalLen > 0) ? totalLen : PathUtil::getFileSize(refGeneFile);
+        squash.reserve(expectLen > 0 ? (size_t)(expectLen / 4 + 1024) : 1024);
+    }
+
+    uint8_t cacheActg[4];
+    uint32_t cacheLen = 0;
+    std::string line;
+
+    /* Base offset at which the next record starts. */
+    uint64_t baseCount = 0;
+    refSequences.clear();
+
+    while (reader->readLine(line, checksumStream.get()) > 0) {
+        if (line.empty()) continue;
+        if (line[0] == '>') {
+            /* Record name: first whitespace-delimited token of the header. */
+            const size_t nameEnd = line.find_first_of(" \t", 1);
+            refSequences.emplace_back(line.substr(1, nameEnd - 1), baseCount);
+            continue;
+        }
+
+        uint32_t lineLen = (uint32_t)line.length();
+        uint32_t pos = 0;
+        baseCount += lineLen;
+
+        if (cacheLen > 0) {
+            uint32_t need = 4 - cacheLen;
+            uint32_t take = (lineLen < need) ? lineLen : need;
+            memcpy(cacheActg + cacheLen, line.c_str(), take);
+            cacheLen += take;
+            pos += take;
+            if (cacheLen == 4) {
+                uint8_t ch;
+                actgSquash(cacheActg, 4, &ch);
+                squash.push_back(ch);
+                cacheLen = 0;
+            }
+        }
+
+        uint32_t remaining = lineLen - pos;
+        uint32_t aligned = remaining >> 2 << 2;
+        if (aligned > 0) {
+            /* Convert the aligned part straight into the squash tail. */
+            const size_t at = squash.size();
+            squash.resize(at + (aligned >> 2));
+            actgSquash((const uint8_t*)(line.c_str() + pos), aligned, squash.data() + at);
+            pos += aligned;
+        }
+
+        uint32_t tail = remaining - aligned;
+        if (tail > 0) {
+            memcpy(cacheActg, line.c_str() + pos, tail);
+            cacheLen = tail;
+        }
+    }
+
+    if (cacheLen > 0) {
+        uint8_t ch = 0;
+        for (uint32_t n = 0; n < cacheLen; n++) {
+            ch |= ((cacheActg[n] & 0x06) >> 1) << (6 - (n << 1));
+        }
+        squash.push_back(ch);
+    }
+
+    if (checksumStream != nullptr) {
+        const uint64_t fed = checksumStream->size();
+        fastaChecksum = checksumStream->finish();
+        fastaLength = (int64_t)fed;
+        if (fastaChecksumType == ChecksumType::FarmHash128 &&
+            totalLen > 0 && fed != (uint64_t)totalLen) {
+            /* The length guessed from stat/ISIZE was wrong (or the file changed);
+               redo with the length that was actually read. */
+            LOG_ERROR("Reference %s length changed while hashing; re-reading.",
+                      refGeneFile.c_str());
+            calculateReferenceChecksum(refGeneFile, fastaChecksumType,
+                                       fastaChecksum, fastaLength, (int64_t)fed);
+        }
+    }
+
+    /* Fill each record's length now that the next record's offset (or the end) is known. */
+    for (size_t i = 0; i < refSequences.size(); ++i) {
+        const uint64_t end = (i + 1 < refSequences.size()) ? refSequences[i + 1].offset : baseCount;
+        refSequences[i].length = end - refSequences[i].offset;
+    }
+
+    refGeneSquashlen = (int64_t)squash.size();
     refGeneSquash = MemoryUtil::safeAlloc<uint8_t>(refGeneSquashlen);
+    reader->closeIO();
     if (refGeneSquash == nullptr) {
         return false;
     }
-    readLen = niReader.readIO(refGeneSquash, refGeneSquashlen);
-    buffOffset += readLen;
-    if (readLen != refGeneSquashlen) {
-        LOG_ERROR("ni file check failed in data.");
-        return false;
-    }
-
-    int64_t metaLen = niReader.getFileSize() - buffOffset;
-    uint8_t* metaBuf = buffer;
-    if (metaLen > 4096) {
-        metaBuf = MemoryUtil::safeAlloc<uint8_t>(metaLen);
-        if (metaBuf == nullptr) {
-            return false;
-        }
-    }
-    readLen = niReader.readIO(metaBuf, metaLen);
-    if (readLen != metaLen) {
-        LOG_ERROR("ni file check failed meta.");
-        return false;
-    }
-
-    coder_json cmCoder;
-    Json::Value niMeta;
-    cmCoder.decoder(metaBuf, metaLen, niMeta);
-    if (metaBuf != buffer) {
-       MemoryUtil::safeFree(metaBuf);
-    }
-    fastaChecksum = niMeta["refe_orgfile_md5"].asString();
+    memcpy(refGeneSquash, squash.data(), refGeneSquashlen);
     return true;
+}
+
+/* Rewrite an index that predates the contig list.  The squash and its checksum
+   are unchanged; only the metadata is regenerated (now including refe_seqs), so
+   the FASTA is never scanned again for this index.  Written to a temp file and
+   renamed, so an interrupted upgrade leaves the original intact. */
+bool Reference::rewriteNiFileWithContigNames(const std::string& niFile,
+                                             ChecksumType niChecksumType,
+                                             const std::string& niDataHash) {
+    const std::string tmpFile = niFile + ".tmp." + std::to_string((long long)getpid());
+
+    struct stat st;
+    const bool haveMode = (::stat(niFile.c_str(), &st) == 0);
+
+    DefaultFileWriter writer(tmpFile);
+    if (writer.openIO() != 0) {
+        return false;
+    }
+
+    int64_t offset = 0;
+    if (!writeNiFileHeader(writer, offset)) {
+        writer.closeIO();
+        ::remove(tmpFile.c_str());
+        return false;
+    }
+    writer.writeIO(refGeneSquash, refGeneSquashlen);
+    if (!writeNiFileMetadata(writer, niChecksumType, niDataHash,
+                             fastaChecksumType, fastaChecksum, fastaLength)) {
+        writer.closeIO();
+        ::remove(tmpFile.c_str());
+        return false;
+    }
+    writer.closeIO();
+    if (writer.getWriteError() != 0) {
+        ::remove(tmpFile.c_str());
+        return false;
+    }
+    if (haveMode) {
+        ::chmod(tmpFile.c_str(), st.st_mode & 07777);
+    }
+    if (::rename(tmpFile.c_str(), niFile.c_str()) != 0) {
+        ::remove(tmpFile.c_str());
+        return false;
+    }
+    return true;
+}
+
+/* Fill names/offsets/lengths from the FASTA without building the squash or the
+   checksum.  Used when an NI index written by an older pbgz carries no contig
+   list: the check in referenceLinesUpWithHeader() must still see the real list. */
+bool Reference::loadSequenceSpansFromFasta() {
+    std::unique_ptr<IOReader> reader = createIOReader(refGeneFile);
+    if (reader == nullptr || reader->openIO() != 0) {
+        return false;
+    }
+
+    std::vector<SequenceSpan> spans;
+    std::string line;
+    uint64_t baseCount = 0;
+    while (reader->readLine(line) > 0) {
+        if (line.empty()) continue;
+        if (line[0] == '>') {
+            const size_t nameEnd = line.find_first_of(" \t", 1);
+            spans.emplace_back(line.substr(1, nameEnd - 1), baseCount);
+            continue;
+        }
+        baseCount += line.length();
+    }
+    reader->closeIO();
+
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const uint64_t end = (i + 1 < spans.size()) ? spans[i + 1].offset : baseCount;
+        spans[i].length = end - spans[i].offset;
+    }
+    refSequences.swap(spans);
+    return !refSequences.empty();
+}
+
+/* Join the background checksum pass (once) and publish its result into the members. */
+void Reference::ensureFastaInfo() {
+    if (!checksumJob || checksumJob->joined) {
+        return;
+    }
+    if (checksumJob->thread.joinable()) {
+        checksumJob->thread.join();
+    }
+    fastaChecksum = checksumJob->value;
+    fastaLength = checksumJob->len;
+    checksumJob->joined = true;
+    checksumJob.reset();
 }
 
 uint8_t* Reference::initSquashByStream(int64_t squashLength) {
@@ -182,392 +710,250 @@ uint8_t* Reference::initSquashByStream(int64_t squashLength) {
     return refGeneSquash;
 }
 
-bool Reference::isNiFileValid(const std::string& niFileName) {
-    char cfgdir[MAX_PATH];
-    get_user_config_folder(cfgdir, sizeof(cfgdir), PBGZ_FILE_MAGIC.c_str());
-    if (cfgdir[0] == 0) { 
-        LOG_INFO("user config path not exists.");
-        return false;
+void Reference::calculateReferenceChecksum(const std::string& refGeneFile, ChecksumType type,
+                                           std::string& refGeneHash, int64_t& refGeneLen,
+                                           int64_t forcedTotalLen) {
+    /* A 4 MB buffer keeps the per-read syscall overhead negligible against the checksum cost. */
+    uint32_t bufferLen = 4u << 20, len;
+    refGeneLen = 0;
+    uint8_t *buffer = MemoryUtil::safeAlloc<uint8_t>(bufferLen);
+    const bool isGzFile = PathUtil::isGzFile(refGeneFile);
+
+    /* Fingerprint128 mixes in the input length, so it must be known before the
+       first byte is hashed.  A plain file reports its size directly; for gzip,
+       ISIZE covers single-member files below 4 GiB. */
+    int64_t totalLen = forcedTotalLen;
+    if (totalLen < 0) {
+        totalLen = isGzFile ? PathUtil::getGzUncompressedSize(refGeneFile)
+                            : PathUtil::getFileSize(refGeneFile);
     }
-
-    const std::string conf = std::string(cfgdir) + ".conf";
-    if (!PathUtil::fileExists(conf)) {
-        LOG_INFO("File %s not exists.", conf.c_str());
-        return false;
+    if (!isGzFile && totalLen < 0) {
+        LOG_ERROR("Failed to stat file: %s", refGeneFile.c_str());
+        MemoryUtil::safeFree(buffer);
+        return;
     }
-
-    if (!PathUtil::fileExists(niFileName)) {
-        LOG_INFO("File %s not exists.", niFileName.c_str());
-        return false;
-    }
-
-    // Read conf file
-    FileReader confReader(conf);
-    confReader.openIO();
-    int64_t confFileSize = confReader.getFileSize();
-    uint8_t* buffer = MemoryUtil::safeAlloc<uint8_t>(confFileSize);
-    if (buffer == nullptr) {
-        LOG_ERROR("Alloc memory failed.");
-        return false;
-    }
-
-    int64_t readSize = confReader.readIO(buffer, confFileSize);
-    if (readSize != confFileSize) {
-        LOG_ERROR("Read conf file failed.");
-        MemoryUtil::safeFree<uint8_t>(buffer);
-        return false;
-    }
-    confReader.closeIO();
-
-    coder_json metaCoder;
-    metaCoder.decoder(buffer, confFileSize, ref2niCache);
-    MemoryUtil::safeFree<uint8_t>(buffer);
-
-    const std::string refFileName = PathUtil::getFileName(refGeneFile);
-    if (refFileName.empty()){
-        LOG_ERROR("Get refFileName from %s failed.", refGeneFile.c_str());
-        return false;
-    }
-
-    if (!ref2niCache[refFileName.c_str()].isArray()) {
-        LOG_ERROR("ref2niCache[%s] is not array.", refFileName.c_str());
-        return false;
-    }
-
-    FileReader niReader(niFileName);
-    niReader.openIO();
-    int64_t fileSize = niReader.getFileSize();
-    std::string niName = PathUtil::getFileName(niFileName);
-    if (niName.empty()) {
-        LOG_ERROR("Get file name from %s failed.", niFileName);
-        return false;
-    }
-    niReader.closeIO();
-
-    for (uint32_t n = 0; n < ref2niCache[refFileName.c_str()].size(); ++n) {
-        Json::Value niConf = ref2niCache[refFileName.c_str()][n]; 
-        if (!niConf["ni_name"].isNull() && niConf["ni_name"] == niName) {
-            if (PathUtil::getFileMtime(niFileName) != niConf["ni_mtime"].asInt64()) {
-                LOG_ERROR("Get file %s mtime failed.", niFileName);
-                return false;
+    const bool lengthFromTrailer = (forcedTotalLen < 0) && isGzFile && totalLen > 0;
+    if (forcedTotalLen < 0 && isGzFile && totalLen <= 0) {
+        /* ISIZE is missing or untrustworthy (multi-member, wrapped past 4 GiB):
+           count the decompressed bytes once. */
+        GzFileReader counter(refGeneFile, 1);
+        totalLen = 0;
+        if (counter.openIO() == 0) {
+            for (;;) {
+                len = (uint32_t)counter.readIO(buffer, bufferLen);
+                totalLen += len;
+                if (len != bufferLen) {
+                    break;
+                }
             }
-            if (fileSize != niConf["ni_fsize"].asInt64()) {
-                LOG_ERROR("file %s size not match, filesize = %d, expect = %d.", niFileName, fileSize, niConf["ni_fsize"].asInt64());
-                return false;
-            }
-            return true;
+            counter.closeIO();
         }
     }
-    return false;
-}
 
-bool Reference::handleNiFileLock(const std::string& niFile) {
-    (void)remove(niFile.c_str());
-    /* Check if any program is already making ni */
-    std::thread* progress = nullptr;
-    for (;;){
-        bool skip = false;
-        bool done = false;
-        std::string lockFileName = niFile + ".lock";
-        FileLock fileLock(lockFileName);
-        if(!fileLock.lock()) {
-            skip = true; /* When detecting another program making this ni, current program waits for ni file creation to complete and uses it directly */
-            if (!progress) {
-                progress = new std::thread([&done]() {
-                    const std::string prompt = "......";
-                    int32_t cnt = 0, mask = powerof2Proximal(prompt.length()) - 1;
-                    for (;;) {
-                        if (done) {
-                            break;
-                        }
-                        ++cnt;
-                        cnt &= mask;
-                        fprintf(stderr, "\33[2K\ranother program is making ni file, waiting %s", std::string(prompt.c_str(), cnt).c_str());
-                        usleep(500000);
-                    }
-                });
-            }
-            usleep(10000);
-            continue;
-        }
-        done = true;
-        if (progress) {
-            progress->join();
-            delete progress;
-        }
-        if (skip) {
-            fprintf(stderr, "\n");
-            return false;
-        }
-        break;
-    }
-    return true;
-}
+    bool useFastGzReader = useIsalGzReader() && isGzFile;
 
-void Reference::calculateReferenceMd5(const std::string& refGeneFile, std::string& refGeneMd5, int64_t& refGeneLen) {
-    std::thread calc_md5([&refGeneFile, &refGeneMd5, &refGeneLen]() {                                 
-        uint32_t bufferLen = 4096, len;
-        refGeneLen = 0;
-        md5_ctx md5;
-        uint8_t digest[16];
-        uint8_t *buffer = MemoryUtil::safeAlloc<uint8_t>(bufferLen);
-        md5_init(&md5);
-        
-        // Use PathUtil to detect if it's a gzip file
-        bool isGzFile = PathUtil::isGzFile(refGeneFile);
-        // Choose appropriate reader based on file type
+    auto runPass = [&](int64_t declaredLen, int64_t& bytesRead) -> std::string {
+        ChecksumStream stream(type, (uint64_t)declaredLen);
+        bytesRead = 0;
         if (isGzFile) {
-            // Detect hardware SIMD support and choose optimal gzip reader
-            bool useFastGzReader = false;
-#ifdef __SSE4_2__
-            useFastGzReader = Hardware::isSupportSimd();
-#endif
             if (useFastGzReader) {
-                // Use FastGzFileReader to read gzip file (Intel ISA-L accelerated)
-                FastGzFileReader fastGzReader(refGeneFile);
-                if (fastGzReader.openIO() == 0) {
-                    for (;;) {
-                        len = fastGzReader.readIO(buffer, bufferLen);
-                        if (len == 0 && bufferLen > 0) { // Check error return value - 0 means read failed or file ended
-                            LOG_ERROR("Failed to read gzip file with FastGzFileReader: %s", refGeneFile.c_str());
-                            refGeneMd5 = "";
-                            refGeneLen = 0;
-                            MemoryUtil::safeFree(buffer);
-                            return;
-                        }
-                        refGeneLen += len;
-                        md5_update(&md5, buffer, len);
-                        if (len != bufferLen) {
-                            break;
-                        }
-                    }
-                    fastGzReader.closeIO();
-                } else {
-                    LOG_ERROR("Failed to open gzip file with FastGzFileReader: %s", refGeneFile.c_str());
-                    refGeneMd5 = "";
-                    refGeneLen = 0;
-                    MemoryUtil::safeFree(buffer);
-                    return;
+                FastGzFileReader reader(refGeneFile);
+                if (reader.openIO() != 0) {
+                    LOG_ERROR("Failed to open gzip file with FastGzFileReader: %s",
+                              refGeneFile.c_str());
+                    return std::string();
                 }
-            } else {
-                // Use GzFileReader to read gzip file (standard implementation)
-                GzFileReader gzReader(refGeneFile, 1); // Use single thread reading
-                if (gzReader.openIO() == 0) {
-                    for (;;) {
-                        len = gzReader.readIO(buffer, bufferLen);
-                        refGeneLen += len;
-                        md5_update(&md5, buffer, len);
-                        if (len != bufferLen) {
-                            break;
-                        }
-                    }
-                    gzReader.closeIO();
-                } else {
-                    LOG_ERROR("Failed to open gzip file: %s", refGeneFile.c_str());
-                    refGeneMd5 = "";
-                    refGeneLen = 0;
-                    MemoryUtil::safeFree(buffer);
-                    return;
-                }
-            }
-        } else {
-            // Use FileReader to read regular text file
-            FileReader fileReader(refGeneFile);
-            if (fileReader.openIO() == 0) {
                 for (;;) {
-                    len = fileReader.readIO(buffer, bufferLen);
-                    refGeneLen += len;
-                    md5_update(&md5, buffer, len);
+                    len = (uint32_t)reader.readIO(buffer, bufferLen);
+                    if (len == 0) {
+                        break;
+                    }
+                    bytesRead += len;
+                    stream.update(buffer, len);
                     if (len != bufferLen) {
                         break;
                     }
                 }
-                fileReader.closeIO();
+                reader.closeIO();
             } else {
-                LOG_ERROR("Failed to open file: %s", refGeneFile.c_str());
-                refGeneMd5 = "";
-                refGeneLen = 0;
-                MemoryUtil::safeFree(buffer);
-                return;
+                GzFileReader reader(refGeneFile, 1);
+                if (reader.openIO() != 0) {
+                    LOG_ERROR("Failed to open gzip file: %s", refGeneFile.c_str());
+                    return std::string();
+                }
+                for (;;) {
+                    len = (uint32_t)reader.readIO(buffer, bufferLen);
+                    bytesRead += len;
+                    stream.update(buffer, len);
+                    if (len != bufferLen) {
+                        break;
+                    }
+                }
+                reader.closeIO();
             }
+        } else {
+            DefaultFileReader reader(refGeneFile);
+            if (reader.openIO() != 0) {
+                LOG_ERROR("Failed to open file: %s", refGeneFile.c_str());
+                return std::string();
+            }
+            for (;;) {
+                len = (uint32_t)reader.readIO(buffer, bufferLen);
+                bytesRead += len;
+                stream.update(buffer, len);
+                if (len != bufferLen) {
+                    break;
+                }
+            }
+            reader.closeIO();
         }
-        
-        md5_final(digest, &md5);
-        refGeneMd5 = md5_to_string(digest);
-        MemoryUtil::safeFree(buffer);
-    });
-    calc_md5.join();
+        return stream.finish();
+    };
+
+    int64_t bytesRead = 0;
+    refGeneHash = runPass(totalLen, bytesRead);
+    if (isGzFile && bytesRead != totalLen) {
+        if (lengthFromTrailer) {
+            /* ISIZE described only the last member or wrapped past 4 GiB:
+               hash again with the length that was actually read. */
+            refGeneHash = runPass(bytesRead, bytesRead);
+        } else {
+            LOG_ERROR("Reference %s changed while it was being hashed", refGeneFile.c_str());
+            refGeneHash.clear();
+        }
+    }
+    refGeneLen = refGeneHash.empty() ? 0 : bytesRead;
+    MemoryUtil::safeFree(buffer);
 }
 
-bool Reference::writeNiFileHeader(FileWriter& niWriter, int64_t& offset) {
+bool Reference::writeNiFileHeader(DefaultFileWriter& niWriter, int64_t& offset) {
+    /* NI v2: a fai-like index of the *squash* at the head.  The squash has no line
+       wrapping, so the last two fai columns are 0 and the offset is in squash bytes
+       (base_offset / 4); the contig may start mid-byte, which the reader derives from
+       the cumulative lengths. */
+    std::string index;
+    for (const SequenceSpan& s : refSequences) {
+        index += s.name;
+        index += '\t';
+        index += std::to_string(s.length);
+        index += '\t';
+        index += std::to_string(s.offset >> 2);
+        index += "\t0\t0\n";
+    }
+    const int64_t indexLen = (int64_t)index.size();
+    const int64_t squashLen = refGeneSquashlen;
     niWriter.writeIO(PBGZ_FILE_MAGIC.c_str(), PBGZ_FILE_MAGIC.length());
     niWriter.writeIO(PbgzManager::getInstance().getVersionAsArray().data(), 3);
-    niWriter.writeIO((uint8_t *)"ni", 2);
-    offset = PBGZ_FILE_MAGIC.length() + 3 + 2;
-    niWriter.writeIO((uint8_t *)(&offset), sizeof(offset));
+    niWriter.writeIO((uint8_t*)"ni2", 3);
+    niWriter.writeIO((uint8_t*)(&indexLen), sizeof(indexLen));
+    niWriter.writeIO((uint8_t*)(&squashLen), sizeof(squashLen));
+    if (indexLen > 0) {
+        niWriter.writeIO((uint8_t*)index.data(), index.size());
+    }
+    offset = PBGZ_FILE_MAGIC.length() + 3 + 3 + sizeof(int64_t) + sizeof(int64_t) + indexLen;
     return true;
 }
 
-
-// Helper function to create appropriate IOReader based on file type and hardware support
+// Create an IOReader based on file type and hardware support
 std::unique_ptr<IOReader> Reference::createIOReader(const std::string& fileName) {
     bool isGz = PathUtil::isGzFile(fileName);
     if (isGz) {
-        // Detect hardware SIMD support and choose optimal gzip reader
-        bool useFastGzReader = false;
-#ifdef __SSE4_2__
-        useFastGzReader = Hardware::isSupportSimd();
-#endif 
+        // Choose gzip reader based on ISA-L availability (x86 CPUID / AArch64 NEON)
+        bool useFastGzReader = useIsalGzReader();
         if (useFastGzReader) {
-            // Use FastGzFileReader to read gzip file (Intel ISA-L accelerated)
-            // Create a mutable copy since FastGzFileReader requires non-const string reference
+            // Intel ISA-L accelerated reader
+            // FastGzFileReader requires a non-const string reference
             std::string mutableFileName = fileName;
             return std::make_unique<FastGzFileReader>(mutableFileName);
         } else {
-            // Use GzFileReader to read gzip file (standard implementation)
+            // Standard gzip reader
             return std::make_unique<GzFileReader>(fileName, 1); // Use single thread reading
         }
     } else {
-        // Use FileReader to read regular text file
-        return std::make_unique<FileReader>(fileName);
+        // Plain text reader
+        return std::make_unique<DefaultFileReader>(fileName);
     }
 }
 
-bool Reference::processFastaFile(const std::string& refGeneFile,  const std::string& niFile) {
-    /* Serial processing is sufficient, basically just file reading time, base_squash time can be ignored */
-    size_t squashBufferlen = 1024 >> 2;
-    uint8_t* squashBuffer = MemoryUtil::safeAlloc<uint8_t>(1024);
+/* Serialize the already-built squash; parsing lives in initSquashFromFasta. */
+bool Reference::writeNiFile(const std::string& niFile) {
+    if (refGeneSquash == nullptr || refGeneSquashlen <= 0) {
+        LOG_ERROR("Squash is not built yet, nothing to write into %s.", niFile.c_str());
+        return false;
+    }
+    /* The NI metadata carries the FASTA checksum and length; wait for the background pass. */
+    ensureFastaInfo();
 
-    // Calculate reference genome MD5 in parallel
-    std::string refGeneMd5;
-    int64_t refGeneLen;
-    calculateReferenceMd5(refGeneFile, refGeneMd5, refGeneLen);
-
-    // Prepare file writer and buffers
-    uint32_t bufferLen = (5 << 20);
-    uint8_t* buffer = MemoryUtil::safeAlloc<uint8_t>(bufferLen);
-    FileWriter niWriter(niFile);
+    DefaultFileWriter niWriter(niFile);
     if (niWriter.openIO() != 0) {
         LOG_ERROR("Failed to open NI file for writing: %s", niFile.c_str());
-        MemoryUtil::safeFree(buffer);
         return false;
     }
 
-    // Write NI file header
     int64_t offset;
     if (!writeNiFileHeader(niWriter, offset)) {
         niWriter.closeIO();
-        MemoryUtil::safeFree(buffer);
         return false;
     }
 
-    // Create appropriate IOReader based on file type and hardware support
-    std::unique_ptr<IOReader> reader = createIOReader(refGeneFile);
-    if (reader->openIO() != 0) {
-        LOG_ERROR("Failed to open file: %s", refGeneFile.c_str());
-        niWriter.closeIO();
-        MemoryUtil::safeFree(buffer);
-        return false;
-    }
-    MemoryUtil::safeFree(buffer);
+    niWriter.writeIO(refGeneSquash, refGeneSquashlen);
 
-    // Process FASTA file and write compressed data
-    md5_ctx md5;
-    md5_init(&md5);
+    const std::string niDataHash = checksumHex(
+        ChecksumType::FarmHash128, refGeneSquash, (size_t)refGeneSquashlen);
 
-    std::string line;
-    uint8_t cacheActg[4];
-    uint32_t cacheLen = 0;
-    int64_t docnt = 0;
-    int64_t  wlen = 0;
-    int64_t left;
-    uint8_t ch;
-    uint32_t l4Align;
-    std::string actgChr = "";
-    
-    // Use IOReader::readLine instead of std::getline
-    while (reader->readLine(line) > 0) {
-        if (line.empty()) {
-            continue;
-        }
-        if (line[0] == '>') {
-            continue;
-        }
-        if (cacheLen + line.length() < 4) {
-            memcpy(cacheActg + cacheLen, line.c_str(), line.length());
-            cacheLen += line.length();
-        } else {
-            /* Process cache first */
-            docnt = 4 - cacheLen;
-            memcpy(cacheActg + cacheLen, line.c_str(), docnt);
-            actgSquash((uint8_t *)cacheActg, 4, &ch);
-            niWriter.writeIO(&ch, 1);
-            wlen += 1;
-            md5_update(&md5, &ch, 1);
-            cacheLen = 0;
-
-            left = line.length() - docnt;
-            if (left < 4) {
-                /* Remaining is not enough for cache */
-                memcpy(cacheActg + cacheLen, line.c_str() + docnt, left);
-                cacheLen += left;
-            } else {
-                /* Remaining is enough for cache */
-                l4Align = left >> 2 << 2;
-                size_t newBufferSize = (size_t)(l4Align >> 2);
-                if (newBufferSize > squashBufferlen) {
-                    uint8_t* newBuffer = (uint8_t*)realloc(squashBuffer, newBufferSize);
-                    if (newBuffer != nullptr) {
-                        squashBuffer = newBuffer;
-                        squashBufferlen = newBufferSize;
-                    } else {
-                        LOG_ERROR("Memory realloc failed");
-                        reader->closeIO();
-                        return false;
-                    }
-                }
-                uint32_t lenSquash = actgSquash((const uint8_t *)(line.c_str() + docnt), l4Align, squashBuffer);
-                niWriter.writeIO(squashBuffer, lenSquash);
-                wlen += lenSquash;
-                md5_update(&md5, squashBuffer, lenSquash);
-
-                /* Process unprocessed bytes not aligned to 4 */
-                docnt += l4Align;
-                left = line.length() - docnt;
-                if (left > 0) {
-                    memcpy(cacheActg + cacheLen, line.c_str() + docnt, left);
-                    cacheLen += left;
-                }
-            }
-        }
-    }
-    
-    reader->closeIO();
-    MemoryUtil::safeFree(squashBuffer);
-
-    // Update data length in header
-    niWriter.writeIOAt(offset, (uint8_t *)(&wlen), sizeof(wlen));
-    // Finalize MD5 and write metadata
-    uint8_t digest[16];
-    md5_final(digest, &md5);
-    std::string md5String = md5_to_string(digest);
-    if (!writeNiFileMetadata(niWriter, refGeneMd5, refGeneLen, md5String)) {
+    if (!writeNiFileMetadata(niWriter, ChecksumType::FarmHash128, niDataHash,
+                             fastaChecksumType, fastaChecksum, fastaLength)) {
         niWriter.closeIO();
         return false;
     }
     niWriter.closeIO();
+
+    if (0 != niWriter.getWriteError()) {
+        LOG_ERROR("Write ni file %s failed: %s", niFile.c_str(), strerror(niWriter.getWriteError()));
+        return false;
+    }
     return true;
 }
 
-bool Reference::writeNiFileMetadata(FileWriter& niWriter, const std::string& refGeneMd5, int64_t refGeneLen, std::string& md5) {
+bool Reference::writeNiFileMetadata(DefaultFileWriter& niWriter, ChecksumType niChecksumType,
+                                    const std::string& niDataHash, ChecksumType refeChecksumType,
+                                    const std::string& refeHash, int64_t refGeneLen) {
     std::string refename = PathUtil::getFileName(refGeneFile);
     Json::Value meta;
     meta["refe_name"] = refename;
     meta["refe_len"] = Json::Value::UInt64(refGeneLen);
-    meta["refe_orgfile_md5"] = refGeneMd5; /* Original MD5 of reference file, i.e., directly read without decompression */
-    meta["ni_data_md5"] = md5;  /* MD5 of ni file data content */
+    /* NI payload checksum and the reference-file checksum can use different
+       algorithms when an old index is rebuilt. */
+    meta[kChecksumMethodKey] = checksumTypeTag(niChecksumType);
+    if (niChecksumType == ChecksumType::FarmHash128) {
+        meta["ni_data_hash"] = niDataHash;
+    } else {
+        meta["ni_data_md5"] = niDataHash;
+    }
+    meta["refe_hashmethod"] = checksumTypeTag(refeChecksumType);
+    if (refeChecksumType == ChecksumType::FarmHash128) {
+        meta["refe_orgfile_hash"] = refeHash;
+    } else {
+        meta["refe_orgfile_md5"] = refeHash;
+    }
+    /* Contig names/offsets/lengths, so an NI-backed load can run the same
+       reference-vs-@SQ consistency check as a FASTA-backed load.  Without them
+       the check is skipped (an unverifiable reference is accepted) and a
+       reference whose names do not match the alignment header is silently used
+       for SEQ, which costs a lot of compression on such files. */
+    Json::Value seqs(Json::arrayValue);
+    for (const SequenceSpan& s : refSequences) {
+        Json::Value e(Json::arrayValue);
+        e.append(s.name);
+        e.append(Json::Value::UInt64(s.offset));
+        e.append(Json::Value::UInt64(s.length));
+        seqs.append(e);
+    }
+    meta["refe_seqs"] = seqs;
+
     fastaLength = refGeneLen;
-    fastaChecksum = refGeneMd5;
+    fastaChecksum = refeHash;
+    fastaChecksumType = refeChecksumType;
 
     coder_json cmeta;
     std::string metaStr;
@@ -576,190 +962,222 @@ bool Reference::writeNiFileMetadata(FileWriter& niWriter, const std::string& ref
     return true;
 }
 
-bool Reference::updateConfigurationFile(const std::string& niFile) {
-    Json::Value niconf, nicurr;
-    std::string conf, ni_name, out;
-    uint64_t file_size;
-    char cfgdir[MAX_PATH];
-    uint32_t bufferLen = (5 << 20);
-    uint8_t* buffer = MemoryUtil::safeAlloc<uint8_t>(bufferLen);
-
-    get_user_config_folder(cfgdir, sizeof(cfgdir), PBGZ_FILE_MAGIC.c_str());
-    if (cfgdir[0] == 0) {
-        MemoryUtil::safeFree(buffer);
-        return false;
-    }
-    conf = cfgdir;
-    conf += ".conf";
-
-    FileReader niReader(niFile);
-    niReader.openIO();
-    std::string niFileName = PathUtil::getFileName(niFile);
-    nicurr["ni_name"] = niFileName;
-    nicurr["ni_mtime"] = (Json::Value::Int64)(PathUtil::getFileMtime(niFile));
-    nicurr["ni_fsize"] = (Json::Value::Int64)(niReader.getFileSize());
-    niReader.closeIO();
-
-    coder_json cmeta;
-    if (PathUtil::fileExists(conf)) {
-        FileReader confReader(conf);
-        confReader.openIO();
-        file_size = confReader.getFileSize();
-        if (file_size > bufferLen) {
-            size_t size = bufferLen;
-            buffer = MemoryUtil::safeRealloc<uint8_t>(size, buffer, file_size);
-            bufferLen = size;
-        }
-        if (confReader.readIO(buffer, file_size) != file_size) {
-            LOG_ERROR("conf file read failed: %s", conf.c_str());
-            MemoryUtil::safeFree(buffer);
-            return false;
-        }
-        confReader.closeIO();
-        cmeta.decoder(buffer, file_size, ref2niCache);
-
-        if (!ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].isArray())  { 
-            /* Add new if no conf information exists */ 
-            ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].append(nicurr);
-        } else {
-            int64_t n = 0;
-            for (; n < ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].size(); n++) {
-                niconf = ref2niCache[PathUtil::getFileName(refGeneFile).c_str()][(int32_t)n];
-                if (!niconf["ni_name"].isNull() && niconf["ni_name"] == niFileName) { 
-                    /* Update if exists */
-                    ref2niCache[PathUtil::getFileName(refGeneFile).c_str()][(int32_t)n]["ni_mtime"] = nicurr["ni_mtime"];
-                    ref2niCache[PathUtil::getFileName(refGeneFile).c_str()][(int32_t)n]["ni_fsize"] = nicurr["ni_fsize"];
-                    break;
-                }
-            }
-            if (n >= ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].size()) {
-                ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].append(nicurr);
-            }
-        }
-    } else {
-        ref2niCache[PathUtil::getFileName(refGeneFile).c_str()].append(nicurr);
-    }
-
-    (void)remove(conf.c_str());
-    FileWriter confWriter(conf);
-    confWriter.openIO();
-    cmeta.encoder(ref2niCache, out);
-    if(confWriter.writeIO((uint8_t *)(out.c_str()), out.length()) != out.length()) {
-        LOG_ERROR("conf file write failed: %s.", conf.c_str());
-        MemoryUtil::safeFree(buffer);
-        return false;
-    }    
-    confWriter.closeIO();
-
-    MemoryUtil::safeFree(buffer);
-    return true;
-}
-
+/* Write the index only to the caller's path; no implicit caching.
+   Stream the reference twice (spans/lengths, then squash) so the whole genome
+   never has to be resident in memory. */
 bool Reference::makeNiFile(const std::string& niFile) {
-    // Handle file locking for concurrent access
-    if (!handleNiFileLock(niFile)) {
-        return true; // Skip if another process is making the file
-    }
-    if (!processFastaFile(refGeneFile, niFile)) {
+    refSequences.clear();
+    uint64_t baseCount = 0;
+    uint64_t fastaBytes = 0;
+
+    std::unique_ptr<IOReader> reader = createIOReader(refGeneFile);
+    if (reader == nullptr || reader->openIO() != 0) {
+        LOG_ERROR("Failed to open reference FASTA: %s", refGeneFile.c_str());
         return false;
     }
+    const bool scanOk = parseFastaChunks(
+        reader.get(),
+        [&](const std::string& name) -> bool {
+            refSequences.emplace_back(name, baseCount);
+            return true;
+        },
+        [&](const uint8_t*, size_t len) -> bool {
+            baseCount += len;
+            return true;
+        },
+        [&](const uint8_t*, size_t len) -> bool {
+            fastaBytes += len;
+            return true;
+        });
+    reader->closeIO();
+    if (!scanOk) {
+        LOG_ERROR("Failed to parse reference FASTA: %s", refGeneFile.c_str());
+        return false;
+    }
+    if (baseCount == 0) {
+        LOG_ERROR("Reference FASTA contains no bases: %s", refGeneFile.c_str());
+        return false;
+    }
+    for (size_t i = 0; i < refSequences.size(); ++i) {
+        const uint64_t end = (i + 1 < refSequences.size()) ? refSequences[i + 1].offset : baseCount;
+        refSequences[i].length = end - refSequences[i].offset;
+    }
+    const uint64_t squashLen = (baseCount + 3) / 4;
 
-    // Update configuration file
-    if (!updateConfigurationFile(niFile)) {
+    MemoryUtil::safeFree(refGeneSquash);
+    refGeneSquash = nullptr;
+    refGeneSquashlen = (int64_t)squashLen;
+
+    DefaultFileWriter niWriter(niFile);
+    if (niWriter.openIO() != 0) {
+        LOG_ERROR("Failed to open NI file for writing: %s", niFile.c_str());
+        return false;
+    }
+    auto abortWrite = [&]() -> bool {
+        niWriter.closeIO();
+        std::remove(niFile.c_str());
+        return false;
+    };
+    int64_t offset = 0;
+    if (!writeNiFileHeader(niWriter, offset)) {
+        return abortWrite();
+    }
+
+    std::unique_ptr<IOReader> reader2 = createIOReader(refGeneFile);
+    if (reader2 == nullptr || reader2->openIO() != 0) {
+        LOG_ERROR("Failed to reopen reference FASTA: %s", refGeneFile.c_str());
+        return abortWrite();
+    }
+
+    ChecksumStream fastaCS(fastaChecksumType, fastaBytes);
+    ChecksumStream squashCS(ChecksumType::FarmHash128, squashLen);
+    std::vector<uint8_t> outBuf(1u << 20);
+    size_t outUsed = 0;
+    auto flushOut = [&]() -> bool {
+        if (outUsed == 0) {
+            return true;
+        }
+        squashCS.update(outBuf.data(), outUsed);
+        const bool ok = niWriter.writeIO(outBuf.data(), outUsed) == outUsed;
+        outUsed = 0;
+        return ok;
+    };
+    auto emitSquash = [&](const uint8_t* data, size_t n) -> bool {
+        while (n > 0) {
+            const size_t take = std::min(n, outBuf.size() - outUsed);
+            memcpy(outBuf.data() + outUsed, data, take);
+            outUsed += take;
+            data += take;
+            n -= take;
+            if (outUsed == outBuf.size() && !flushOut()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    uint8_t cacheActg[4];
+    uint32_t cacheLen = 0;
+    uint64_t baseCount2 = 0;
+    std::vector<uint8_t> squashScratch(65536);
+    auto consumeBases = [&](const uint8_t* data, size_t len) -> bool {
+        baseCount2 += len;
+        if (len == 0) {
+            return true;
+        }
+        if (cacheLen > 0) {
+            const size_t need = 4 - cacheLen;
+            const size_t take = std::min(len, need);
+            memcpy(cacheActg + cacheLen, data, take);
+            cacheLen += (uint32_t)take;
+            data += take;
+            len -= take;
+            if (cacheLen == 4) {
+                uint8_t ch;
+                actgSquash(cacheActg, 4, &ch);
+                if (!emitSquash(&ch, 1)) return false;
+                cacheLen = 0;
+            }
+        }
+        if (len >= 4) {
+            size_t alignedBases = len & ~(size_t)3;
+            while (alignedBases > 0) {
+                const size_t bases = std::min(alignedBases, squashScratch.size() * 4);
+                actgSquash(data, (int64_t)bases, squashScratch.data());
+                if (!emitSquash(squashScratch.data(), bases >> 2)) return false;
+                data += bases;
+                alignedBases -= bases;
+                len -= bases;
+            }
+        }
+        if (len > 0) {
+            memcpy(cacheActg, data, len);
+            cacheLen = (uint32_t)len;
+        }
+        return true;
+    };
+
+    const bool streamOk = parseFastaChunks(
+        reader2.get(),
+        [](const std::string&) -> bool { return true; },
+        [&](const uint8_t* data, size_t len) -> bool {
+            return consumeBases(data, len);
+        },
+        [&](const uint8_t* data, size_t len) -> bool {
+            fastaCS.update(data, len);
+            return true;
+        });
+    if (streamOk && cacheLen > 0) {
+        uint8_t ch = 0;
+        for (uint32_t n = 0; n < cacheLen; ++n) {
+            ch |= ((cacheActg[n] & 0x06) >> 1) << (6 - (n << 1));
+        }
+        if (!emitSquash(&ch, 1)) {
+            reader2->closeIO();
+            return abortWrite();
+        }
+    }
+    const bool flushed = flushOut();
+    reader2->closeIO();
+    if (!streamOk || !flushed || baseCount2 != baseCount || squashCS.size() != squashLen ||
+        fastaCS.size() != fastaBytes) {
+        LOG_ERROR("Failed to stream reference %s into NI (bases=%llu/%llu, squash=%llu/%llu)",
+                  refGeneFile.c_str(), (unsigned long long)baseCount2,
+                  (unsigned long long)baseCount, (unsigned long long)squashCS.size(),
+                  (unsigned long long)squashLen);
+        return abortWrite();
+    }
+    const std::string squashHash = squashCS.finish();
+    const std::string fastaHash = fastaCS.finish();
+    if (!writeNiFileMetadata(niWriter, ChecksumType::FarmHash128, squashHash,
+                             fastaChecksumType, fastaHash, (int64_t)fastaBytes)) {
+        return abortWrite();
+    }
+    niWriter.closeIO();
+    if (niWriter.getWriteError() != 0) {
+        LOG_ERROR("Write ni file %s failed: %s", niFile.c_str(), strerror(niWriter.getWriteError()));
+        std::remove(niFile.c_str());
         return false;
     }
     return true;
 }
 
-void Reference::getNiFileFromReference(std::string& niFile) {
-    md5_ctx md5;
-    md5_init(&md5);
-    std::string niFileName = PathUtil::getFileName(refGeneFile);
-    char cfgdir[MAX_PATH];
-    get_user_data_folder(cfgdir, sizeof(cfgdir), PBGZ_FILE_MAGIC.c_str());
-    if (cfgdir[0] == 0) {
-        return;
+/* Identify by file header, not suffix. */
+bool Reference::isNiFile(const std::string& file) {
+    const size_t magicLen = PBGZ_FILE_MAGIC.length();
+    const size_t headLen = magicLen + 3 + 3; /* magic + version + "ni"/"ni2" */
+    uint8_t head[64];
+    if (headLen > sizeof(head)) {
+        return false;
     }
-    niFilePath = cfgdir;
 
-    FILE *fp = fopen(refGeneFile.c_str(), "rb");
+    FILE* fp = fopen(file.c_str(), "rb");
     if (fp == nullptr) {
-        LOG_ERROR("reference file read failed: %s", refGeneFile.c_str());
-        return;
+        return false;
     }
-    
-    if (fseeko64(fp, 0, SEEK_END) != 0) { 
-        LOG_ERROR("fseek failed: %s", refGeneFile.c_str());
-        fclose(fp);
-        return;
-    }
-    
-    int64_t fileSize = ftello64(fp);
-    rewind(fp);
-
-    int64_t readEach = 1024;
-    int64_t offsetEach = fileSize >> 2;
-    
-    if (offsetEach < readEach) {
-        uint8_t buffer[fileSize + sizeof(fileSize)];
-        if (fread(buffer, fileSize, 1, fp) != 1) {
-            LOG_ERROR("reference file read failed: %s", refGeneFile.c_str());
-            fclose(fp);
-            return;
-        } 
-        *((int64_t *)(buffer + fileSize)) = fileSize;
-        md5_update(&md5, buffer, fileSize + sizeof(fileSize));
-    } else {
-        uint8_t buffer[(readEach << 2) + sizeof(fileSize)];
-        int64_t offset = 0, len = 0;
-        for (int64_t n = 0; n < 4; n++) {
-            if (fseeko64(fp, offset, SEEK_SET) != 0) {
-                LOG_ERROR("reference file fseek failed: %s", refGeneFile.c_str());
-                fclose(fp);
-                return;
-            }
-            if (fread(buffer + len, readEach, 1, fp) != 1)  {
-                LOG_ERROR("reference file read failed: %s", refGeneFile.c_str());
-                fclose(fp);
-                return;
-            }
-            offset += offsetEach;
-            len += readEach;
-        }
-        *((int64_t *)(buffer + len)) = fileSize;
-        md5_update(&md5, buffer, (readEach << 2) + sizeof(fileSize));
-    }
+    size_t got = fread(head, 1, headLen, fp);
     fclose(fp);
-    
-    uint8_t digest[16];
-    md5_final(digest, &md5);
-    niFileName += ".";
-    niFileName += std::string(md5_to_string(digest).c_str(), 8); /* Take first 8 digits of MD5 */
-    niFileName += ".ni";
-    niFilePath += niFileName;
-    niFile = niFilePath;
+    if (got != headLen) {
+        return false;
+    }
+    return 0 == memcmp(head, PBGZ_FILE_MAGIC.c_str(), magicLen) &&
+           (0 == memcmp(head + magicLen + 3, "ni", 2) ||
+            0 == memcmp(head + magicLen + 3, "ni2", 3));
 }
 
 bool Reference::makeIndex() {
     Timer cost_ms(true);
-    int64_t supportMax = ((int64_t)2 << 30) * baseGroupStep;
     BaseGroupHash *bgHash;
     HashTable hashTable;
     std::string tips;
-    /* Record the position where the next hash value of each bucket is written, this position is the offset relative to the start of hash_buff, this is for concurrent writing */
+    /* Per-bucket write cursor into hash_buff, for concurrent writes. */
     uint32_t *hashBucketCurpos;
 
     hashBucketCurpos = MemoryUtil::safeAlloc<uint32_t>(hashBuckets);
-    if (!initSquashByNiFile()) {
-        LOG_ERROR("initialize reference failed");
+    /* Fall back to the FASTA if the index cannot be trusted. */
+    if (!loadSquashAndMatched()) {
+        MemoryUtil::safeFree(hashBucketCurpos);
         return false;
-    }
-    if ((refGeneSquashlen << 2) >= supportMax) {
-        LOG_ERROR("Reference max support %lu(M), current size %ld(M)\n",
-                   supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
-    } else {
-        fprintf(stderr, "Reference max support %lu(M), current size %ld(M)\n",
-                supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
     }
 
     cost_ms.reset();
@@ -773,21 +1191,58 @@ bool Reference::makeIndex() {
     if (guardBar != nullptr) {
         guardBar->done(tips);
     }
-   
+
     MemoryUtil::safeFree(bgHash);
     MemoryUtil::safeFree(hashBucketCurpos);
+    return true;
+}
 
-    refGeneSquashMatchedlen = refGeneSquashlen; /* One byte indicates whether a squash byte is matched */
-    refGeneSquashMatched = MemoryUtil::safeAlloc<uint8_t>(refGeneSquashMatchedlen);
+/* Load the reference squash and allocate the matched tracking buffer. */
+bool Reference::loadSquashAndMatched() {
+    const int64_t supportMax = ((int64_t)2 << 30) * baseGroupStep;
+    /* Fall back to the FASTA if the index cannot be trusted. */
+    bool squashReady = false;
+    if (!niIndexFile.empty()) {
+        squashReady = demandMode ? loadFromNiFileDemand(niIndexFile)
+                                 : loadFromNiFile(niIndexFile);
+    }
+    if (!squashReady) {
+        squashReady = initSquashFromFasta();
+    }
+    if (!squashReady) {
+        LOG_ERROR("initialize reference failed");
+        return false;
+    }
+    if ((refGeneSquashlen << 2) >= supportMax) {
+        LOG_ERROR("Reference max support %lu(M), current size %ld(M)\n",
+                   supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
+    } else {
+        fprintf(stderr, "Reference max support %lu(M), current size %ld(M)\n",
+                supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
+    }
+
+    if (!demandMode) {
+        refGeneSquashMatchedlen = refGeneSquashlen; /* One byte per squash byte: matched flag. */
+        /* safeAlloc zeroes the buffer, i.e. nothing matched yet. */
+        refGeneSquashMatched = MemoryUtil::safeAlloc<std::atomic<uint8_t>>(refGeneSquashMatchedlen);
+    }
+    return true;
+}
+
+/* Load only the squash, without building the hash table. */
+bool Reference::makeSquashIndex() {
+    Timer cost_ms(true);
+    if (!loadSquashAndMatched()) {
+        return false;
+    }
+    fprintf(stderr, "Reference squash ready, elapsed ms: %ld\n", (long)cost_ms.elapsed());
     return true;
 }
 
 void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
     int64_t pcnt = this->parallel;
-    const uint32_t bg_step = baseGroupStep;
     const uint32_t bg_len = baseGroupLen;
     const uint32_t *actg_stretch_tab = actgStretch;
-    const int32_t hbuckets = hashBuckets;
     const int32_t hmask = hashMask;
 
     int64_t total = (refGeneSquashlen << 2) / baseGroupStep;
@@ -805,7 +1260,7 @@ void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
     int64_t current, offset_start;
     int64_t *pnn = nullptr;
     for (int64_t n = 0; n < pcnt; n++) {
-        current = (n + 1 == pcnt) ? (each + remain) : each; /* Number of keys currently processed */
+        current = (n + 1 == pcnt) ? (each + remain) : each; /* Keys processed by this thread */
         if ((n + 1) == pcnt) {
             gbTotal = 0;
             gbCurrent = current;
@@ -816,8 +1271,9 @@ void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
 
         offset_start = bhash - bhash_start;
 
-        tpools.push_back(std::thread([p, current, offset_start, hbuckets, hmask, &bhash_start,
-                                      &bg_step, &bg_len, &actg_stretch_tab, &hb_cnt, &slocks, pnn]() {
+        /* bg_len is a compile-time constant here, so no capture needed. */
+        tpools.push_back(std::thread([p, current, offset_start, hmask, &bhash_start,
+                                      &actg_stretch_tab, &hb_cnt, &slocks, pnn]() {
             int64_t n = 0, m = 0;
             uint8_t *s = p;
             uint32_t kpos = bg_len >> 1;
@@ -827,13 +1283,14 @@ void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
             int64_t *pnnn = (pnn) ? pnn : (&n);
             uint64_t xsquash;
 
-            const uint32_t len_bgs = (bg_len >> 2) + ((bg_len & 0x3) ? 1 : 0);
+            /* Size scratch buffers from the compile-time baseGroupLen to avoid VLAs. */
+            static constexpr uint32_t len_bgs = (baseGroupLen >> 2) + ((baseGroupLen & 0x3) ? 1 : 0);
             const char actg4[4] = {'A', 'C', 'T', 'G'};
-            char actg_bg[bg_len + 1];
-            char actg_bg_pair[bg_len + 1]; /* Complementary base */
+            char actg_bg[baseGroupLen + 1];
+            char actg_bg_pair[baseGroupLen + 1]; /* Complementary base */
             char actg_bgs[len_bgs];    /* squash base group */
             char actg_bgs_pair[len_bgs];
-            
+
             for (*pnnn = 0; *pnnn < current; *pnnn = (*pnnn) + 1) {
                 /* step 1 : get base group */
                 for (m = 0; m < align4; m += 4) {
@@ -894,7 +1351,7 @@ void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
             }
         }));
 
-        p += (current * (baseGroupStep >> 2)); /* This limits basegroup_step to be a multiple of 4, can be modified if needed */
+        p += (current * (baseGroupStep >> 2)); /* Advances past the bases consumed by this thread. */
         bhash += current;
     }
 
@@ -908,7 +1365,7 @@ void Reference::makeIndexFetchBaseGroup(BaseGroupHash* &bgHash) {
 
 void Reference::makeIndexCalcHashTableSize(HashTable& hashTable) {
     uint32_t pcnt = this->parallel;
-    /* First segment stores hash buffer content and total length, second segment stores hash bucket length */
+    /* First segment: hash buffer content and length; second: bucket length. */
     hashTable.resize(pcnt);
 
     int64_t total = hashBuckets;
@@ -930,7 +1387,7 @@ void Reference::makeIndexCalcHashTableSize(HashTable& hashTable) {
             for (n = 0; n < current; n++) {
                 current_cnt = *(p + n);
                 len_bucket++;
-                /* If current bucket has multiple hash values, the first element of hash buffer stores a pointer pointing to the buffer corresponding to the hash values of current bucket */
+                /* Multi-value buckets reserve a slot for their buffer offset. */
                 len_hash += (current_cnt <= 1) ? 1 : (current_cnt + 1);
             }
             hash_buffer.first.second = len_hash;
@@ -957,7 +1414,7 @@ void Reference::makeIndexInitHashTable(const HashTable& hashTable, uint32_t* &ha
     }
 
     hashTableBuffer = MemoryUtil::safeAlloc<uint32_t>(hashBufflen);
-    
+
     int64_t total = hashBuckets;
     uint32_t pcnt = this->parallel;
     int64_t each = hashBuckets / pcnt;
@@ -988,13 +1445,13 @@ void Reference::makeIndexInitHashTable(const HashTable& hashTable, uint32_t* &ha
                     p++;
                     break;
                 case 1:
-                    *pn++ = p - phbuffStart; /* When no hash conflict, next position writes bucket directly */
+                    *pn++ = p - phbuffStart; /* No conflict: bucket points directly into the hash buffer. */
                     p++;
                     break;
                 default:
                     *pn++ = pc - phbuffStart;
-                    *p = pc - phbuffStart; /* When hash conflict, first element of bucket stores offset of hash conflict buffer relative to hash buffer start */
-                    pc += current_cnt;      /* Current bucket has current_cnt hash values, so make current_cnt offsets */
+                    *p = pc - phbuffStart; /* Conflict: bucket stores the offset of its conflict buffer. */
+                    pc += current_cnt;      /* Reserve one offset per hash value. */
                     p++;
                     break;
                 }
@@ -1046,7 +1503,7 @@ void Reference::makeIndexBuildHashTable(const BaseGroupHash* bgHash, uint32_t* &
                     default:
                         pos = hb_curpos[bucket];
                         *(phbuffStart + pos) = (h + n)->baseGroupPos;
-                        hb_curpos[bucket]++; /* This bucket points to next position */
+                        hb_curpos[bucket]++; /* Advance the bucket cursor. */
                         break;
                     }
                 }
@@ -1087,8 +1544,8 @@ void Reference::makeIndexSortHashTable() {
                     if (current_cnt < 255) {
                         p = pstart + phb_buff[n];
                         std::sort(p, p + current_cnt, [](const uint32_t &p1, const uint32_t &p2) -> bool {
-                             return p1 < p2; 
-                        }); // Fix potential core dump issue, returning true for equality causes out-of-bounds, uses quick sort when element count >16 (_S_threshold), uses insertion sort when <=16 (quick sort performance is not ideal for few objects)
+                             return p1 < p2;
+                        }); // Stable ordering, avoids out-of-bounds on equal elements
                     }
                     *(phb_cnt_start + offset + n) = std::min((uint32_t)16, current_cnt);
                 }
@@ -1111,14 +1568,14 @@ void Reference::dumpHashTable() {
         LOG_ERROR("Failed to open hash_table file for writing");
         return;
     }
-    
+
     for (int32_t n = 0; n < hashBuckets; n++) {
         if (hashBucketCnt[n] <= 0) {
             continue;
         }
         fprintf(fp, "bucket %u : ", n);
         uint32_t *p = (hashBucketCnt[n] > 1) ? (hashTableBuffer + hashTableBuffer[n]) : (hashTableBuffer + n);
-            
+
         for (uint32_t m = 0; m < hashBucketCnt[n]; m++) {
             fprintf(fp, "%u,", *(p + m));
         }
@@ -1134,7 +1591,7 @@ void Reference::dumpSquash() {
         LOG_ERROR("Failed to open squash file for writing");
         return;
     }
-    
+
     for(int64_t idx = 0; idx < refGeneSquashlen; idx++) {
         fprintf(fp, "%X", refGeneSquash[idx]);
         if (idx % 64 == 0 && idx != 0) {
@@ -1162,12 +1619,14 @@ const uint32_t* Reference::queryPosition(const uint32_t &hash, uint32_t &length)
 }
 
 void Reference::updateMatchedGene(uint64_t actgPos, uint32_t matchLength) {
-    if (matchLength == 0 || actgPos == 0) {
-        return;
+    if (matchLength == 0 || refGeneSquashMatched == nullptr) {
+        return;   /* demand mode (-n): nothing is packed, so no matched bitmap is kept */
     }
-    uint64_t sposStart = actgPos >> 2;
-    uint64_t sposEnd = (actgPos + matchLength - 1) >> 2;
-    memset(refGeneSquashMatched + sposStart, 1, sposEnd - sposStart + 1);
+    const uint64_t sposStart = actgPos >> 2;
+    const uint64_t sposEnd = (actgPos + matchLength - 1) >> 2;
+    for (uint64_t n = sposStart; n <= sposEnd; ++n) {
+        refGeneSquashMatched[n].store(1, std::memory_order_relaxed);
+    }
 }
 
 /* Get reference squash buffer */
@@ -1185,97 +1644,215 @@ const std::string& Reference::getFastaFileName() const {
     return this->refGeneFile;
 }
 
-/* Get fasta file content length */
-int64_t Reference::getFastaLength() const {
+/* Get fasta file content length (waits for the background checksum pass) */
+int64_t Reference::getFastaLength() {
+    ensureFastaInfo();
     return this->fastaLength;
 }
 
-/* Get fasta file content MD5 */
-const std::string& Reference::getFastaChecksum() const {
+/* Get fasta file content MD5 (waits for the background checksum pass) */
+const std::string& Reference::getFastaChecksum() {
+    ensureFastaInfo();
     return this->fastaChecksum;
-}
-
-/* Get ni file path */
-const std::string& Reference::getNiFilePath() const {
-    return this->niFilePath;
 }
 
 /* Clear unmatched reference to zero */
 void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
+    if (refGeneSquashMatched == nullptr) {
+        return;
+    }
     uint64_t e = startSquashPos + len;
     for (uint64_t n = startSquashPos; n < e; n++) {
-        *(refGeneSquash + n) = (*(refGeneSquashMatched + n)) ? (*(refGeneSquash + n)) : 0;
+        *(refGeneSquash + n) = refGeneSquashMatched[n].load(std::memory_order_relaxed)
+                                   ? (*(refGeneSquash + n)) : 0;
     }
 }
 
 /* Get ACTG bases of specified length at specified position */
-void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
-    uint64_t squashPos = actgPos >> 2;
-    uint8_t* p = refGeneSquash + squashPos;
-    uint8_t ch = *p;
+bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
+{
+    PBGZ_PROF_SCOPE(pbgzprof::REF_DEMAND);
+    if (!squashCacheState || squashCacheState->fd < 0 || out == nullptr || byteOff < 0 ||
+        len == 0 || byteOff + (int64_t)len > squashCacheState->squashLen) {
+        return false;
+    }
+    SquashCacheState& st = *squashCacheState;
+    /* Per-thread last block: a thread reads its records in coordinate order, so almost
+       every call hits this and takes no lock. */
+    struct TlsBlock {
+        int fd = -1;
+        uint64_t bi = UINT64_MAX;
+        std::vector<uint8_t> data;
+    };
+    static thread_local TlsBlock tls;
+    size_t done = 0;
+    while (done < len) {
+        const int64_t abs = byteOff + (int64_t)done;
+        const uint64_t bi = (uint64_t)(abs / st.blockBytes);
+        const size_t inBlock = (size_t)(abs % st.blockBytes);
+        const size_t take = std::min<size_t>(len - done, (size_t)st.blockBytes - inBlock);
+        if (tls.fd != st.fd || tls.bi != bi) {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            auto it = st.blocks.find(bi);
+            if (it == st.blocks.end()) {
+                const int64_t blockStart = (int64_t)bi * st.blockBytes;
+                const int64_t remain = st.squashLen - blockStart;
+                if (remain <= 0) {
+                    return false;
+                }
+                const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
+                SquashBlock blk;
+                blk.data.resize(blen);
+                if (pread(st.fd, blk.data.data(), blen, st.squashOffset + blockStart) !=
+                    (ssize_t)blen) {
+                    return false;
+                }
+                blk.stamp = ++st.clock;
+                if (st.blocks.size() >= st.capacity) {
+                    auto victim = st.blocks.begin();
+                    for (auto x = st.blocks.begin(); x != st.blocks.end(); ++x) {
+                        if (x->second.stamp < victim->second.stamp) {
+                            victim = x;
+                        }
+                    }
+                    st.blocks.erase(victim);
+                }
+                it = st.blocks.emplace(bi, std::move(blk)).first;
+            } else {
+                it->second.stamp = ++st.clock;
+            }
+            tls.data = it->second.data;
+            tls.fd = st.fd;
+            tls.bi = bi;
+        }
+        std::memcpy(out + done, tls.data.data() + inBlock, take);
+        done += take;
+    }
+    return true;
+}
 
-    uint32_t offset  = 0;
+void Reference::squashStretchActg(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff)
+{
+    uint32_t offset = 0;
+    uint8_t ch = *p;
     const char actg4[4] = {'A', 'C', 'T', 'G'};
-    /* Left unaligned part */
-    switch (actgPos & 0x3) 
-    {
-    case 0:
-        break;
+    switch (bitOff) {
+    case 0: break;
     case 1:
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
     case 2:
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
     case 3:
-        *(out + offset++) = actg4[(ch) & 0x3];
+        out[offset++] = actg4[ch & 0x3];
         p++;
         break;
-    default:
-        break;
+    default: break;
     }
-    if (offset == outLen) {
+    if (offset >= outLen) {
         return;
     }
-
-    /* Aligned part */
     uint32_t lenNeed = (outLen - offset) >> 2;
-    for (uint32_t n = 0; n < lenNeed; n++) {
-        *((uint32_t *)(out + offset)) = actgStretch[*p];
+    for (uint32_t n = 0; n < lenNeed; ++n) {
+        *((uint32_t*)(out + offset)) = actgStretch[*p];
         offset += 4;
         p++;
     }
-    if (offset == outLen) {
+    if (offset >= outLen) {
         return;
     }
-
-    /* Right unaligned part */
     lenNeed = outLen - offset;
     ch = *p;
-    switch (lenNeed & 0x3) 
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        break;
+    switch (lenNeed & 0x3) {
+    case 1: out[offset++] = actg4[(ch >> 6) & 0x3]; break;
     case 2:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 6) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
         break;
     case 3:
-        *(out + offset++) = actg4[(ch >> 6) & 0x3];
-        *(out + offset++) = actg4[(ch >> 4) & 0x3];
-        *(out + offset++) = actg4[(ch >> 2) & 0x3];
+        out[offset++] = actg4[(ch >> 6) & 0x3];
+        out[offset++] = actg4[(ch >> 4) & 0x3];
+        out[offset++] = actg4[(ch >> 2) & 0x3];
         break;
-    default:
-        break;
+    default: break;
     }
+}
+
+void Reference::squashStretch2Bits(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff)
+{
+    uint32_t offset = 0;
+    uint8_t ch = *p;
+    switch (bitOff) {
+    case 0: break;
+    case 1:
+        out[offset++] = (ch >> 4) & 0x3;
+        out[offset++] = (ch >> 2) & 0x3;
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    case 2:
+        out[offset++] = (ch >> 2) & 0x3;
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    case 3:
+        out[offset++] = ch & 0x3;
+        p++;
+        break;
+    default: break;
+    }
+    if (offset >= outLen) {
+        return;
+    }
+    uint32_t lenNeed = (outLen - offset) >> 2;
+    for (uint32_t n = 0; n < lenNeed; ++n) {
+        *((uint32_t*)(out + offset)) = actgStretch2bits[*p];
+        offset += 4;
+        p++;
+    }
+    if (offset >= outLen) {
+        return;
+    }
+    lenNeed = outLen - offset;
+    ch = *p;
+    switch (lenNeed & 0x3) {
+    case 1: out[offset++] = (ch >> 6) & 0x3; break;
+    case 2:
+        out[offset++] = (ch >> 6) & 0x3;
+        out[offset++] = (ch >> 4) & 0x3;
+        break;
+    case 3:
+        out[offset++] = (ch >> 6) & 0x3;
+        out[offset++] = (ch >> 4) & 0x3;
+        out[offset++] = (ch >> 2) & 0x3;
+        break;
+    default: break;
+    }
+}
+
+void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
+    if (outLen == 0) {
+        return;
+    }
+    if (demandMode && refGeneSquash == nullptr) {
+        const int64_t byteOff = (int64_t)(actgPos >> 2);
+        const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
+        static thread_local std::vector<uint8_t> tmp;
+        tmp.resize((size_t)(lastByte - byteOff + 1));
+        if (!readSquashBytes(byteOff, tmp.size(), tmp.data())) {
+            std::memset(out, 0, outLen);
+            return;
+        }
+        squashStretchActg(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
+        return;
+    }
+    squashStretchActg(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }
 
 /* Convert to ACTG based on the last 2 bits of each byte */
@@ -1300,72 +1877,22 @@ void Reference::getActgFrom2Bits(const uint8_t *src2Bits, uint32_t src2BitsLen, 
     }
 }
 
-/* Get squash bases of specified length at specified position, i.e., 2 bits placed at the end of one character */
+/* Get 2-bit squash bases for the given range. */
 void Reference::getStretch2Bits1Char(uint8_t *out, uint32_t outLen, uint64_t actgPos) {
-    uint32_t offset = 0;
-    uint64_t squashPos = actgPos >> 2;
-    
-    uint8_t *p = refGeneSquash + squashPos;
-    uint8_t ch = *p;
-
-    /* Left unaligned part */
-    switch (actgPos & 0x3) 
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = (ch >> 4) & 0x3;
-        *(out + offset++) = (ch >> 2) & 0x3;
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    case 2:
-        *(out + offset++) = (ch >> 2) & 0x3;
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    case 3:
-        *(out + offset++) = (ch) & 0x3;
-        p++;
-        break;
-    default:
-        break;
-    }
-    if (offset == outLen) {
+    if (outLen == 0) {
         return;
     }
-
-    /* Aligned part */
-    uint32_t lenNeed = (outLen - offset) >> 2;
-    for (uint32_t n = 0; n < lenNeed; n++) {
-        *((uint32_t *)(out + offset)) = actgStretch2bits[*p];
-        offset += 4;
-        p++;
-    }
-    if (offset == outLen) {
+    if (demandMode && refGeneSquash == nullptr) {
+        const int64_t byteOff = (int64_t)(actgPos >> 2);
+        const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
+        static thread_local std::vector<uint8_t> tmp;
+        tmp.resize((size_t)(lastByte - byteOff + 1));
+        if (!readSquashBytes(byteOff, tmp.size(), tmp.data())) {
+            std::memset(out, 0, outLen);
+            return;
+        }
+        squashStretch2Bits(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
         return;
     }
-
-    /* Right unaligned part */
-    lenNeed = outLen - offset;
-    ch = *p;
-    switch (lenNeed & 0x3) 
-    {
-    case 0:
-        break;
-    case 1:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        break;
-    case 2:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        *(out + offset++) = (ch >> 4) & 0x3;
-        break;
-    case 3:
-        *(out + offset++) = (ch >> 6) & 0x3;
-        *(out + offset++) = (ch >> 4) & 0x3;
-        *(out + offset++) = (ch >> 2) & 0x3;
-        break;
-    default:
-        break;
-    }
+    squashStretch2Bits(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }

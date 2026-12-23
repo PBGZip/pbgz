@@ -2,23 +2,11 @@
  * actg.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
@@ -26,14 +14,19 @@
 #include <stdint.h>
 #include <mutex>
 #include <bitset>
+#include <cstring>
 #include "utils/memory_util.h"
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* ACTG pair lookup table */
 static uint16_t *actgp = nullptr;
 static std::mutex actgpMutex;
 
 /*  ACTG -> 00011011 */
-static inline int64_t actgSquash(const uint8_t *base, int64_t baseLen, uint8_t *dst) {
+static inline int64_t actgSquashScalar(const uint8_t *base, int64_t baseLen, uint8_t *dst) {
     uint8_t *squash = dst;
     int64_t len4align = (baseLen >> 2) << 2;
     int64_t len4remain = baseLen - len4align;
@@ -50,8 +43,64 @@ static inline int64_t actgSquash(const uint8_t *base, int64_t baseLen, uint8_t *
     return (squash - dst);
 }
 
-/* Calculate complementary strand of bases */
-static inline void actgPair(uint8_t *dst, const uint8_t *src, const size_t len) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+
+/*
+ * 16 ASCII bases -> 4 packed bytes.  Each group of four is packed in reverse
+ * order like the scalar loop (the last base occupies the low bits); the four
+ * 2-bit fields are disjoint, so pairwise addition is equivalent to OR.
+ */
+static inline int64_t actgSquashNeon(const uint8_t *base, int64_t baseLen, uint8_t *dst) {
+    static const uint8_t kShifts[16] = {6, 4, 2, 0, 6, 4, 2, 0,
+                                        6, 4, 2, 0, 6, 4, 2, 0};
+    const uint8x16_t mask = vdupq_n_u8(0x06);
+    const int8x16_t shifts = vreinterpretq_s8_u8(vld1q_u8(kShifts));
+    uint8_t *out = dst;
+    int64_t n = 0;
+
+    for (; n + 16 <= baseLen; n += 16) {
+        uint8x16_t x = vandq_u8(vld1q_u8(base + n), mask);
+        x = vshrq_n_u8(x, 1);
+        x = vshlq_u8(x, shifts);
+        const uint8x16_t pairs = vpaddq_u8(x, x);
+        const uint8x16_t groups = vpaddq_u8(pairs, pairs);
+        const uint32_t packed =
+            vget_lane_u32(vreinterpret_u32_u8(vget_low_u8(groups)), 0);
+        memcpy(out, &packed, sizeof(packed));
+        out += 4;
+    }
+
+    /* Same grouping rules as the scalar implementation for the last <16 bytes. */
+    const int64_t rem = baseLen - n;
+    const int64_t len4 = (rem >> 2) << 2;
+    const uint8_t *p = base + n;
+    for (int64_t i = 0; i < len4; i += 4) {
+        *out++ = (uint8_t)(((p[i + 3] & 0x06) >> 1) | ((p[i + 2] & 0x06) << 1) |
+                           ((p[i + 1] & 0x06) << 3) | ((p[i] & 0x06) << 5));
+    }
+    if (len4 < rem) {
+        uint8_t v = 0;
+        for (int64_t i = len4; i < rem; ++i) {
+            v = (uint8_t)(v | (((p[i] & 0x06) >> 1) << (6 - ((i - len4) << 1))));
+        }
+        *out++ = v;
+    }
+    return (int64_t)(out - dst);
+}
+
+#endif /* __aarch64__ && __ARM_NEON */
+
+static inline int64_t actgSquash(const uint8_t *base, int64_t baseLen, uint8_t *dst) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    return actgSquashNeon(base, baseLen, dst);
+#else
+    return actgSquashScalar(base, baseLen, dst);
+#endif
+}
+
+/* Calculate the reverse complement of a base string (table-based reference implementation).
+   actgPairNeon below must reproduce it byte for byte, because callers hash/match the result. */
+static inline void actgPairScalar(uint8_t *dst, const uint8_t *src, const size_t len) {
     if (dst == nullptr || src == nullptr || len == 0) {
         return;
     }
@@ -82,13 +131,13 @@ static inline void actgPair(uint8_t *dst, const uint8_t *src, const size_t len) 
     for (ps = (uint8_t *)src; ps != ealign8; ps += 8) {
         x = (*((uint64_t *)ps)) & 0x0606060606060606;
         pd -= 2;
-        *((uint16_t *)(pd)) = actgp[*((uint16_t *)(&x))];
+        *((uint16_t *)(pd)) = actgp[(uint16_t)(x >> 0)];
         pd -= 2;
-        *((uint16_t *)(pd)) = actgp[*((uint16_t *)(&x) + 1)];
+        *((uint16_t *)(pd)) = actgp[(uint16_t)(x >> 16)];
         pd -= 2;
-        *((uint16_t *)(pd)) = actgp[*((uint16_t *)(&x) + 2)];
+        *((uint16_t *)(pd)) = actgp[(uint16_t)(x >> 32)];
         pd -= 2;
-        *((uint16_t *)(pd)) = actgp[*((uint16_t *)(&x) + 3)];
+        *((uint16_t *)(pd)) = actgp[(uint16_t)(x >> 48)];
     }
 
     ps = ealign8;
@@ -101,6 +150,63 @@ static inline void actgPair(uint8_t *dst, const uint8_t *src, const size_t len) 
     }
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+
+/* Complement of one masked base: 0 -> T, 2 -> G, 4 -> A, 6 -> C. */
+static inline uint8_t actgComplement(uint8_t base)
+{
+    static const char kComp[7] = {'T', 0, 'G', 0, 'A', 0, 'C'};
+    return (uint8_t)kComp[base & 0x06];
+}
+
+/*
+ * Vector version of actgPairScalar: same output bytes (reverse complement), without the
+ * 128 KiB uint16_t lookup table, so the hot loop does not thrash a 128 KiB L1d.
+ */
+static inline void actgPairNeon(uint8_t *dst, const uint8_t *src, const size_t len)
+{
+    static const uint8_t kLookup[16] = {'T', 0, 'G', 0, 'A', 0, 'C', 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8x16_t table = vld1q_u8(kLookup);
+    const uint8x16_t mask = vdupq_n_u8(0x06);
+    const size_t bulk = (len >> 3) << 3;
+
+    size_t j = 0;
+    for (; j + 16 <= bulk; j += 16) {
+        const uint8x16_t x = vandq_u8(vld1q_u8(src + j), mask);
+        uint8x16_t c = vqtbl1q_u8(table, x);
+        c = vrev64q_u8(c);
+        c = vextq_u8(c, c, 8);
+        vst1q_u8(dst + len - j - 16, c);
+    }
+    if (j + 8 <= bulk) {
+        const uint8x8_t x = vand_u8(vld1_u8(src + j), vdup_n_u8(0x06));
+        uint8x8_t c = vtbl1_u8(vld1_u8(kLookup), x);
+        c = vrev64_u8(c);
+        vst1_u8(dst + len - j - 8, c);
+        j += 8;
+    }
+    /* Trailing <8 bytes: written byte-reversed into the front, like the scalar tail
+       (its pd starts at dst + len - bulk). */
+    const size_t tail = len - bulk;
+    for (size_t k = bulk; k < len; ++k) {
+        dst[tail - 1 - (k - bulk)] = actgComplement(src[k]);
+    }
+}
+
+#endif /* __aarch64__ && __ARM_NEON */
+
+/* Calculate complementary strand of bases */
+static inline void actgPair(uint8_t *dst, const uint8_t *src, const size_t len) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (dst != nullptr && src != nullptr && len != 0) {
+        actgPairNeon(dst, src, len);
+    }
+#else
+    actgPairScalar(dst, src, len);
+#endif
+}
+
 /* Count the number of different characters between two strings */
 static inline uint32_t getDiffCnt(const uint8_t *s1, const uint8_t *s2, uint32_t len) {
     uint32_t n = 0, zcnt = 0;
@@ -110,8 +216,8 @@ static inline uint32_t getDiffCnt(const uint8_t *s1, const uint8_t *s2, uint32_t
     return len - zcnt;
 }
 
-/* Count the number of different ACTG bases after squash, e.g., count between 01001011 and 01101110 is 3 */
-static inline uint32_t actgSquashDiffCnt(const uint8_t *s1, const uint8_t *s2, uint32_t len) {
+/* Count differing ACTG bases after squash. */
+static inline uint32_t actgSquashDiffCntScalar(const uint8_t *s1, const uint8_t *s2, uint32_t len) {
     // Add safety checks
     if (s1 == nullptr || s2 == nullptr) {
         return 0;
@@ -154,7 +260,42 @@ static inline uint32_t actgSquashDiffCnt(const uint8_t *s1, const uint8_t *s2, u
     return cnt;
 }
 
-/* Calculate mapping relationship between base and reference after squash, 2bits placed at end of byte, store 0 if content is same, otherwise store original 2bits of base */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+
+/* Same per-byte bit folding as the scalar loop, 16 bytes at a time. */
+static inline uint32_t actgSquashDiffCntNeon(const uint8_t *s1, const uint8_t *s2, uint32_t len) {
+    if (s1 == nullptr || s2 == nullptr || len == 0) {
+        return 0;
+    }
+
+    const uint8x16_t mask = vdupq_n_u8(0x55);
+    uint32_t cnt = 0;
+    uint32_t n = 0;
+    for (; n + 16 <= len; n += 16) {
+        const uint8x16_t x = veorq_u8(vld1q_u8(s1 + n), vld1q_u8(s2 + n));
+        const uint8x16_t folded =
+            vorrq_u8(vandq_u8(x, mask), vandq_u8(vshrq_n_u8(x, 1), mask));
+        cnt += vaddvq_u8(vcntq_u8(folded));
+    }
+    for (; n < len; ++n) {
+        uint8_t x = (uint8_t)(s1[n] ^ s2[n]);
+        x = (uint8_t)((x & 0x55) | ((x >> 1) & 0x55));
+        cnt += (uint32_t)__builtin_popcount((unsigned)x);
+    }
+    return cnt;
+}
+
+#endif /* __aarch64__ && __ARM_NEON */
+
+static inline uint32_t actgSquashDiffCnt(const uint8_t *s1, const uint8_t *s2, uint32_t len) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    return actgSquashDiffCntNeon(s1, s2, len);
+#else
+    return actgSquashDiffCntScalar(s1, s2, len);
+#endif
+}
+
+/* Map base to reference after squash; 2 bits at end of byte, 0 if same, else original base bits. */
 static inline uint32_t actgStretchMapping(const uint8_t *squashBase, const uint8_t *squashRefe, uint32_t squashLen, uint8_t *dst) {
     if (squashBase == nullptr || squashRefe == nullptr || squashLen == 0 || dst == nullptr) {
         return 0;
@@ -212,8 +353,8 @@ static inline uint32_t actgStretchMapping(const uint8_t *squashBase, const uint8
     return offset;
 }
 
-/* Calculate mapping relationship between base and reference after squash, 2bits placed at end of byte */
-static inline uint32_t actgStretchMappingXor(const uint8_t *squashBase, const uint8_t *squashRefe, uint32_t squashLen, uint8_t *dst) {
+/* Map base to reference after squash; 2 bits placed at end of byte. */
+static inline uint32_t actgStretchMappingXorScalar(const uint8_t *squashBase, const uint8_t *squashRefe, uint32_t squashLen, uint8_t *dst) {
     uint32_t n, offset = 0, x32, next;
     uint64_t x64, x64_1, x64_2;
     uint8_t *p;
@@ -317,7 +458,54 @@ static inline uint32_t actgStretchMappingXor(const uint8_t *squashBase, const ui
     return offset;
 }
 
-/* Encode ACTG, each base still occupies 1 byte after encoding, but only the last 2 bits are valid */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+
+/*
+ * Expand eight squash bytes into 32 bytes: each 2-bit field becomes one byte,
+ * most-significant field first, matching the scalar STRETCH_XOR macros.
+ */
+static inline uint32_t actgStretchMappingXorNeon(const uint8_t *squashBase,
+                                                 const uint8_t *squashRefe,
+                                                 uint32_t squashLen, uint8_t *dst) {
+    const uint8x8_t mask = vdup_n_u8(0x03);
+    uint32_t n = 0;
+    uint32_t offset = 0;
+
+    for (; n + 8 <= squashLen; n += 8) {
+        const uint8x8_t x = veor_u8(vld1_u8(squashBase + n), vld1_u8(squashRefe + n));
+        uint8x8x4_t out;
+        out.val[0] = vand_u8(vshr_n_u8(x, 6), mask);
+        out.val[1] = vand_u8(vshr_n_u8(x, 4), mask);
+        out.val[2] = vand_u8(vshr_n_u8(x, 2), mask);
+        out.val[3] = vand_u8(x, mask);
+        vst4_u8(dst + offset, out);
+        offset += 32;
+    }
+
+    /* The scalar tail writes one 4-byte group per remaining squash byte. */
+    for (; n < squashLen; ++n) {
+        const uint32_t x = (uint32_t)(squashBase[n] ^ squashRefe[n]);
+        const uint32_t v = ((x & 0xC0) >> 6) | ((x & 0x30) << 4) |
+                           ((x & 0x0C) << 14) | ((x & 0x03) << 24);
+        memcpy(dst + offset, &v, sizeof(v));
+        offset += 4;
+    }
+    return offset;
+}
+
+#endif /* __aarch64__ && __ARM_NEON */
+
+static inline uint32_t actgStretchMappingXor(const uint8_t *squashBase,
+                                             const uint8_t *squashRefe,
+                                             uint32_t squashLen, uint8_t *dst) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    return actgStretchMappingXorNeon(squashBase, squashRefe, squashLen, dst);
+#else
+    return actgStretchMappingXorScalar(squashBase, squashRefe, squashLen, dst);
+#endif
+}
+
+/* Encode ACTG: 1 byte per base, only the last 2 bits are valid. */
 static inline void actgEncode(const uint8_t *src, uint8_t *dst, uint32_t len) {
     uint32_t n, align8 = len >> 3 << 3;
 

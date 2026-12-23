@@ -2,109 +2,1186 @@
  * compress_engine.cpp - Source file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 
 #include "compress_engine.h"
-#include "fastq_actuator.h"
-#include "binary_actuator.h"
+#include "profile_stats.h"
+#include "utils/checksum.h"
 #include "utils/path_util.h"
 #include "coder_ppmd.h"
 #include "coder_json.h"
+#include "codec_actuator_adapter.h"
+#include "codec_selector.h"
+#include "bam_actuator.h"
+#include "field_coder_config.h"
+#include "pbgz_index.h"   /* SamIndex / BlockPosition, used by the index paths below */
+#include "sam_info.h"
+
+/* Diagnostic switch: when true the BAM path always uses the structured columns
+   (the binary fallback is skipped) so structured-only sizes can be measured. */
+static constexpr bool kBamStructuredOnly = false;
+
+/* Raw-BAM whole-block FC fallback is only worthwhile on missing-SEQ blocks whose
+   missing ratio is high enough.  Level >= 8 uses much larger blocks (100k reads /
+   50M bases), where a binary trial is expensive; lower levels use smaller blocks and
+   can afford to trial moderately missing blocks too. */
+static constexpr uint32_t kBamFallbackLowLevelMissingPct = 30;
+static constexpr uint32_t kBamFallbackHighLevelMissingPct = 50;
+
+static inline uint32_t bamFallbackMissingPct(uint8_t level)
+{
+    return (level >= 8) ? kBamFallbackHighLevelMissingPct : kBamFallbackLowLevelMissingPct;
+}
+/* Speculative raw-binary overlap after the warm-up window is only worthwhile when
+   almost all records carry SEQ; blocks dominated by missing SEQ normally keep the
+   structured reference columns and the helper would just steal CPU. */
+static constexpr uint32_t kBamOverlapMaxMissingPct = 5;
+
+/* Count records and records with l_seq == 0 (SEQ '*') in a structured BAM block. */
+static void bamStructuredBlockMissingCounts(const RoughIOBlock* blockPtr,
+                                            uint32_t& records, uint32_t& missing)
+{
+    records = 0;
+    missing = 0;
+    if (blockPtr == nullptr) {
+        return;
+    }
+    const std::shared_ptr<BamColumns> cols = blockPtr->getBamColumns();
+    if (cols == nullptr) {
+        return;
+    }
+    const size_t off = (size_t)cols->recordStreamOffset;
+    const size_t len = (size_t)blockPtr->getDataLen();
+    if (off > len) {
+        return;
+    }
+    const uint8_t* p = blockPtr->getBuffer() + off;
+    size_t rem = len - off;
+    while (rem >= 4) {
+        int32_t recSize = 0;
+        memcpy(&recSize, p, 4);
+        p += 4;
+        rem -= 4;
+        if (recSize < 32 || (size_t)recSize > rem) {
+            return;
+        }
+        int32_t lSeq = 0;
+        memcpy(&lSeq, p + 16, 4);
+        ++records;
+        if (lSeq == 0) {
+            ++missing;
+        }
+        p += (size_t)recSize;
+        rem -= (size_t)recSize;
+    }
+}
+
+#include <bzlib.h>
 
 int32_t CompressEngine::init() {
-    if (0 != PbgzEngine::init()) {
+    if (0 != CodecEngine::init()) {
         return -1;
     }
 
-    indexBlockQueue.setCapility(2);
-    freeIndexBlockQueue.setCapility(2);
-    for (uint32_t i = 0; i < freeIndexBlockQueue.getCapility(); ++i) {
+    indexBlockQueue->setCapility(2);
+    freeIndexBlockQueue->setCapility(2);
+    for (uint32_t i = 0; i < freeIndexBlockQueue->getCapility(); ++i) {
         RoughIOBlock* ptr = MemoryUtil::safeNewClass<RoughIOBlock>();
         if (ptr == nullptr) {
             LOG_ERROR("Failed to create RoughIOBlock for freeIndexBlockQueue");
             return -1;
         }
-        freeIndexBlockQueue.push(ptr);
+        freeIndexBlockQueue->push(ptr);
     }
-    
+
     return 0;
 }
 
+void CompressEngine::initStatsBasedOnFileType(BlockType fileType) {
+    if (statsInitialized) {
+        return;
+    }
+    /* Statistics are only requested with -s: don't even allocate the counters otherwise. */
+    if (!parameter.showStat) {
+        statsInitialized = true;
+        return;
+    }
+
+    if (BlockUtil::isSAMBlock(fileType) || BlockUtil::isBAMBlock(fileType)) {
+        stats = std::make_unique<SamStat>();
+        if (stats->init() != 0) {
+            LOG_ERROR("Failed to initialize SamStat");
+        } else {
+            LOG_INFO("Initialized SamStat for SAM file compression");
+        }
+    } else if (BlockUtil::isFastqBlock(fileType)) {
+        stats = std::make_unique<FastqStat>();
+        if (stats->init() != 0) {
+            LOG_ERROR("Failed to initialize FastqStat");
+        } else {
+            LOG_INFO("Initialized FastqStat for FASTQ file compression");
+        }
+    } else {
+        LOG_DEBUG("File type %d does not require stats initialization", fileType);
+    }
+
+    statsInitialized = true;
+}
+
+void CompressEngine::startSamOptionPlan(RoughIOBlock* blockPtr)
+{
+    optionPlanStarted = true;
+    if (blockPtr == nullptr || blockPtr->getDataLen() == 0) {
+        return;
+    }
+    /* The block is queued for a worker right after this, so the plan reads a private copy. */
+    std::vector<uint8_t> buffer(blockPtr->getBuffer(),
+                                blockPtr->getBuffer() + blockPtr->getDataLen());
+    std::vector<size_t> npos = blockPtr->getNpos();
+
+    Reference* ref = getReference();
+    const uint8_t mode = parameter.mode;
+    SamOptionPlan& plan = getSamOptionPlan();
+    {
+        std::lock_guard<std::mutex> lock(plan.mutex);
+        plan.started = true;
+    }
+    try {
+        optionPlanThread = std::thread([&plan, buffer = std::move(buffer),
+                                        npos = std::move(npos), ref, mode]() mutable {
+            std::unordered_map<std::string, std::string> layout;
+            buildSamOptionPlan(buffer.data(), (uint32_t)buffer.size(), npos, ref, mode, layout);
+            {
+                std::lock_guard<std::mutex> lock(plan.mutex);
+                plan.layout = std::move(layout);
+                plan.ready = true;
+            }
+            plan.cv.notify_all();
+        });
+    } catch (...) {
+        /* No thread: leave the plan empty and release anyone waiting on it. */
+        std::lock_guard<std::mutex> lock(plan.mutex);
+        plan.ready = true;
+        plan.cv.notify_all();
+    }
+}
+
 CompressEngine::~CompressEngine() {
-    while(!freeIndexBlockQueue.empty()) {
-        RoughIOBlock* ptr = freeIndexBlockQueue.get();
+    if (optionPlanThread.joinable()) {
+        optionPlanThread.join();
+    }
+    while(!freeIndexBlockQueue->empty()) {
+        RoughIOBlock* ptr = freeIndexBlockQueue->get();
         MemoryUtil::safeDeleteClass(ptr);
     }
 
-    while(!indexBlockQueue.empty()) {
-        RoughIOBlock* ptr = indexBlockQueue.get();
+    while(!indexBlockQueue->empty()) {
+        RoughIOBlock* ptr = indexBlockQueue->get();
         MemoryUtil::safeDeleteClass(ptr);
     }
 }
 
 BlockReader* CompressEngine::createBlockReader() {
-    BlockReader* blockReader = MemoryUtil::safeNewClass<BlockReader>(ioReader);
+    /* BAM always uses the structured column reader, for both -m archive and
+       -m fast.  The mode now selects the encoder profile inside BamActuator;
+       SAM files continue to use the text reader and SamActuator. */
+    /* pbgzAsOpaque: read a pbgz file as opaque binary instead of decoding it. bgzfThreads
+       sizes the parallel BAM inflate stage (one per six coding threads, see
+       bamInflateThreadNum). */
+    BlockReader* blockReader = BlockFactory::createBlockReader(
+        ioReader, parameter.compressLevel, true, /*bamStruct=*/true, true,
+        bamInflateThreadNum(parameter.threadNum));
     if (blockReader == nullptr) {
         LOG_ERROR("Create block reader failed.");
         return nullptr;
     }
-    if (0 != blockReader->init()) {
-        LOG_ERROR("BlockReader init failed");
-        MemoryUtil::safeDeleteClass(blockReader);
-        return nullptr;
-    }
-
     return blockReader;
 }
 
 BlockWriter* CompressEngine::createBlockWriter() {
-   PbgzBlockWriter* blockWriter = MemoryUtil::safeNewClass<PbgzBlockWriter>(ioWriter);
+    PbgzBlockWriter* blockWriter = BlockFactory::createPbgzBlockWriter(ioWriter);
     if (blockWriter == nullptr) {
         LOG_ERROR("pbgzWriter is NULL.");
         return nullptr;
     }
-    blockWriter->init();
     blockWriter->setBaseFileMeta(baseFileMeta);
     blockWriter->writeBaseFileMeta();
     return blockWriter;
 }
 
+void CompressEngine::releaseBlockReader(BlockReader* &blockReader) {
+    MemoryUtil::safeDeleteClass(blockReader);
+}
+
+void CompressEngine::releaseBlockWriter(BlockWriter* &blockWriter) {
+    MemoryUtil::safeDeleteClass(blockWriter);
+}
+
 Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) {
-    FastqActuator* fastqActuator = dynamic_cast<FastqActuator*>(actuator);
+    /* Pre-analysis runs on the coder side; state stays in the actuator for compression. */
+    FastqCompressActuator* fastqActuator = dynamic_cast<FastqCompressActuator*>(actuator);
     if (fastqActuator != nullptr) {
-        if (0 != fastqActuator->preAnalysis()) {
+        FastqCodecActuator* fastqCodecActuator = fastqActuator->getCodecActuator();
+        if (0 != fastqCodecActuator->preAnalysis()) {
             LOG_INFO("Fastq preAnalysis failed");
             MemoryUtil::safeDeleteClass(fastqActuator);
-            return MemoryUtil::safeNewClass<BinaryActuator>(inBlockPtr, outBlockPtr);
+            inBlockPtr->setBlockType(BINARY);
+            BinaryCompressActuator* binaryActuator = MemoryUtil::safeNewClass<BinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+            if (binaryActuator == nullptr) {
+                return nullptr;
+            }
+            binaryActuator->initial();
+            return binaryActuator;
         }
     }
+
+    /* File-level BAM fallback decision: once binary won the warm-up, skip the
+       structured column encode entirely (and vice versa). */
+    const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
+    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    if (bamActuator != nullptr && !kBamStructuredOnly &&
+        preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1) {
+        uint32_t scanRecords = 0, scanMissing = 0;
+        bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+        const bool scanHighMissing =
+            scanRecords > 0 &&
+            (uint64_t)scanMissing * 100 >=
+                (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
+        if (!(scanMissing > 0 && scanHighMissing)) {
+            if (parameter.isMakeIndex) {
+                const auto cols = inBlockPtr->getBamColumns();
+                const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+                const size_t dataLen = (size_t)inBlockPtr->getDataLen();
+                if (offset <= dataLen &&
+                    buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
+                                                dataLen - offset,
+                                                (uint32_t)inBlockPtr->getBlockId(),
+                                                this) != 0) {
+                    LOG_ERROR("Build BAM index failed for raw fallback block %ld",
+                              (long)inBlockPtr->getBlockId());
+                }
+            }
+            MemoryUtil::safeDeleteClass(bamActuator);
+            inBlockPtr->setBlockType(BINARY);
+            BamRawBinaryCompressActuator* binaryActuator =
+                MemoryUtil::safeNewClass<BamRawBinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+            if (binaryActuator == nullptr) {
+                return nullptr;
+            }
+            binaryActuator->initial();
+            return binaryActuator;
+        }
+    }
+
+    SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
+    if (samActuator != nullptr) {
+        SamCodecActuator* samCodecActuator = samActuator->getCodecActuator();
+        if (0 != samCodecActuator->preAnalysis()) {
+            LOG_INFO("sam preAnalysis failed");
+            MemoryUtil::safeDeleteClass(samActuator);
+            inBlockPtr->setBlockType(BINARY);
+            BinaryCompressActuator* binaryActuator = MemoryUtil::safeNewClass<BinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+            if (binaryActuator == nullptr) {
+                return nullptr;
+            }
+            binaryActuator->initial();
+            return binaryActuator;
+        }
+    }
+
     return actuator;
 }
 
-int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock*, RoughIOBlock*) {
-    int32_t ret = actuator->compress();
+void CompressEngine::coderBlockDone(int64_t blockId)
+{
+    if (blockId < 0) {
+        return;
+    }
+    const uint32_t bid = (uint32_t)blockId;
+    preprocessInfo.markSeqNoRefBlockDone(bid);
+    preprocessInfo.markSeqProbeBlockDone(bid);
+    if (bid >= 1 && bid <= 4) {
+        preprocessInfo.markBamWarmupDone(bid);
+    }
+}
+
+int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPtr,
+                                     RoughIOBlock* outBlockPtr) {
+    /* Warm-up BAM blocks (1..4) need both the structured-column and the raw-binary
+       candidate sizes to settle the deterministic file-level mode.  Run the binary
+       candidate on a helper thread while the structured encoder runs so the two full
+       block compressions overlap instead of serializing the warm-up decision. */
+    std::unique_ptr<RoughIOBlock> warmupScratch;
+    std::thread warmupBinaryThread;
+    struct WarmupThreadJoiner {
+        std::thread* thread;
+        ~WarmupThreadJoiner()
+        {
+            if (thread != nullptr && thread->joinable()) {
+                thread->join();
+            }
+        }
+    } warmupJoiner{&warmupBinaryThread};
+    bool warmupBinaryStarted = false;
+    bool warmupBinaryOk = false;
+    /* Blocks after the warm-up window may start while blocks 1..4 are still
+       trialling columns vs binary.  Prepare the raw-binary candidate in parallel
+       with the structured encode so that, if the warm-up verdict selects binary,
+       the replacement output is already ready instead of being encoded serially
+       after waitBamWarmupResolved().  Mode 0 keeps the structured output and
+       discards the scratch block. */
+    std::unique_ptr<RoughIOBlock> overlapScratch;
+    bool overlapBinaryStarted = false;
+    bool overlapBinaryOk = false;
+    std::thread overlapBinaryThread;
+    struct OverlapThreadJoiner {
+        std::thread* thread;
+        ~OverlapThreadJoiner()
+        {
+            if (thread != nullptr && thread->joinable()) {
+                thread->join();
+            }
+        }
+    } overlapJoiner{&overlapBinaryThread};
+    const BlockType inputBlockTypeBeforeWarmup =
+        (inBlockPtr != nullptr) ? inBlockPtr->getBlockType() : TYPE_UNKNOW;
+    BamCompressActuator* preBamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    if (preBamActuator != nullptr && !kBamStructuredOnly && inBlockPtr != nullptr &&
+        outBlockPtr != nullptr) {
+        const int64_t preRawId = inBlockPtr->getBlockId();
+        const uint32_t preBlockId = (preRawId >= 0) ? (uint32_t)preRawId : 0;
+        if (preBlockId >= 1 && preBlockId <= 4 &&
+            inBlockPtr->getBamColumns() != nullptr) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            BamCodecActuator* codec = preBamActuator->getCodecActuator();
+            if (scanMissing > 0 && codec != nullptr && codec->prepareColumns() == 0 &&
+                codec->missingSeqCount() > 0) {
+                const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                const size_t scratchCap =
+                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                warmupScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                if (warmupScratch != nullptr) {
+                    warmupBinaryThread = std::thread(
+                        [this, inBlockPtr, scratch = warmupScratch.get(), &warmupBinaryOk]() {
+                            BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
+                            binary.setUpdateInputBlockType(false);
+                            warmupBinaryOk = (binary.compress() == 0);
+                        });
+                    warmupBinaryStarted = true;
+                }
+            }
+        } else if (preBlockId > 4 &&
+                   inBlockPtr->getBamColumns() != nullptr &&
+                   preprocessInfo.bamWarmupModePossible.load(std::memory_order_acquire) != 0 &&
+                   preprocessInfo.bamTrialMode.load(std::memory_order_acquire) < 0) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            const bool scanHighMissing =
+                scanRecords > 0 &&
+                (uint64_t)scanMissing * 100 >=
+                    (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
+            const bool overlapCandidate =
+                scanRecords > 0 &&
+                scanMissing * 100 < scanRecords * kBamOverlapMaxMissingPct;
+            if (!(scanMissing > 0 && scanHighMissing) && overlapCandidate) {
+                const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                const size_t scratchCap =
+                    std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                overlapScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                if (overlapScratch != nullptr) {
+                    overlapBinaryThread = std::thread(
+                        [this, inBlockPtr, scratch = overlapScratch.get(), &overlapBinaryOk]() {
+                            BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
+                            binary.setUpdateInputBlockType(false);
+                            overlapBinaryOk = (binary.compress() == 0);
+                        });
+                    overlapBinaryStarted = true;
+                }
+            }
+        }
+    }
+    int32_t ret = PbgzEngine::actuatorProc(actuator, inBlockPtr, outBlockPtr);
+    if (warmupBinaryStarted) {
+        warmupBinaryThread.join();
+        warmupBinaryStarted = false;
+    }
+    if (overlapBinaryStarted) {
+        overlapBinaryThread.join();
+        overlapBinaryStarted = false;
+    }
+    if (ret != 0 || actuator == nullptr || inBlockPtr == nullptr || outBlockPtr == nullptr) {
+        return ret;
+    }
+    const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
+    SamCompressActuator* samActuator = dynamic_cast<SamCompressActuator*>(actuator);
+    BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
+    uint32_t bamMissing = 0;
+    uint32_t bamRecords = 0;
+    if (bamActuator != nullptr && bamActuator->getCodecActuator() != nullptr) {
+        bamMissing = bamActuator->getCodecActuator()->missingSeqCount();
+        bamRecords = bamActuator->getCodecActuator()->recordCount();
+    }
+    auto tryBinaryFallback = [&](const char* label, bool bam, bool updateTrialMode) {
+        /* The binary coder can emit close to (or slightly above) the input size; a
+           scratch block sized only by the configured block size overflows for the
+           larger BAM blocks and corrupts the heap. */
+        const size_t inLen = (size_t)inBlockPtr->getDataLen();
+        const size_t scratchCap =
+            std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+        std::unique_ptr<RoughIOBlock> scratch = std::make_unique<RoughIOBlock>(scratchCap);
+        if (scratch == nullptr) {
+            return;
+        }
+        const BlockType originalType = inBlockPtr->getBlockType();
+        bool binaryOk = false;
+        if (bam) {
+            BamRawBinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
+            binaryOk = (binary.initial() == 0 && binary.process() == 0);
+        } else {
+            BinaryCompressActuator binary(inBlockPtr, scratch.get(), this);
+            binaryOk = (binary.initial() == 0 && binary.process() == 0);
+        }
+        if (!binaryOk) {
+            inBlockPtr->setBlockType(originalType);
+            return;
+        }
+        const size_t colLen = (size_t)outBlockPtr->getDataLen() + outBlockPtr->getMetaLen();
+        const size_t binLen = (size_t)scratch->getDataLen() + scratch->getMetaLen();
+        if (binLen < colLen) {
+            outBlockPtr->reset();
+            if (outBlockPtr->ensureCapacity(binLen + 1) != 0) {
+                inBlockPtr->setBlockType(originalType);
+                return;
+            }
+            memcpy(outBlockPtr->getBuffer(), scratch->getBuffer(), binLen);
+            outBlockPtr->setDataLen(scratch->getDataLen());
+            outBlockPtr->setMetaLen(scratch->getMetaLen());
+            outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+            inBlockPtr->setBlockType(BINARY);
+            if (parameter.verbose) {
+                fprintf(stderr, "[block %ld] %s: missing=%u/%u columns %zu bytes, binary %zu bytes -> binary\n",
+                        (long)inBlockPtr->getBlockId(), label, bamMissing, bamRecords,
+                        colLen, binLen);
+            }
+        } else {
+            inBlockPtr->setBlockType(originalType);
+            if (parameter.verbose) {
+                fprintf(stderr, "[block %ld] %s: missing=%u/%u columns %zu bytes, binary %zu bytes -> columns\n",
+                        (long)inBlockPtr->getBlockId(), label, bamMissing, bamRecords,
+                        colLen, binLen);
+            }
+        }
+        if (bam && updateTrialMode) {
+            if (bamBlockId >= 1 && bamBlockId <= 4) {
+                preprocessInfo.recordBamWarmupSample((uint64_t)colLen, (uint64_t)binLen);
+            }
+        }
+    };
+
+    bool warmupTrialDone = false;
+    if (warmupScratch != nullptr) {
+        if (warmupBinaryOk) {
+            const size_t colLen =
+                (size_t)outBlockPtr->getDataLen() + (size_t)outBlockPtr->getMetaLen();
+            const size_t binLen =
+                (size_t)warmupScratch->getDataLen() + (size_t)warmupScratch->getMetaLen();
+            if (binLen < colLen) {
+                outBlockPtr->reset();
+                if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
+                    memcpy(outBlockPtr->getBuffer(), warmupScratch->getBuffer(), binLen);
+                    outBlockPtr->setDataLen(warmupScratch->getDataLen());
+                    outBlockPtr->setMetaLen(warmupScratch->getMetaLen());
+                    outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+                    inBlockPtr->setBlockType(BINARY);
+                    if (parameter.verbose) {
+                        fprintf(stderr, "[block %ld] BAM warmup: missing=%u/%u columns %zu bytes, binary %zu bytes -> binary\n",
+                                (long)inBlockPtr->getBlockId(), bamMissing, bamRecords,
+                                colLen, binLen);
+                    }
+                } else {
+                    inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+                }
+            } else {
+                inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+                if (parameter.verbose) {
+                    fprintf(stderr, "[block %ld] BAM warmup: missing=%u/%u columns %zu bytes, binary %zu bytes -> columns\n",
+                            (long)inBlockPtr->getBlockId(), bamMissing, bamRecords,
+                            colLen, binLen);
+                }
+            }
+            preprocessInfo.recordBamWarmupSample((uint64_t)colLen, (uint64_t)binLen);
+        } else {
+            inBlockPtr->setBlockType(inputBlockTypeBeforeWarmup);
+        }
+        warmupTrialDone = true;
+    }
+
+    if (samActuator == nullptr && bamActuator != nullptr && !kBamStructuredOnly &&
+        bamBlockId > 4 &&
+        preprocessInfo.bamWarmupModePossible.load(std::memory_order_acquire) != 0) {
+        /* Warm-up blocks 1..4 run concurrently with later blocks.  Instead of
+           blocking later blocks before their structured encode, wait here after
+           the speculative structured encode and replace its output with the raw
+           binary stream only when the deterministic warm-up verdict says binary
+           won.  Mode 0 keeps the structured output unchanged. */
+        preprocessInfo.waitBamWarmupResolved();
+        const int32_t mode = preprocessInfo.bamTrialMode.load(std::memory_order_acquire);
+        if (mode == 1) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(inBlockPtr, scanRecords, scanMissing);
+            const bool scanHighMissing =
+                scanRecords > 0 &&
+                (uint64_t)scanMissing * 100 >=
+                    (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
+            if (!(scanMissing > 0 && scanHighMissing)) {
+                if (parameter.isMakeIndex) {
+                    const auto cols = inBlockPtr->getBamColumns();
+                    const size_t offset =
+                        (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
+                    const size_t dataLen = (size_t)inBlockPtr->getDataLen();
+                    if (offset <= dataLen &&
+                        buildBamIndexFromRawRecords(inBlockPtr->getBuffer() + offset,
+                                                    dataLen - offset,
+                                                    (uint32_t)inBlockPtr->getBlockId(),
+                                                    this) != 0) {
+                        LOG_ERROR("Build BAM index failed for raw fallback block %ld",
+                                  (long)inBlockPtr->getBlockId());
+                    }
+                }
+                const BlockType originalType = inBlockPtr->getBlockType();
+                const RoughIOBlock* binaryBlock = nullptr;
+                std::unique_ptr<RoughIOBlock> fallbackScratch;
+                if (overlapBinaryOk && overlapScratch != nullptr) {
+                    binaryBlock = overlapScratch.get();
+                } else {
+                    const size_t inLen = (size_t)inBlockPtr->getDataLen();
+                    const size_t scratchCap =
+                        std::max<size_t>(getBlockSize(), inLen + (inLen >> 3) + (1u << 20));
+                    fallbackScratch = std::make_unique<RoughIOBlock>(scratchCap);
+                    if (fallbackScratch != nullptr) {
+                        BamRawBinaryCompressActuator binary(inBlockPtr, fallbackScratch.get(), this);
+                        if (binary.initial() == 0 && binary.process() == 0) {
+                            binaryBlock = fallbackScratch.get();
+                        } else {
+                            inBlockPtr->setBlockType(originalType);
+                        }
+                    }
+                }
+                if (binaryBlock != nullptr) {
+                    const size_t binLen =
+                        (size_t)binaryBlock->getDataLen() + (size_t)binaryBlock->getMetaLen();
+                    outBlockPtr->reset();
+                    if (outBlockPtr->ensureCapacity(binLen + 1) == 0) {
+                        memcpy(outBlockPtr->getBuffer(), binaryBlock->getBuffer(), binLen);
+                        outBlockPtr->setDataLen(binaryBlock->getDataLen());
+                        outBlockPtr->setMetaLen(binaryBlock->getMetaLen());
+                        outBlockPtr->setBlockId(inBlockPtr->getBlockId());
+                        inBlockPtr->setBlockType(BINARY);
+                        return ret;
+                    }
+                    inBlockPtr->setBlockType(originalType);
+                }
+            }
+        }
+    }
+
+    if (samActuator == nullptr) {
+        if (bamActuator == nullptr || bamActuator->getCodecActuator() == nullptr ||
+            kBamStructuredOnly || bamMissing == 0) {
+            return ret;
+        }
+        const int32_t mode = preprocessInfo.bamTrialMode.load(std::memory_order_relaxed);
+        const bool warmupBlock = (bamBlockId >= 1 && bamBlockId <= 4);
+        const bool highMissing =
+            bamRecords > 0 &&
+            (uint64_t)bamMissing * 100 >=
+                (uint64_t)bamRecords * bamFallbackMissingPct(parameter.compressLevel);
+        const bool trial = highMissing || (mode == -1 && warmupBlock);
+        if (trial && !warmupTrialDone) {
+            /* The global binary/columns verdict is driven only by the first four
+               blocks; localized fallback trials still choose binary per block when
+               cheaper, but must not flip the whole file to binary. */
+            const bool updateMode = (mode == -1 && warmupBlock);
+            tryBinaryFallback("BAM", true, updateMode);
+        }
+        return ret;
+    }
+    if (samActuator->getCodecActuator() == nullptr ||
+        !samActuator->getCodecActuator()->usedMissingSeq()) {
+        return ret;
+    }
+    tryBinaryFallback("SAM", false, false);
     return ret;
 }
 
-int32_t CompressEngine::engineStartPreProc() {
+/*
+ * Codec trial / QUAL prior decision, run once per file by the reader thread before
+ * block 0 is dispatched. Prior training is deferred to finalizePretrain.
+ */
+/*
+ * Per-block input-only work done before the block is queued: block MD5 and SAM header
+ * chromosome pre-parse.
+ */
+void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
+    if (blockPtr == nullptr) {
+        return;
+    }
+    const BlockType type = blockPtr->getBlockType();
+    if (!BlockUtil::isSAMBlock(type) && !BlockUtil::isFastqBlock(type) && type != BINARY) {
+        return;
+    }
+    if (BlockUtil::isSAMBlock(type)) {
+        /* Build the chromosome table on the reader thread before the block is queued,
+           so coder threads find it ready (see SamUtil::prefetchHeaderChromosomes). */
+        PBGZ_PROF_SCOPE(pbgzprof::READ_HEADER);
+        SamUtil::prefetchHeaderChromosomes(blockPtr->getBuffer(), blockPtr->getDataLen(),
+                                           blockPtr->getNpos());
+        /* First block with records: plan the per-tag OPTION layouts off the reader thread.
+           It starts before this block is queued, so every worker sees the plan coming. */
+        if (!optionPlanStarted) {
+            const uint8_t* buf = blockPtr->getBuffer();
+            const std::vector<size_t>& npos = blockPtr->getNpos();
+            for (size_t i = 0; i < npos.size(); ++i) {
+                const size_t begin = (i == 0) ? 0 : npos[i - 1] + 1;
+                if (begin < npos[i] && buf[begin] != '@') {
+                    startSamOptionPlan(blockPtr);
+                    break;
+                }
+            }
+        }
+    }
+    if (BlockUtil::isSAMBlock(type) && !blockPtr->isRawBam() &&
+        blockPtr->getBamColumns() == nullptr) {
+        /* Reader-thread QNAME layout confirmation on later SAM-text blocks. The
+           initial verdict came from the first data block; this second stage can
+           flip it before the block is queued, deterministically in read order.
+           Raw/structured BAM blocks have no SAM QNAME text and are skipped. */
+        CodecSelector::confirmQnameLayout(blockPtr, preprocessInfo);
+        /* QUAL coder confirmation on the same reader thread; no worker sees a half
+           decision, and the first blocks already carry their own coder in the meta. */
+        if (preprocessInfo.isDone()) {
+            CodecSelector::confirmQualCoder(blockPtr, preprocessInfo, parameter.compressLevel);
+        }
+    }
+    if (blockPtr->getBamColumns() != nullptr) {
+        /* Reader-side deterministic warm-up scan: the legacy binary/columns mode can
+           only be chosen when all four warm-up blocks carry a missing-SEQ record. */
+        const int64_t scanBid = blockPtr->getBlockId();
+        if (scanBid >= 1 && scanBid <= 4) {
+            uint32_t scanRecords = 0, scanMissing = 0;
+            bamStructuredBlockMissingCounts(blockPtr, scanRecords, scanMissing);
+            if (scanRecords > 0 && scanMissing > 0) {
+                ++preprocessInfo.bamWarmupMissingBlocks;
+            }
+            if (scanBid == 4) {
+                preprocessInfo.bamWarmupModePossible.store(
+                    (preprocessInfo.bamWarmupMissingBlocks >= 4) ? 1 : 0,
+                    std::memory_order_release);
+            }
+        }
+        /* Structured BAM: the first block's column trial seeded the QNAME layout.
+           Confirm/switch it on later blocks exactly like the SAM text path, extracting
+           QNAME-only lines straight from the raw record stream. */
+        if (preprocessInfo.isDone() && !preprocessInfo.qnameConfirmed) {
+            CodecSelector::confirmBamQnameLayout(blockPtr, preprocessInfo);
+        }
+        /* QUAL coder confirmation on the same reader thread; the sample walker
+           understands structured BAM columns (see collectQualSamplesInto). */
+        if (preprocessInfo.isDone() && !preprocessInfo.qualConfirmDone) {
+            CodecSelector::confirmQualCoder(blockPtr, preprocessInfo, parameter.compressLevel);
+        }
+        /* Structured BAM: hashing is deferred to the compressing worker. */
+        return;
+    }
+    if (blockPtr->isRawBam()) {
+        /* Archive-mode raw-record block: render and MD5 are done by the render pool. */
+        return;
+    }
+    PBGZ_PROF_SCOPE(pbgzprof::READ_MD5);
+    blockPtr->setMd5(checksumHex(ChecksumType::FarmHash128, blockPtr->getBuffer(),
+                                 (size_t)blockPtr->getDataLen()));
+}
+
+/* Archive-mode BAM render stage: BAM->SAM conversion and per-block MD5 run on a
+   dedicated thread pool, off the reader and the compressing workers. */
+void CompressEngine::engineReaderReady(BlockReader* blockReader) {
+    if (renderStageEnabled) {
+        return;
+    }
+    if (parameter.mode == PBGZ_MODE_FAST) {
+        return;
+    }
+    const bool isBam =
+        dynamic_cast<BamGzBlockReader*>(blockReader) != nullptr ||
+        dynamic_cast<BamBlockReader*>(blockReader) != nullptr;
+    if (!isBam) {
+        return;
+    }
+    renderThreadNum = bamConvertThreadNum(parameter.threadNum);
+    renderStageEnabled = true;
+    renderInputPool = std::make_unique<BlockingQueueType>();
+    renderInputPool->setCapility(parameter.threadNum + 1);
+    for (uint32_t i = 0; i < renderThreadNum; ++i) {
+        renderThreads.emplace_back(std::thread(&CompressEngine::renderWorker, this));
+    }
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] SAM render stage up (%u conversion thread(s))\n",
+                renderThreadNum);
+    }
+}
+
+void CompressEngine::dispatchInputBlock(RoughIOBlock* blockPtr) {
+    if (blockPtr != nullptr) {
+        blockPtr->setQnameVerdictSnapshot(
+            preprocessInfo.qnameUseAffix.load(std::memory_order_relaxed));
+        blockPtr->setQualCoderSnapshot(
+            preprocessInfo.qualCoderOverride.load(std::memory_order_relaxed));
+    }
+    if (renderStageEnabled && blockPtr->isRawBam() && renderInputPool != nullptr) {
+        renderInputPool->push(blockPtr);
+        return;
+    }
+    inputDataPool->push(blockPtr);
+}
+
+void CompressEngine::renderStageDrain() {
+    if (!renderStageEnabled) {
+        return;
+    }
+    renderStageEnabled = false;
+    for (uint32_t i = 0; i < renderThreadNum; ++i) {
+        renderInputPool->push(nullptr);
+    }
+    for (auto& t : renderThreads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    renderThreads.clear();
+    renderInputPool.reset();
+}
+
+void CompressEngine::renderWorker() {
+    pthread_setname_np(pthread_self(), "samrender");
+    while (true) {
+        RoughIOBlock* inBlockPtr = renderInputPool->get();
+        if (inBlockPtr == nullptr) {
+            break;
+        }
+        PBGZ_PROF_SCOPE(pbgzprof::READ_RENDER);
+        if (0 != bamRenderRawBlockToText(inBlockPtr)) {
+            LOG_ERROR("Render raw BAM block(%ld) to SAM text failed.",
+                      (long)inBlockPtr->getBlockId());
+            /* Block is left raw on failure, so the worker's isRawBam() fallback
+               retries the render or downgrades it to BINARY. */
+        }
+        inputDataPool->push(inBlockPtr);
+    }
+}
+
+void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
+    CodecEngine::fileDecisionProc(inBlockPtr);
+
+    if (!statsInitialized) {
+        initStatsBasedOnFileType(inBlockPtr->getBlockType());
+    }
+    if (!preprocessInfo.tryClaim()) {
+        return;
+    }
+
+    /* Total input length in the units the samples were taken in (uncompressed); 0 means
+       unknown (piped input). Only the reader thread knows it. */
+    uint64_t inputTotalBytes = 0;
+    SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
+    if (fileReader != nullptr && fileReader->getFileSize() > 0) {
+        inputTotalBytes = (uint64_t)fileReader->getFileSize();
+    } else if (parameter.inputFile != STDIN) {
+        const int64_t uncompressed = PathUtil::getGzUncompressedSize(parameter.inputFile);
+        if (uncompressed > 0) {
+            inputTotalBytes = (uint64_t)uncompressed;
+            LOG_INFO("Input length from gzip trailer: %lld bytes uncompressed.", (long long)uncompressed);
+        }
+    }
+
+    preprocessInfo.inputTotalBytes = inputTotalBytes;
+
+    /* BAM structured blocks are analyzed directly from BamColumns through the BAM
+       field-config table; no temporary SAM-text sample is built.  Parse the first
+       block's columns here if the worker has not done it yet, since the same columns
+       are shared with the later block encoder. */
+    int32_t analyzeRet = -1;
+    if (inBlockPtr->getBamColumns() != nullptr) {
+        BamColumns* cols = inBlockPtr->getBamColumns().get();
+        if (cols != nullptr && cols->nRecords > 0 && !cols->columnsBuilt) {
+            const size_t off = (size_t)cols->recordStreamOffset;
+            const size_t len = (size_t)inBlockPtr->getDataLen();
+            if (off > len ||
+                bamcol::parseRecordStream(inBlockPtr->getBuffer() + off, len - off, *cols) != 0) {
+                cols->clear();
+            }
+        }
+        analyzeRet = CodecSelector::analyzeBam(inBlockPtr, inputTotalBytes, preprocessInfo,
+                                               parameter.compressLevel, parameter.mode,
+                                               getReference());
+    } else {
+        /* -m selects the per-field candidate lists; CoderFactory additionally gates them
+           by profile/level (see CodecSelector::analyze). */
+        analyzeRet = CodecSelector::analyze(inBlockPtr, inputTotalBytes, preprocessInfo,
+                                            parameter.compressLevel, parameter.mode,
+                                            getReference());
+    }
+
+    /* Reference is passed down so SEQ is trialled on the payload it will be written as
+       (see CodecSelector::selectSeqReferenceCoder). */
+
+    if (0 != analyzeRet) {
+        LOG_INFO("File preprocessing (codec selection) failed, using default coders");
+    } else if (parameter.verbose) {
+        static const char* samFieldNames[] = {
+            "QNAME", "FLAG", "RNAME", "POS", "MAPQ", "CIGAR",
+            "RNEXT", "PNEXT", "TLEN", "SEQ", "QUAL", "OPTION"
+        };
+        static const char* fqFieldNames[] = {
+            "ID", "SEQ", "QUAL", "COMMENT"
+        };
+
+        bool isSam = BlockUtil::isSAMBlock(preprocessInfo.fileType) || BlockUtil::isBAMBlock(preprocessInfo.fileType);
+        uint32_t fieldCount = isSam ? SAM_FIELD_COUNT_SELECT : FQ_FIELD_COUNT;
+        const char* const* names = isSam ? samFieldNames : fqFieldNames;
+
+        fprintf(stderr, "\n[preprocess] codec selection"
+                " (scanned %u raw bytes, field samples total %u):\n",
+                preprocessInfo.scannedBytes, preprocessInfo.sampleBytes);
+        for (uint32_t i = 0; i < fieldCount && i < preprocessInfo.fields.size(); ++i) {
+            const auto& sel = preprocessInfo.fields[i];
+            const char* status = (sel.status == FieldStatus::SELECTED) ? "selected" :
+                                 (sel.status == FieldStatus::SKIPPED) ? "skipped" : "failed";
+            if (sel.status == FieldStatus::SELECTED) {
+                /* Echo the candidates recorded by FieldCodecSelection; throughput is
+                   sample bytes / trial time, in MB/s. */
+                std::string trials;
+                for (uint32_t t = 0; t < sel.trialCount; ++t) {
+                    char one[128];
+                    const double mbps = sel.trialUs[t]
+                        ? (double)sel.decidedLen / sel.trialUs[t] : 0.0;
+                    snprintf(one, sizeof(one), "%s%s %.2f%% @%.0fMB/s",
+                             (t == 0) ? "" : " | ",
+                             coderTypeToMagic(sel.trialCoder[t]),
+                             sel.decidedLen ? 100.0 * sel.trialLen[t] / sel.decidedLen : 0.0,
+                             mbps);
+                    trials += one;
+                }
+                fprintf(stderr, "  %-6s -> %-14s  %u -> %u (%.2f%%)  [%s] %u rounds\n",
+                        names[i], coderTypeToMagic(sel.selectedCoder),
+                        sel.decidedLen, sel.bestCompLen,
+                        sel.decidedLen ? 100.0 * sel.bestCompLen / sel.decidedLen : 0.0,
+                        trials.c_str(),
+                        sel.rounds);
+            } else {
+                fprintf(stderr, "  %-6s -> %-14s  (sample %u bytes)\n",
+                        names[i], status, sel.sampleLen);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
+
+    /* Piped input has no source type in baseFileMeta; record the first block's type in
+       the dynamic metadata instead. */
+    if (parameter.inputFile == STDIN) {
+        const BlockType t = preprocessInfo.fileType;
+        if (t == SAM || t == BAM || t == FASTQ_GEN2 || t == FASTQ_GEN3 || t == BINARY) {
+            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
+            dynamicFileMeta.setMetaData("srcFileType", (Json::Value::UInt)t);
+        }
+    }
+
+    /* POS delta prior: produced by analyze, written hex-encoded into the file meta
+       (only ~512 bytes, so no auxiliary block needed). */
+    {
+        const std::vector<uint8_t>& posPrior = preprocessInfo.posPrior();
+        if (!posPrior.empty()) {
+            static const char hexd[] = "0123456789abcdef";
+            std::string hex;
+            hex.reserve(posPrior.size() * 2);
+            for (uint8_t b : posPrior) {
+                hex.push_back(hexd[b >> 4]);
+                hex.push_back(hexd[b & 0xf]);
+            }
+            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
+            dynamicFileMeta.setMetaData("pos_prior", hex);
+            if (parameter.verbose) {
+                fprintf(stderr, "  POS prior: %zu bytes written to file meta\n",
+                        posPrior.size());
+            }
+        }
+    }
+
+    /* Prior is worth training: enter cross-block pretraining; finalizePretrain later
+       trains and publishes it and releases the coder threads. */
+    if (preprocessInfo.wantQualPrior()) {
+        pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
+        pretraining = true;
+        pretrainBlockCount = 0;
+        return;
+    }
+
+    /* No prior: emit (no-op when empty), mark done, release the coder threads. */
+    emitQualPrior();
+    preprocessInfo.markDone();
+    signalPriorSettled();
+
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] coder decision complete, starting parallel compression (%u threads)\n", parameter.threadNum);
+    }
+}
+
+/* Append a pretraining block's QUAL to the prior accumulator; train and publish once
+   the target block count or the 45 MB cap is reached. */
+void CompressEngine::pretrainBlockProc(RoughIOBlock* blockPtr) {
+    if (!pretraining) {
+        return;
+    }
+    ++pretrainBlockCount;
+    CodecSelector::accumulateQualPrior(blockPtr, qualPriorAccum);
+    if (pretrainBlockCount >= pretrainTarget || qualPriorAccum.full()) {
+        finalizePretrain();
+    }
+}
+
+/* Train on the accumulated QUAL, publish the prior, and notify waiting coder threads.
+   Runs from the read loop or readLoopPostProc; publication completes synchronously. */
+void CompressEngine::finalizePretrain() {
+    PBGZ_PROF_SCOPE(pbgzprof::READ_PRETRAIN_TRAIN);
+    if (!pretraining) {
+        return;
+    }
+    pretraining = false;
+
+    uint64_t trainedBytes = 0;
+    QualFcv2Params qualParams;
+    /* The fcv2 tier comes from SAM_QUAL or FQ_QUAL depending on the format. */
+    const uint32_t qualFieldIdx = BlockUtil::isFastqBlock(preprocessInfo.fileType)
+                                      ? (uint32_t)FQ_QUAL : (uint32_t)SAM_QUAL;
+    const FieldCodecSelection* qualSel =
+        (preprocessInfo.fields.size() > (size_t)qualFieldIdx)
+            ? &preprocessInfo.fields[qualFieldIdx] : nullptr;
+    if (qualSel != nullptr && qualSel->selectedCoder == CoderType::FCV2) {
+        qualParams = qualSel->fcv2Params;   /* same tier as the compression side, or the prior is unusable */
+    }
+    std::vector<uint8_t> snapshot =
+        CodecSelector::trainQualPriorModel(qualPriorAccum, qualParams, &trainedBytes);
+    qualPriorAccum = {};   /* release training-sample memory */
+
+    if (!snapshot.empty()) {
+        preprocessInfo.setQualPrior(std::move(snapshot), trainedBytes);
+        if (parameter.verbose) {
+            fprintf(stderr, "  QUAL prior: %llu bytes trained across blocks, snapshot %zu bytes\n",
+                    (unsigned long long)trainedBytes,
+                    preprocessInfo.qualPrior().size());
+        }
+    }
+
+    emitQualPrior();
+    preprocessInfo.markDone();
+    signalPriorSettled();
+
+    if (parameter.verbose) {
+        fprintf(stderr, "[pipeline] prior published, starting parallel compression (%u threads)\n", parameter.threadNum);
+    }
+}
+
+/* End-of-read fallback: finalize incomplete pretraining, then release coder threads. */
+void CompressEngine::readLoopPostProc() {
+    if (pretraining) {
+        finalizePretrain();
+    }
+    if (optionPlanThread.joinable()) {
+        optionPlanThread.join();
+    }
+    if (!optionPlanStarted) {
+        /* No SAM data block ever started the plan: release the workers with an empty one. */
+        SamOptionPlan& plan = getSamOptionPlan();
+        std::lock_guard<std::mutex> lock(plan.mutex);
+        plan.started = true;
+        plan.ready = true;
+        plan.cv.notify_all();
+    }
+    signalPriorSettled();
+}
+
+/* Coder thread startup latch: waits until the prior is published or decided absent. */
+void CompressEngine::workStartBarrier() {
+    std::unique_lock<std::mutex> lk(priorMutex);
+    priorCv.wait(lk, [this] { return priorSettled; });
+}
+
+void CompressEngine::emitQualPrior() {
+    const std::vector<uint8_t>& prior = preprocessInfo.qualPrior();
+    if (prior.empty()) {
+        return;
+    }
+
+    /* Piped output is not seekable, so the prior could never be retrieved. */
+    SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
+    if (fileWriter == nullptr) {
+        return;
+    }
+
+    /* bzip2 worst-case expansion is 1% + 600 bytes. */
+    unsigned int dstLen = (unsigned int)(prior.size() + prior.size() / 100 + 600);
+    std::vector<uint8_t> comp(dstLen);
+    int rc = BZ2_bzBuffToBuffCompress((char*)comp.data(), &dstLen,
+                                      (char*)(void*)prior.data(),
+                                      (unsigned int)prior.size(),
+                                      9, 0, 30);
+    if (rc != BZ_OK) {
+        LOG_ERROR("Compress qual prior failed, bzip2 rc = %d", rc);
+        return;
+    }
+
+    RoughIOBlock* outBlock = freeOutputPool->get();
+    if (outBlock == nullptr) {
+        LOG_ERROR("Get free block for qual prior failed");
+        return;
+    }
+    outBlock->reset();
+
+    Json::Value meta;
+    meta["srclen"] = (Json::Value::UInt64)prior.size();
+    meta["dstlen"] = (Json::Value::UInt)dstLen;
+    meta["coder"]["magic"] = "bzip2";
+    coder_json cmeta;
+    std::string metaString;
+    cmeta.encoder(meta, metaString);
+
+    if ((uint32_t)(dstLen + metaString.length()) >= outBlock->getRemain()) {
+        LOG_ERROR("Qual prior block too large: %u + %zu", dstLen, metaString.length());
+        freeOutputPool->push(outBlock);
+        return;
+    }
+
+    memcpy(outBlock->getCurrent(), comp.data(), dstLen);
+    outBlock->setDataLen(dstLen);
+    memcpy(outBlock->getCurrent(), metaString.c_str(), metaString.length());
+    outBlock->setMetaLen(metaString.length());
+    outBlock->setBlockType(QUAL_PRIOR);
+    /* Auxiliary block gets no data-block id; it is addressed by position. */
+    outBlock->setBlockId(-1);
+
+    /* After this returns, outBlock is back in the pool and must not be touched. */
+    const int64_t offset = emitSyncAuxBlock(outBlock);
+    if (offset < 0) {
+        LOG_ERROR("Emit qual prior block failed");
+        return;
+    }
+    /* Publish content before address; consumers acquire-load the address as the barrier. */
+    qualPriorBlob = std::make_shared<const std::vector<uint8_t> >(prior);
+    qualPriorOffset.store(offset, std::memory_order_release);
+
+    Json::Value priorMeta;
+    priorMeta["offset"] = (Json::Value::Int64)offset;
+    priorMeta["srclen"] = (Json::Value::UInt64)prior.size();
+    priorMeta["dstlen"] = (Json::Value::UInt)dstLen;
+    priorMeta["trained_bytes"] = (Json::Value::UInt64)preprocessInfo.qualPriorTrainedBytes();
+    {
+        std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
+        dynamicFileMeta.setMetaData("qual_prior", priorMeta);
+    }
+
+    LOG_INFO("Qual prior packed: %zu -> %u bytes (%.2f%%) at offset %ld",
+             prior.size(), dstLen,
+             (double)dstLen * 100.0 / (double)prior.size(), (long)offset);
+}
+
+void CompressEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) {
+    const uint32_t blockId = (outblockPtr != nullptr) ? (uint32_t)outblockPtr->getBlockId() : 0;
+    CodecEngine::writeOneBlock(blockWriter, outblockPtr);
+    if (parameter.isMakeIndex) {
+        flushIndexBlock(blockId);
+    }
+}
+
+void CompressEngine::flushIndexBlock(uint32_t blockId) {
+    if (!parameter.isMakeIndex) {
+        return;
+    }
+    if (!indexFileOpened) {
+        indexFileOpened = true;
+        indexFileName = parameter.outputFile + ".pbgzi";
+        if (PathUtil::fileExists(indexFileName)) {
+            PathUtil::removeFile(indexFileName);
+        }
+        indexFile = fopen(indexFileName.c_str(), "wb");
+        if (indexFile == nullptr) {
+            LOG_ERROR("Failed to create index file %s: %s",
+                      indexFileName.c_str(), strerror(errno));
+        }
+    }
+    if (indexFile == nullptr) {
+        return;
+    }
+    const std::vector<BlockIndexRow> rows = SamIndex::getInstance().takeBlockIndex(blockId);
+    char line[256];
+    for (const auto& row : rows) {
+        const int len = formatSamIndexRow(line, sizeof(line), row.chrIndex, row.item);
+        if (len <= 0 || len >= (int)sizeof(line) || fwrite(line, 1, (size_t)len, indexFile) != (size_t)len) {
+            LOG_ERROR("Failed to write index block %u: %s",
+                      blockId, strerror(errno));
+            break;
+        }
+    }
+}
+
+void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
+    CodecEngine::writeFilePostProc(blockWriter);
+    if (indexFile != nullptr) {
+        if (fflush(indexFile) != 0) {
+            LOG_ERROR("Failed to flush index file %s: %s",
+                      indexFileName.c_str(), strerror(errno));
+        }
+        fclose(indexFile);
+        indexFile = nullptr;
+    }
+    if (parameter.isMakeIndex) {
+        std::string path = indexFileName.empty()
+                               ? (parameter.outputFile + ".pbgzi") : indexFileName;
+        if (!indexFileOpened) {
+            if (PathUtil::fileExists(path)) {
+                PathUtil::removeFile(path);
+            }
+            FILE* empty = fopen(path.c_str(), "wb");
+            if (empty != nullptr) {
+                fclose(empty);
+            }
+        }
+    } else if (!indexFileName.empty() && PathUtil::fileExists(indexFileName)) {
+        /* A worker detected unsorted input after earlier blocks were streamed:
+           discard the partial index, matching the previous all-or-nothing result. */
+        PathUtil::removeFile(indexFileName);
+    }
+    if (indexFileOpened) {
+        SamIndex::getInstance().clear();
+        indexFileOpened = false;
+    }
+}
+
+
+int32_t CompressEngine::startEnginePreProc() {
+    if (parameter.isMakeIndex && parameter.inputFile != STDIN &&
+        BlockUtil::isFastqBlock(BlockUtil::detectInputFileType(parameter.inputFile))) {
+        fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
+        return -1;
+    }
+    if (parameter.isMakeIndex) {
+        SamIndex::getInstance().beginBuild();
+    }
     if (!initReference()) {
         LOG_ERROR("Engine init reference failed.");
         return -1;
@@ -117,15 +1194,28 @@ bool CompressEngine::initReference() {
         pRefGene = MemoryUtil::safeNewClass<Reference>(parameter.referenceGenic, parameter.threadNum);
     }
     if (pRefGene) {
-        if (!pRefGene->makeIndex()) {
+        pRefGene->setNiFile(parameter.niIndexFile);
+        /* SAM/BAM need only the reference base sequence, so skip the read-mapping
+           index; piped input falls back to the conservative makeIndex path. */
+        const bool needIndex =
+            (parameter.inputFile == STDIN) ||
+            !BlockUtil::isSAMBlock(BlockUtil::detectInputFileType(parameter.inputFile));
+        /* --refunpack (-n) does not pack the reference, so a BAM/SAM run can read the
+           NI squash on demand instead of loading it whole. */
+        pRefGene->setDemandMode(parameter.isUnpackRef && !needIndex);
+        const bool ok = needIndex ? pRefGene->makeIndex() : pRefGene->makeSquashIndex();
+        if (!ok) {
+            LOG_ERROR("Build reference index from %s failed.", parameter.referenceGenic.c_str());
             MemoryUtil::safeDeleteClass(pRefGene);
+            pRefGene = nullptr;
+            return false;
         }
     }
     return true;
 }
 
 uint32_t CompressEngine::calcPackRefeBlockSize() {
-    int64_t each = (16 << 20);  
+    int64_t each = (16 << 20);
     int64_t total = pRefGene->getSquashLength();
 
     uint32_t result = total / each;
@@ -138,28 +1228,29 @@ uint32_t CompressEngine::calcPackRefeBlockSize() {
 
 
 /*  Save reference genome */
-int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen, bool isSanitizeRef) {
+int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen, bool isSanitizeRef,
+                                      bool syncAux) {
     int64_t block = 0, offset = 0;
     std::vector<std::thread> tpools;
-    
+
     uint32_t pcnt = parameter.threadNum;
     int64_t each = (16 << 20);
     int64_t total = pRefGene->getSquashLength();
     int64_t remain = total;
     maxBlockLen =0;
     totalEncLen = 0;
-    
+
     BlockingQueue<RefeInfo> inputPool(pcnt);
     Reference* refe = pRefGene;
     int64_t current;
     std::mutex m;
-    BlockingQueue<RoughIOBlock*>& freeOutput = freeOutputPool;
-    BlockingQueue<RoughIOBlock*>& outputPool = outputDataPool;
+    BlockingQueueType* freeOutput = freeOutputPool.get();
+    BlockingQueueType* outputPool = outputDataPool.get();
     uint32_t count = blockCount;
 
     // Start threads
     for (uint32_t idx = 0; idx < pcnt; ++idx) {
-        tpools.push_back(std::thread([&inputPool, &m, &freeOutput, &outputPool, &refe, &each, &maxBlockLen, &totalEncLen, &isSanitizeRef, &count]() {
+        tpools.push_back(std::thread([&inputPool, &m, &freeOutput, &outputPool, &refe, &each, &maxBlockLen, &totalEncLen, &isSanitizeRef, &count, syncAux]() {
             uint8_t* output = MemoryUtil::safeAlloc<uint8_t>(each);
             while(true) {
                 RefeInfo refe2do = inputPool.get();
@@ -167,6 +1258,8 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                 if (plen == 0) {
                     break;
                 }
+
+                RoughIOBlock* outBlock = freeOutput->get();
                 const uint8_t *p = refe->getSquash() + refe2do.second.first;
                 if (isSanitizeRef) {
                     refe->sanitizeRefSquash(refe2do.second.first, plen);
@@ -186,12 +1279,14 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                 coder_json cmeta;
                 std::string metaString;
                 cmeta.encoder(meta, metaString); /*  Compress block meta */
-            
+
                 /* Write compressed stream of current block's meta */
-                RoughIOBlock* outBlock = freeOutput.get();
                 outBlock->reset();
-                 int64_t currBlockLen = metaString.length() + refeIo.data_len;
-                if (currBlockLen >= outBlock->getRemain()) {
+                int64_t currBlockLen = metaString.length() + refeIo.data_len;
+                /* A 16 MB reference chunk can compress past the pool block's initial size
+                   (which follows -l), so grow it instead of failing the pack. */
+                if (outBlock->ensureCapacity((size_t)currBlockLen + 1) != 0 ||
+                    (size_t)currBlockLen >= outBlock->getRemain()) {
                     LOG_ERROR("reference block pack failed");
                     break;
                 }
@@ -201,7 +1296,10 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                 outBlock->setMetaLen(metaString.length());
                 outBlock->setBlockType(REFERENCE);
                 outBlock->setBlockId(count + refe2do.first.first);
-                outputPool.push(outBlock);
+                /* Header packing (stdout) must reach the writer before any data block; sync-aux
+                   blocks bypass block-id ordering, whose ids would otherwise collide with data. */
+                outBlock->setSyncAux(syncAux);
+                outputPool->push(outBlock);
 
                 m.lock();
                 maxBlockLen = (currBlockLen > maxBlockLen) ? currBlockLen : maxBlockLen;
@@ -234,7 +1332,7 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
     return block;
 }
 
-int32_t CompressEngine::engineStartAfterProc() {
+int32_t CompressEngine::startEnginePostProc() {
     bool isPackRefeInTail = pRefGene && !parameter.isUnpackRef && parameter.outputFile != STDOUT;
     if (isPackRefeInTail) {
         int64_t maxRefLen = 0;
@@ -243,63 +1341,158 @@ int32_t CompressEngine::engineStartAfterProc() {
         refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
         refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
         refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
-        refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
-        refeMeta["ni_name"] = PathUtil::getFileName(pRefGene->getNiFilePath());
+        const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
+        refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
+        if (refeHashType == ChecksumType::FarmHash128) {
+            refeMeta["fasta_hash"] = pRefGene->getFastaChecksum();
+        } else {
+            refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
+        }
+        refeMeta["ni_name"] = "";
         refeMeta["offset"]= 0;
-        dynamicFileMeta.setMetaData("refe", refeMeta);
-        FileWriter* fileWriter = dynamic_cast<FileWriter*>(ioWriter);
+        {
+            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
+            dynamicFileMeta.setMetaData("refe", refeMeta);
+        }
+        SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
         if (fileWriter != nullptr) {
             int64_t refBlockCount = packReference(maxRefLen, totolEncLen);
+            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
             dynamicFileMeta.getMetaData("refe")["max_block_len"] = maxRefLen;
             dynamicFileMeta.getMetaData("refe")["blocks"] = refBlockCount;
         }
     }
-    
-    return PbgzEngine::engineStartAfterProc();
+
+    if (pRefGene != nullptr) {
+        /* Publish whether the encoder actually needed the reference. With --refunpack (-n)
+           no reference blocks are packed, so a false verdict lets decompression skip -r. */
+        std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
+        Json::Value refeMeta = dynamicFileMeta.getMetaData("refe");
+        if (!refeMeta.isObject()) {
+            refeMeta = baseFileMeta.getMetaData("refe");
+        }
+        refeMeta["required"] = isReferenceUsed();
+        dynamicFileMeta.setMetaData("refe", refeMeta);
+    }
+
+    return CodecEngine::engineStartAfterProc();
 }
 
 void CompressEngine::setDataBlockPosition(uint32_t blockId) {
-    if (!parameter.isMakeIndex) {
-        return;
-    }
-    FileWriter* fileWriter = dynamic_cast<FileWriter*>(ioWriter);
+    SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
     if (fileWriter == nullptr) {
         return;
     }
-    pbgzIndex.setBlockPosition(blockId, fileWriter->getCurrentPos());
+    BlockPosition::getInstance().setBlockPosition(blockId, fileWriter->getCurrentPos());
     return;
  }
 
- void CompressEngine::startWriteIndexTask() {
-    if (!parameter.isMakeIndex) {
-        return;
-    }
+ /* Fill the reference genome description into base file metadata (no I/O); must run
+    before the writer thread starts to avoid a metadata race. */
+ int32_t CompressEngine::prepareFileMeta() {
+    /* Block size: definite upper bound on a compressed block, written to the header so
+       the decompressor can pre-allocate its output buffer. */
+    baseFileMeta.setMetaData("block_size", getBlockSize());
 
-    return;
- }
-
- int32_t CompressEngine::beforeCoderProc() {
-    // Refresh file meta
-    if (pRefGene) {
-        Json::Value refeMeta;
-        refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
-        refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
-        refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
-        refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
-        refeMeta["ni_name"] = PathUtil::getFileName(pRefGene->getNiFilePath()); /* Contains md5 information, used for decompression verification */
-        refeMeta["max_block_len"] = 16 << 20;
-        bool isPackRefeInHeader = !parameter.isUnpackRef && parameter.outputFile == STDOUT;
-        if (isPackRefeInHeader) {
-            refeMeta["blocks"] = calcPackRefeBlockSize();
-            baseFileMeta.setMetaData("refe",refeMeta);
-            int64_t maxRefLen = 0;
-            int64_t totolEncLen = 0;
-            (void)packReference(maxRefLen, totolEncLen, false);
-        } else {
-            refeMeta["blocks"] = 0;
-            baseFileMeta.setMetaData("refe",refeMeta);
+    /* Source file type: lets the decompressor decide between loading the reference
+       squash (SAM/BAM) and building the read-mapping index (FASTQ). */
+    if (parameter.inputFile != STDIN) {
+        const BlockType srcType = BlockUtil::detectInputFileType(parameter.inputFile);
+        if (srcType == BINARY || srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3 ||
+            srcType == SAM || srcType == BAM) {
+            baseFileMeta.setMetaData("srcFileType", (Json::Value::UInt)srcType);
+        }
+        /* FASTQ uses the reference to build its read-mapping index; SAM/BAM mark the flag
+           from the encoder only when reference-coded SEQ or derived MD/NM is actually used. */
+        if (pRefGene != nullptr &&
+            (srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3)) {
+            markReferenceUsed();
         }
     }
 
+    if (pRefGene == nullptr) {
+        return 0;
+    }
+
+    Json::Value refeMeta;
+    refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
+    refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
+    refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
+    /* The FASTA checksum pass runs in the background against the squash build. When the archive's
+       refe meta is written to the end-of-file dynamic meta (file output, not --refunpack) it is
+       filled in there after compression, so the load need not block on it; otherwise (stdout, or
+       --refunpack) the header must carry it and this waits for the pass. */
+    const bool deferFastaMd5 = !parameter.isUnpackRef && parameter.outputFile != STDOUT;
+    const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
+    refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
+    if (refeHashType == ChecksumType::FarmHash128) {
+        refeMeta["fasta_hash"] = deferFastaMd5 ? "" : pRefGene->getFastaChecksum();
+    } else {
+        refeMeta["fasta_md5"] = deferFastaMd5 ? "" : pRefGene->getFastaChecksum();
+    }
+    refeMeta["ni_name"] = "";
+    refeMeta["max_block_len"] = 16 << 20;
+    /* Conservative default; startEnginePostProc publishes the actual verdict. */
+    refeMeta["required"] = true;
+    if (isPackRefeInHeader()) {
+        refeMeta["blocks"] = calcPackRefeBlockSize();
+    } else {
+        refeMeta["blocks"] = 0;
+    }
+    baseFileMeta.setMetaData("refe", refeMeta);
+
     return 0;
  }
+
+ /* When the reference is packed in the header, push its blocks downstream. Must stay
+    after the writer thread starts (packReference fills the output queue). */
+ int32_t CompressEngine::startWorkPreProc() {
+    if (pRefGene == nullptr || !isPackRefeInHeader()) {
+        return 0;
+    }
+
+    int64_t maxRefLen = 0;
+    int64_t totolEncLen = 0;
+    (void)packReference(maxRefLen, totolEncLen, false, /* syncAux */ true);
+
+    return 0;
+ }
+
+Actuator* CompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBlock* outBlockPtr) {
+    Actuator* pActuator = nullptr;
+    if (BlockUtil::isFastqBlock(inBlockPtr->getBlockType())) {
+        if (parameter.isMakeIndex) {
+            /* FASTQ has no alignment columns (RNAME/POS) to index; fail instead of
+               silently producing an archive without the requested index. */
+            fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
+            return nullptr;
+        }
+        pActuator = MemoryUtil::safeNewClass<FastqCompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
+    } else if (inBlockPtr->getBamColumns() != nullptr) {
+        /* Structured BAM block (PBGZ_BAM_STRUCT=1): columns instead of SAM text. */
+        pActuator = MemoryUtil::safeNewClass<BamCompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
+    } else if (BlockUtil::isSAMBlock(inBlockPtr->getBlockType()) || BlockUtil::isBAMBlock(inBlockPtr->getBlockType())) {
+        pActuator = MemoryUtil::safeNewClass<SamCompressActuator>(inBlockPtr, outBlockPtr, this, pRefGene);
+    } else if (inBlockPtr->getBlockType() == BINARY) {
+        pActuator = MemoryUtil::safeNewClass<BinaryCompressActuator>(inBlockPtr, outBlockPtr, this);
+    }
+
+    if (pActuator == nullptr) {
+        /* Don't release blocks here; cleanup is handled uniformly by startWorkTask. */
+        LOG_ERROR("Not support block type: %d, blockId=%ld", inBlockPtr->getBlockType(), inBlockPtr->getBlockId());
+        return nullptr;
+    }
+
+    if (pActuator->initial() != 0) {
+        LOG_ERROR("actuator initial failed");
+        MemoryUtil::safeDeleteClass(pActuator);
+        return nullptr;
+    }
+
+    if (BlockUtil::isFastqBlock(inBlockPtr->getBlockType()) || BlockUtil::isSAMBlock(inBlockPtr->getBlockType())
+       || BlockUtil::isBAMBlock(inBlockPtr->getBlockType())) {
+        pActuator = actuatorPreProc(pActuator, inBlockPtr, outBlockPtr);
+    }
+
+    return pActuator;
+}

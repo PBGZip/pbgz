@@ -1,8 +1,16 @@
+/*
+ * fastq_actuator_testcase.cpp - Test cases for FASTQ actuator
+ * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
+ */
 
 #include <gtest/gtest.h>
 #include <fstream>
-#include <filesystem>
-#include <stdexcept>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -43,7 +51,7 @@ public:
         }
 
         std::remove(FastqTestData::samllFastQFile.c_str());
-        std::remove(FastqTestData::bigFastQFile.c_str());        
+        std::remove(FastqTestData::bigFastQFile.c_str());      
 	}
 
     void loadFastQData(const std::string& filename) {
@@ -52,7 +60,7 @@ public:
 
         IOReader* pIoReader = new FileReader(filename);
         pIoReader->openIO(); 
-        BlockReader*  pBlockReader = new BlockReader(pIoReader); 
+        BlockReader*  pBlockReader = BlockFactory::createBlockReader(pIoReader, 3); 
         pBlockReader->readBlock(pInBlock, TYPE_UNKNOW);
         
         // Clean up allocated resources
@@ -118,18 +126,19 @@ public:
 protected:
     RoughIOBlock* pInBlock;
     RoughIOBlock* pOutBlock;
+    PbgzParameter para;
 };
 
 
 TEST_F(FastQActuatorTest, testInitialize) {
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock);
     int32_t result = actuator.initEncoder();
     EXPECT_EQ(result, 0);
 }
 
 TEST_F(FastQActuatorTest, testPreAnalysisFirstLine) {
     loadFastQData(FastqTestData::bigFastQFile);
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
     actuator.preAnalysisIdFirstLine(pInBlock->getBuffer(), pInBlock->getNpos()[0] + 1);
     EXPECT_EQ(actuator.idSplitSymbols.size(), 4); // 
 
@@ -157,7 +166,7 @@ TEST_F(FastQActuatorTest, testPreAnalysisFirstLine) {
 
 TEST_F(FastQActuatorTest, testPreAnalysisSecondLine) {
     loadFastQData(FastqTestData::bigFastQFile);
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
     actuator.preAnalysisIdFirstLine(pInBlock->getBuffer(), pInBlock->getNpos()[0] + 1);
     actuator.preAnalysisId(pInBlock->getBuffer() + pInBlock->getNpos()[3] + 1 , pInBlock->getNpos()[4] + 1);
 
@@ -179,7 +188,7 @@ TEST_F(FastQActuatorTest, testPreAnalysisSecondLine) {
 
 TEST_F(FastQActuatorTest, testPreAnalysisBase) {
     loadFastQData(FastqTestData::bigFastQFile);
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
     int32_t result = actuator.preAnalysisBase(pInBlock->getBuffer() + pInBlock->getNpos()[0] + 1 , pInBlock->getNpos()[1] - pInBlock->getNpos()[0]);
     EXPECT_EQ(result, 0);
     EXPECT_EQ(actuator.maxBaseLength, 150);
@@ -189,7 +198,7 @@ TEST_F(FastQActuatorTest, testPreAnalysisBase) {
 
 TEST_F(FastQActuatorTest, testPreAnalysisComment) {
     loadFastQData(FastqTestData::bigFastQFile);
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
     int32_t result = actuator.preAnalysisComment(pInBlock->getBuffer() + pInBlock->getNpos()[1] + 1,
                                                     pInBlock->getNpos()[2] - pInBlock->getNpos()[1], 2);
     EXPECT_EQ(result, 0);
@@ -198,7 +207,7 @@ TEST_F(FastQActuatorTest, testPreAnalysisComment) {
 
 TEST_F(FastQActuatorTest, testPreAnalysis) {
     loadFastQData(FastqTestData::bigFastQFile);
-    FastqActuator actuator(pInBlock, pOutBlock);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
     int32_t result = actuator.preAnalysis();
 
     EXPECT_EQ(result, 0);
@@ -220,9 +229,14 @@ TEST_F(FastQActuatorTest, testPreAnalysis) {
     EXPECT_EQ(actuator.idSplitMinLen[3], 1);
 
     
-    EXPECT_EQ(actuator.idSplitMaxLen[0], 12);    
-    EXPECT_EQ(actuator.idSplitMaxLen[1], 5);
-    EXPECT_EQ(actuator.idSplitMaxLen[2], 5);
+    // The max length of the number segment (segment 1/2) equals the digit count of the largest
+    // record number in the block: numbers increase from 1, so the largest number is the record
+    // count, which varies with the compress-level block size config and is derived from the data.
+    const uint32_t maxRecordDigits = static_cast<uint32_t>(
+        std::to_string(pInBlock->getNpos().size() / 4).size());
+    EXPECT_EQ(actuator.idSplitMaxLen[0], 12);
+    EXPECT_EQ(actuator.idSplitMaxLen[1], maxRecordDigits);
+    EXPECT_EQ(actuator.idSplitMaxLen[2], maxRecordDigits);
     EXPECT_EQ(actuator.idSplitMaxLen[3], 1);
 
     EXPECT_EQ(actuator.idPositions[4], 12);
@@ -239,4 +253,31 @@ TEST_F(FastQActuatorTest, testPreAnalysis) {
     EXPECT_EQ(actuator.qualityFreqTable[0].first, 'F' - '!');
     EXPECT_EQ(actuator.qualityFreqTable[1].first, ':' - '!');
     EXPECT_EQ(actuator.qualityFreqTable[2].first, ',' - '!');
+}
+
+
+// countN_Optimized must return exactly the number of 'N' bytes, including across
+// the 4096-iteration accumulator flush and the 16-byte tail.
+TEST(FastqCountNTest, MatchesNaiveCount) {
+    std::vector<size_t> lengths;
+    for (size_t len = 0; len <= 300; ++len) {
+        lengths.push_back(len);
+    }
+    for (size_t len : {4095u, 4096u, 4097u, 65535u, 65536u, 65537u, 70000u, 131072u}) {
+        lengths.push_back(len);
+    }
+    uint32_t state = 12345u;
+    for (size_t len : lengths) {
+        std::vector<uint8_t> data(len, 'A');
+        uint32_t expected = 0;
+        for (size_t i = 0; i < len; ++i) {
+            state = state * 1103515245u + 12345u;
+            if ((state >> 16 & 0xfu) == 0u) {
+                data[i] = 'N';
+                ++expected;
+            }
+        }
+        EXPECT_EQ(expected, FastqCodecActuator::countN_Optimized(data.data(), len))
+            << "length " << len;
+    }
 }

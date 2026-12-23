@@ -2,30 +2,18 @@
  * coder_affix_match.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #ifndef _CODER_AFFIX_MATCH_H_
 #define _CODER_AFFIX_MATCH_H_
 
 #include <stdint.h>
-#include <cinttypes> 
+#include <cinttypes>
 
 #include "simple_model.h"
 #include "coder_io.h"
@@ -80,7 +68,7 @@ public:
 
         if (io->m != coder_io::MENC)
         {
-            rc.output((char *)(this->io->data));
+            rc.output((char *)io->data, (char *)io->data + io->data_capacity);
             rc.StartEncode();
             io->m = coder_io::MENC;
             this->last_capacity = in_len;
@@ -106,18 +94,10 @@ public:
         if ((int32_t)in_len < suf_len + pre_len)
             suf_len = in_len - pre_len;
 
-        if (encode_higher())
-        { /* Higher compression rate */
-            model_prefix[last_prelen].encodeSymbolOrder(&rc, pre_len);
-            model_suffix[last_suflen].encodeSymbolOrder(&rc, suf_len);
-            model_len[last_len].encodeSymbolOrder(&rc, in_len);
-        }
-        else
-        {
-            model_prefix[last_prelen].encodeSymbol(&rc, pre_len);
-            model_suffix[last_suflen].encodeSymbol(&rc, suf_len);
-            model_len[last_len].encodeSymbol(&rc, in_len);
-        }
+        /* Lengths as 7-bit varints, so a length >= 256 stays within the 256-entry models. */
+        encodeLen(model_prefix, last_prelen, pre_len);
+        encodeLen(model_suffix, last_suflen, suf_len);
+        encodeLen(model_len, last_len, in_len);
 
         last_prelen = pre_len;
         last_suflen = suf_len;
@@ -153,12 +133,12 @@ public:
         if (need2hold)
         {
             /* Allocate new memory to avoid in-place reallocation issues */
-            if (in_len > this->last_capacity) 
+            if (in_len > this->last_capacity)
             {
                 uint8_t* new_last = static_cast<uint8_t*>(safe_alloc(in_len));
                 if (new_last) {
                     memcpy(new_last, in, in_len);
-                    if (last != in && this->last) 
+                    if (last != in && this->last)
                     {
                         safe_free((void**)&this->last);
                     }
@@ -167,8 +147,8 @@ public:
                     this->last_capacity = in_len;
                     this->plast = last;
                 }
-            } 
-            else 
+            }
+            else
             {
                 memcpy(this->last, in, in_len);
                 this->last_len = in_len;
@@ -183,7 +163,7 @@ public:
 
     /* External decompression interface, set need2hold to true if input will be freed after decode call */
     int32_t decode_line(uint8_t *out, uint32_t __attribute__((unused)) out_len,
-                        uint8_t __attribute__((unused)) split_ch = UINT8_MAX, 
+                        uint8_t __attribute__((unused)) split_ch = UINT8_MAX,
                         bool __attribute__((unused)) need2hold = false)
     {
         uint8_t c;
@@ -194,15 +174,15 @@ public:
 
         if (io->m != coder_io::MDEC)
         {
-            rc.input((char *)(this->io->data));
+            rc.input((char *)io->data, (char *)io->data + io->data_capacity);
             rc.StartDecode();
             io->m = coder_io::MDEC;
             this->last_capacity = 1024;
             last = static_cast<uint8_t*>(safe_alloc_init(this->last_capacity, ' '));
             //check_exit(last, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "Error: Insufficient memory: need %" PRIu64 " MB\n",  static_cast<uint64_t>(this->last_capacity) >> 20);
-            if (!last) 
+            if (!last)
             {
-                coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",  
+                coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",
                     static_cast<uint64_t>(this->last_capacity) >> 20);
                 return coder_ns::CODER_ERR_MEM_ALLOC_FAIL;
             }
@@ -210,18 +190,9 @@ public:
             this->plast = last;
         }
 
-        if (encode_higher()) 
-        {
-            pre_len = model_prefix[last_prelen].decodeSymbolOrder(&rc);
-            suf_len = model_suffix[last_suflen].decodeSymbolOrder(&rc);
-            len = model_len[last_len].decodeSymbolOrder(&rc);
-        } 
-        else 
-        {
-            pre_len = model_prefix[last_prelen].decodeSymbol(&rc);
-            suf_len = model_suffix[last_suflen].decodeSymbol(&rc);
-            len = model_len[last_len].decodeSymbol(&rc);
-        }
+        pre_len = decodeLen(model_prefix, last_prelen);
+        suf_len = decodeLen(model_suffix, last_suflen);
+        len = decodeLen(model_len, last_len);
 
         last_prelen = pre_len;
         last_suflen = suf_len;
@@ -230,7 +201,7 @@ public:
             out[i] = last[i];
 
         len2 = len - suf_len, match = pre_len ? 1 : 0;
-        for (i = j = pre_len, k = 0; i < len2; i++, j++, k++) 
+        for (i = j = pre_len, k = 0; i < len2; i++, j++, k++)
         {
             uint8_t ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             last_ch = (((ch - 32) << 1) + match + (k << 6)) & 0x1FFF;
@@ -243,23 +214,23 @@ public:
 
             ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             if (c == ' ' && ch != ' ') j++;
-            
+
             ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             if (c != ' ' && ch == ' ') j--;
-            
+
             ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             if (c == ':' && ch != ':') j++;
-            
+
             ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             if (c != ':' && ch == ':') j--;
-            
+
             if (out[i] == ':' || out[i] == ' ') k = (k + 3) >> 2 << 2;
-            
+
             ch = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
             match = c == ch;
         }
 
-        for (j = last_len - suf_len; i < len; i++, j++) 
+        for (j = last_len - suf_len; i < len; i++, j++)
         {
             out[i] = (j < (int32_t)this->last_len && j >= 0) ? last[j] : ' ';
         }
@@ -268,10 +239,10 @@ public:
         {
             if (len > (int32_t)this->last_capacity) {
                 uint8_t* new_last = static_cast<uint8_t*>(safe_alloc(len));
-                if (new_last) 
+                if (new_last)
                 {
                     memcpy(new_last, out, len);
-                    if (this->last) 
+                    if (this->last)
                     {
                         safe_free((void**)&this->last);
                     }
@@ -280,8 +251,8 @@ public:
                     this->last_capacity = len;
                     this->plast = last;
                 }
-            } 
-            else 
+            }
+            else
             {
                 memcpy(this->last, out, len);
                 last_len = len;
@@ -314,10 +285,12 @@ public:
         if (flushed) {
             return;
         }
-           
+
         if (io->m == coder_io::MENC)
         {
-            rc.FinishEncode();
+            if (rc.FinishEncode() < 0) {
+                io->set_err(coder_io::IO_BUF_FULL);
+            }
             io->data_len += rc.size_out();
         }
 
@@ -329,6 +302,45 @@ private:
     bool encode_higher() const
     {
         return this->level > 1;
+    }
+
+    /* Code one line length: context is the previous length (clamped), value is a 7-bit varint. */
+    void encodeLen(SIMPLE_MODEL<256>* modelArr, int32_t ctx, int32_t value)
+    {
+        SIMPLE_MODEL<256>& m = modelArr[(ctx >= 0 && ctx < 256) ? ctx : 255];
+        uint32_t v = (uint32_t)value;
+        for (;;) {
+            uint8_t b = (uint8_t)(v & 0x7F);
+            v >>= 7;
+            if (v != 0) {
+                b |= 0x80;
+            }
+            if (encode_higher()) {
+                m.encodeSymbolOrder(&rc, b);
+            } else {
+                m.encodeSymbol(&rc, b);
+            }
+            if (v == 0) {
+                break;
+            }
+        }
+    }
+
+    int32_t decodeLen(SIMPLE_MODEL<256>* modelArr, int32_t ctx)
+    {
+        SIMPLE_MODEL<256>& m = modelArr[(ctx >= 0 && ctx < 256) ? ctx : 255];
+        uint32_t v = 0;
+        int shift = 0;
+        for (;;) {
+            const uint8_t b = (uint8_t)(encode_higher() ? m.decodeSymbolOrder(&rc)
+                                                        : m.decodeSymbol(&rc));
+            v |= (uint32_t)(b & 0x7F) << shift;
+            shift += 7;
+            if ((b & 0x80) == 0) {
+                break;
+            }
+        }
+        return (int32_t)v;
     }
 
 private:

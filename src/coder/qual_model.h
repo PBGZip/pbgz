@@ -2,29 +2,16 @@
  * qual_model.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #include <vector>
 #include <stdint.h>
 #include <memory.h>
-#include <iostream>
 #include <cinttypes> 
 
 #include "clr.h"
@@ -34,7 +21,6 @@
 #define MIN(a, b) ((a)<(b)?(a):(b))
 #define MAX(a, b) ((a)>(b)?(a):(b))
 
-// Shrinking this to 1<<10 gives 2-3% smaller qualities, but 50% longer
 #define QUAL_MAX_FREQ (1 << 16) - 32
 
 typedef std::vector<std::pair<uint16_t, uint16_t>> SYMFREQ;
@@ -43,7 +29,8 @@ struct QUAL_MODEL
 {
     enum
     {
-        STEP = 8,  //18//16//12 , 18 is better, 20 seems to have the best effect, 24 will get worse ,   TODO : dynamically set STEP based on data type and the same data
+        /* Frequency increment per update; renormalized once the total passes QUAL_MAX_FREQ. */
+        STEP = 8,
     };
 
     QUAL_MODEL(){};
@@ -132,8 +119,7 @@ inline void QUAL_MODEL::encodeSymbol(RangeCoder *rc, uint16_t sym)
     if (TotFreq > QUAL_MAX_FREQ)
         normalize();
 
-    /* Keep approx sorted */ 
-    // If the model is initialized with custom symbols (not in order like 1,2,3...) and frequencies, we can't sort, or decompression will fail. In practice, sorting has minimal impact on compression speed.
+    /* Keeping approx sorted is disabled: custom symbols cannot be reordered. */
     // if (((++BubCnt & 15) == 0) && s[0].Freq > s[-1].Freq)
     // {
     //     SymFreqs t = s[0];
@@ -159,8 +145,7 @@ inline uint16_t QUAL_MODEL::decodeSymbol(RangeCoder *rc)
     if (TotFreq > QUAL_MAX_FREQ)
         normalize();
 
-    /* Keep approx sorted */ 
-    // If the model is initialized with custom symbols (not in order like 1,2,3...) and frequencies, we can't sort, or decompression will fail. In practice, sorting has minimal impact on compression speed.
+    /* Keeping approx sorted is disabled: custom symbols cannot be reordered. */
     // if (((++BubCnt & 15) == 0) && s[0].Freq > s[-1].Freq)
     // {
     //     SymFreqs t = s[0];
@@ -180,36 +165,63 @@ public:
         int64_t i;
         sym_freq_initial.assign(sf.begin(), sf.end());
         ctx_cnt = model_cnt;
+        pooledF = nullptr;
         
         // Replace problematic allocation with direct malloc
         model = static_cast<QUAL_MODEL*>(safe_calloc(model_cnt, sizeof(QUAL_MODEL)));
         ::check_exit(model, coder_ns::CODER_ERR_MEM_ALLOC_FAIL,  "Error: Insufficient memory: need %" PRIu64 " MB\n",
                    (static_cast<uint64_t>(sizeof(QUAL_MODEL)) * model_cnt) >> 20);
-        for (i = 0; i < model_cnt; i++)
-            model[i].init(sf);
+        /* One contiguous frequency-table arena for all context models: avoids one
+           calloc/free per model (ctx_cnt ~20k per QUAL block) while initializing
+           every model with the identical reset() contents. */
+        const size_t stride = sf.size() + 1;
+        pooledF = static_cast<QUAL_MODEL::SymFreqs*>(
+            safe_alloc(stride * (size_t)model_cnt * sizeof(QUAL_MODEL::SymFreqs)));
+        ::check_exit(pooledF, coder_ns::CODER_ERR_MEM_ALLOC_FAIL,
+                     "Error: Insufficient memory for QUAL model tables\n");
+        freqStride = stride;
     }
 
     virtual ~QUAL_MODEL_ENGINE()
     {
-        int64_t i;
-        for (i = 0; i < ctx_cnt; i++)
-            model[i].free_freq();
+        safe_free((void**)&pooledF);
         safe_free((void**)&model);
+    }
+
+    /* Context models are initialized lazily on first use: pd.F stays null until the
+       context is first encoded/decoded, at which point its slot in the contiguous
+       arena is reset with the identical initial frequency table.  Unused contexts
+       never touch their arena pages, which matters for blocks with many contexts
+       (ctx_cnt ~327k) and small QUAL payloads. */
+    inline void ensureModel(int64_t context)
+    {
+        QUAL_MODEL &m = model[context];
+        m.F = pooledF + (size_t)context * freqStride;
+        m.reset(sym_freq_initial);
     }
 
     inline void encodeSymbol(RangeCoder *rc, uint16_t sym, const int64_t context)
     {
-        return model[context].encodeSymbol(rc, sym);
+        QUAL_MODEL &m = model[context];
+        if (__builtin_expect(m.F == nullptr, 0)) {
+            ensureModel(context);
+        }
+        return m.encodeSymbol(rc, sym);
     }
 
     inline uint16_t decodeSymbol(RangeCoder *rc, const int64_t context)
     {
-        return model[context].decodeSymbol(rc);
+        QUAL_MODEL &m = model[context];
+        if (__builtin_expect(m.F == nullptr, 0)) {
+            ensureModel(context);
+        }
+        return m.decodeSymbol(rc);
     }
 
 private:
     int64_t ctx_cnt;
     QUAL_MODEL *model;
+    QUAL_MODEL::SymFreqs *pooledF;
+    size_t freqStride = 0;
     SYMFREQ sym_freq_initial; // Initialize which symbols the model has and their initial frequency values
-    uint64_t tot_qual = 0; // Sum of quality values in current line
 };

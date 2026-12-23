@@ -1,9 +1,18 @@
+/*
+ * fastq_ref_compress_testcase.cpp - Test cases for FASTQ reference compression
+ * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
+ */
+
 #include <gtest/gtest.h>
 #include <fstream>
 #include <string>
-#include <vector>
 #include <cstdint>
-#include <memory>
 
 #define private public
 #include "fastq_actuator.h"
@@ -102,7 +111,7 @@ protected:
 // Test basic functionality of mappingFastqGen2 function
 TEST_F(FastqRefCompressTest, testMappingFastqGen2) {
     // Create FastqActuator instance
-    FastqActuator actuator(pInBlock, pOutBlock, pReference);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr, pReference);
     
     // Initialize encoder
     int32_t result = actuator.initEncoder();
@@ -120,7 +129,7 @@ TEST_F(FastqRefCompressTest, testMappingFastqGen2) {
         // Prepare test data - a simple DNA sequence
         const uint8_t* base = (const uint8_t*)"ATCGATCGATCGATCGATCG";
         baseLength = strlen((char*)base);
-        const uint8_t expOut[] = {0x27, 0x27, 0x27, 0x27, 0x27};
+        // const uint8_t expOut[] = {0x27, 0x27, 0x27, 0x27, 0x27};
         // Call mappingFastqGen2 function
         actuator.mappingFastqGen2(base, 20, out, outLength, mappingPos, mappingDir);
         
@@ -143,4 +152,32 @@ TEST_F(FastqRefCompressTest, testMappingFastqGen2) {
     
     // Clean up resources
     delete[] outBuffer;
+}
+
+/*
+ * A FASTA record written on one long line - legal, and what a single-sequence reference or a
+ * re-wrapped one often looks like. Building the squash used to go through a fixed 1024-byte stack
+ * scratch while the record's own length decides how many bytes are written, so a line of more than
+ * 4 K bases overran the buffer; this record is 20 K bases on one line, and the length the loader
+ * reports is the one its base count implies.
+ */
+TEST_F(FastqRefCompressTest, ReferenceLoadsARecordWrittenOnOneLongLine) {
+    const std::string path = "test_ref_longline.fa";
+    const uint32_t bases = 20000;   /* > 4 K, i.e. past the buffer the loader used to write into */
+    {
+        std::ofstream out(path);
+        ASSERT_TRUE(out.is_open());
+        out << ">chr1\n";
+        for (uint32_t i = 0; i < bases; ++i) {
+            out << "ACGT"[i & 3];
+        }
+        out << "\n";
+    }
+
+    Reference ref(path, 1);
+    /* makeIndex is what loads the FASTA into a squash (see loadSquashAndMatched), i.e. the path the
+       command line takes and the one that used to overrun the scratch. */
+    EXPECT_TRUE(ref.makeIndex());
+    EXPECT_EQ(ref.getSquashLength(), (int64_t)(bases / 4));
+    std::remove(path.c_str());
 }

@@ -2,23 +2,11 @@
  * coder_bwt_cm.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #ifndef _CODER_BWT_CM_H_
@@ -27,17 +15,17 @@
 /* Context model encoder based on BWT transformation */
 #include <stdint.h>
 #include <algorithm>
-#include <cinttypes> 
+#include <cinttypes>
 
 #include "coder_io.h"
 #include "coder.h"
-#include "bcm_libsais.h"
+#include "libsais.h"
 
 
 class coder_bwt_cm: public coder
 {
 private:
-    template <int32_t RATE> /* Use count to represent probability, smaller RATE value means more sensitive and greater impact, i.e., high probability when each symbol arrives */
+    template <int32_t RATE> /* Smaller RATE = more sensitive probability adaptation */
     class _counter
     {
     private:
@@ -46,7 +34,7 @@ private:
     public:
         _counter()
         {
-            c = 1 << 15; /* 0.5, 32768, left shift by one (multiply by 2) is the maximum value */
+            c = 1 << 15; /* 0.5, max value */
         }
 
         inline void update_high()
@@ -57,6 +45,14 @@ private:
         inline void update_low()
         {
             c -= c >> RATE;
+        }
+
+        /* Update towards 1 when the bit is set, towards 0 otherwise. */
+        inline void update(int32_t bit)
+        {
+            const uint16_t up = (uint16_t)((c ^ 0xFFFF) >> RATE);
+            const uint16_t down = (uint16_t)(c >> RATE);
+            c = (uint16_t)(c + (bit ? up : (uint16_t)(0 - down)));
         }
 
         inline void set(uint16_t count)
@@ -94,6 +90,8 @@ private:
                 return;
             for (int32_t i = 0; i < 4; ++i)
             {
+                /* On overflow, latch IO_BUF_FULL and abandon the rest. */
+                if (io->data_len >= io->data_capacity) { io->set_err(coder_io::IO_BUF_FULL); break; }
                 *(io->data + io->data_len++) = (low >> 24);
                 low <<= 8;
             }
@@ -103,7 +101,7 @@ private:
         template <int32_t P_LOG>
         inline void encode_bit(int32_t bit, uint32_t p)
         {
-            const uint32_t mid = low + ((uint64_t(high - low) * p) >> P_LOG); /* High probability symbols are placed first, low probability symbols last, P represents the probability of high probability symbols */
+            const uint32_t mid = low + ((uint64_t(high - low) * p) >> P_LOG); /* p is the probability of the high-probability symbol */
 
             if (bit)
                 high = mid;
@@ -113,6 +111,8 @@ private:
             /* Normalization */
             while ((low ^ high) < (1 << 24))
             {
+                /* Boundary check inside the byte pump; on overflow latch IO_BUF_FULL. */
+                if (io->data_len >= io->data_capacity) { io->set_err(coder_io::IO_BUF_FULL); return; }
                 *(io->data + io->data_len++) = (low >> 24);
                 low <<= 8;
                 high = (high << 8) + 255;
@@ -133,6 +133,8 @@ private:
             /* Normalization */
             while ((low ^ high) < (1 << 24))
             {
+                /* Read-side exhaustion latches IO_READ_EMPTY; the caller reports it. */
+                if (io->data_len >= io->data_capacity) { io->set_err(coder_io::IO_READ_EMPTY); return bit; }
                 low <<= 8;
                 high = (high << 8) + 255;
                 code = (code << 8) + *(io->data + io->data_len++);
@@ -144,7 +146,10 @@ private:
         {
             int32_t i;
             for (i = 0; i < 4; ++i)
+            {
+                if (io->data_len >= io->data_capacity) { io->set_err(coder_io::IO_READ_EMPTY); return; }
                 code = (code << 8) + *(io->data + io->data_len++);
+            }
         }
 
     private:
@@ -162,6 +167,7 @@ public:
         coder_buff = nullptr;
         buf_bwt = nullptr;
         buf_arr = nullptr;
+        cap = 0;
         flushed = false;
         run = 0;
         c1 = 0;
@@ -194,14 +200,41 @@ public:
             safe_free((void**)&coder_buff);
     }
 
-    /* External compression interface */
-    void encode_line(const uint8_t *in, const uint32_t in_len)
+    /* Size the work buffers for at least n bytes, never above bsize. Cached data is preserved. */
+    void ensureCapacity(int32_t need)
     {
-        int32_t i;
+        if (need <= cap)
+            return;
+        int32_t want = (cap > 0) ? (cap << 1) : 4096;
+        if (want < need)
+            want = need;
+        want = (want + 7) & ~7; /* keep buf_arr 4-byte aligned */
+        if (want > bsize)
+            want = bsize; /* the one size the alignment rounding must not push past */
+
+        uint8_t* grown = static_cast<uint8_t*>(safe_alloc((uint64_t)want * 6));
+        check_exit(grown, coder_ns::CODER_ERR_MEM_ALLOC_FAIL,
+                   "Error: Insufficient memory: need %" PRIu64 " MB\n",
+                   ((uint64_t)want * 6) >> 20);
+        if (coder_buff != nullptr)
+        {
+            if (curr_incache > 0)
+                memcpy(grown, coder_buff, curr_incache);
+            safe_free((void**)&coder_buff);
+        }
+
+        coder_buff = grown;
+        buf_bwt = coder_buff + want;
+        buf_arr = (uint32_t *)(buf_bwt + want); /* 4 bytes per position */
+        cap = want;
+    }
+
+    /* External compression interface */
+    void encode_line(const uint8_t *in, const uint32_t in_len,
+                     [[maybe_unused]] bool need2hold = false) override
+    {
         if (io->m != coder_io::MENC)
         { /* Initialize when not initialized */
-            int32_t len_buf, len_bwt, len_arr;
-            // int32_t len2enc;
             const int32_t tab[10] =
                 {
                     0,
@@ -219,51 +252,68 @@ public:
             io->m = coder_io::MENC;
             int32_t level = (io->meta["level"].isInt()) ? (io->meta["level"].asInt()) : 4;
             io->meta["level"] = (Json::Value::Int)level;
-            
+
             check_exit(level <= 9 && level >= 0,  coder_ns::CODER_ERR_BAD_ARGS, "coder level should in [0, 9], current is %d", level);
             const int32_t BLOCK_SIZE = (268435456);
 
-            bsize = std::min(tab[level], BLOCK_SIZE); /* Block size */
-            len_buf = bsize;
-            len_bwt = bsize;
-            len_arr = bsize << 2; /* int32_t type */
-            coder_buff = static_cast<uint8_t*>(safe_alloc(len_buf + len_bwt + len_arr));
-
-            buf_bwt = coder_buff + len_buf;
-            buf_arr = (uint32_t *)(buf_bwt + len_bwt);
+            /* Block size only; the work buffers follow the data (see ensureCapacity). */
+            bsize = std::min(tab[level], BLOCK_SIZE);
         }
 
-        int32_t len2add = bsize - curr_incache;
-        if (in_len < len2add)
-        { /* Cache when not enough for one block */
-            memcpy(coder_buff + curr_incache, in, in_len);
-            curr_incache += in_len;
-        }
-        else
-        { /* Compress when enough for one block and cache uncompressed part */
-            memcpy(coder_buff + curr_incache, in, len2add);
-
-            const int32_t idx = libsais_bwt(coder_buff, buf_bwt, (int32_t *)buf_arr, bsize);
+        /* Feed the whole input in bsize chunks without writing past coder_buff. */
+        const auto emitBlock = [&](int32_t n) {
+            const int32_t idx = libsais_bwt(coder_buff, buf_bwt, (int32_t *)buf_arr, n, 0, nullptr);
             check_exit(idx >= 1,  coder_ns::CODER_ERR_INNER, "coder transform failed: idx %d", idx);
-            // if (!(idx >= 1)) {
-            //     coder_logger(coder_ns::ERROR, "coder transform failed: idx %d", idx);
-            //     return coder_ns::CODER_ERR_INNER;
-            // }
 
-            put32(bsize); /* Encode current length */
+            put32(n); /* Encode current length */
             put32(idx);   /* Encode BWT index */
 
-            for (i = 0; i < bsize; i++) /* Encode transformed data */
-                put(buf_bwt[i]);
+            for (int32_t k = 0; k < n; k++) /* Encode transformed data */
+                put(buf_bwt[k]);
+        };
 
-            curr_incache = in_len - len2add;
-            if (curr_incache > 0)
-                memcpy(coder_buff, in + len2add, curr_incache);
+        int32_t left = (int32_t)in_len;
+        const uint8_t* src = in;
+
+        /* 1. Top up the partially filled buffer; flush once it reaches bsize. */
+        while (curr_incache > 0 && left > 0)
+        {
+            int32_t take = bsize - curr_incache;
+            if (left < take)
+                take = left;
+            ensureCapacity(curr_incache + take);
+            memcpy(coder_buff + curr_incache, src, take);
+            curr_incache += take;
+            src += take;
+            left -= take;
+            if (curr_incache == bsize)
+            {
+                emitBlock(bsize);
+                curr_incache = 0;
+            }
+        }
+
+        /* 2. Compress the bulk of the input in whole bsize blocks. */
+        while (left >= bsize)
+        {
+            ensureCapacity(bsize);
+            memcpy(coder_buff, src, bsize);
+            emitBlock(bsize);
+            src += bsize;
+            left -= bsize;
+        }
+
+        /* 3. Keep the tail (< bsize) cached for encode_flush(). */
+        if (left > 0)
+        {
+            ensureCapacity(left);
+            memcpy(coder_buff, src, left);
+            curr_incache = left;
         }
     }
 
     /* Call this after encoding to compress cached data */
-    void encode_flush()
+    void encode_flush() override
     {
         int32_t i;
         if (io->m != coder_io::MENC || flushed) {
@@ -272,7 +322,7 @@ public:
         /* First compress all cached data */
         if (curr_incache > 0)
         {
-            const int32_t idx = libsais_bwt(coder_buff, buf_bwt, (int32_t *)buf_arr, curr_incache);
+            const int32_t idx = libsais_bwt(coder_buff, buf_bwt, (int32_t *)buf_arr, curr_incache, 0, nullptr);
             check_exit(idx >= 1,  coder_ns::CODER_ERR_INNER, "coder transform failed: idx %d", idx);
             put32(curr_incache); /* Encode current length */
             put32(idx);          /* Encode BWT index */
@@ -286,16 +336,26 @@ public:
         flushed = true;
     }
 
-    /* External decompression interface, returns actual decompressed length, exits when encountering split_ch during decompression */
-    int32_t decode_line(uint8_t *out, uint32_t out_len, uint8_t split_ch = UINT8_MAX, bool need2hold __attribute__ ((unused)) = false)
+    /* Decompress; returns actual length, stops at split_ch. */
+    int32_t decode_line(uint8_t *out, uint32_t out_len, uint8_t split_ch = UINT8_MAX, bool need2hold __attribute__ ((unused)) = false) override
     {
         uint8_t ch;
         int32_t len = 0, n;
 
+        /* Error convention: <0 error, ==0 clean EOF, >0 decoded length. */
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;
+
         if (io->m != coder_io::MDEC)
         {
             decode_init();
-            if (decode_one_block() == 0)
+            if (io->err != coder_io::IO_OK)
+                return coder_ns::CODER_ERR_STREAM_END;
+            /* A negative return means a corrupt stream or OOM; propagate it. */
+            int32_t ret = decode_one_block();
+            if (ret < 0)
+                return ret;
+            if (ret == 0)
                 return 0;
             io->m = coder_io::MDEC;
         }
@@ -306,8 +366,11 @@ public:
             {
                 if (curr_out_offset == bsize)
                 { /* Current block decompression completed, need to decompress again */
-                    if (decode_one_block() == 0)
-                        return len;
+                    int32_t ret = decode_one_block();
+                    if (ret < 0)
+                        return ret;
+                    if (ret == 0)
+                        goto stream_end;
                 }
                 for (n = curr_out_offset; n < bsize; n++) {
                     ch = coder_buff[n];
@@ -316,9 +379,11 @@ public:
                         curr_out_offset = ++n;
                         return len;
                     }
-                    if (len >= out_len) {
+                    if (len >= (int32_t)out_len) {
+                        /* Output buffer too small. */
                         curr_out_offset = ++n;
-                        return len;
+                        io->set_err(coder_io::IO_BUF_FULL);
+                        return coder_ns::CODER_ERR_BUF_SMALL;
                     }
                 }
                 curr_out_offset = n;
@@ -328,12 +393,16 @@ public:
             {
                 if (curr_out_offset == bsize)
                 { /* Current block decompression completed, need to decompress again */
-                    if (decode_one_block() == 0)
-                        return len;
+                    int32_t ret = decode_one_block();
+                    if (ret < 0)
+                        return ret;
+                    if (ret == 0)
+                        goto stream_end;
                 }
                 for (n = curr_out_offset; n < bsize; n++) {
                     *(out + len++) = coder_buff[n];
-                    if (len >= out_len) {
+                    if (len >= (int32_t)out_len) {
+                        /* Fixed-length mode: filling out_len is a normal end; the rest is left for the next call. */
                         curr_out_offset = ++n;
                         return len;
                     }
@@ -341,11 +410,16 @@ public:
                 curr_out_offset = n;
             }
         }
-        return 0;
+
+stream_end:
+        /* An early stream end means corruption, not a normal end. */
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;
+        return len;
     }
 
     /* fake */
-    int32_t decode_line(uint8_t*, uint32_t, uint8_t*, uint8_t, bool)
+    int32_t decode_line(uint8_t*, uint32_t, uint8_t*, uint8_t, bool) override
     {
         return 0;
     }
@@ -357,7 +431,7 @@ public:
         coder->decode_init();
     }
 
-    /* External interface to get the length of currently consumed data */
+    /* Length of currently consumed data. */
     int32_t decode_inlen()
     {
         return this->io->data_len;
@@ -382,50 +456,48 @@ private:
 
     inline void put(int32_t c)
     {
-        const int32_t f = (run > 2); /* run represents the number of consecutive repetitions of previous characters */
+        const int32_t f = (run > 2); /* run = consecutive repeats of the previous character */
+
+        /* c1/c2 rows and this run's counter2 plane are fixed for the whole byte. */
+        _counter<4>* const row1_c1 = counter1[c1];
+        _counter<4>* const row1_c2 = counter1[c2];
+        _counter<6>* const plane2 = &counter2[f][0][0];
 
         int32_t ctx = 1;
+        size_t idx17 = 17; /* ctx * 17, maintained incrementally: ctx'=2*ctx+bit */
         for (int32_t i = 128; i > 0; i >>= 1) /* Get all bits of current byte c, starting from high bit */
         {
             const int32_t p0 = counter0[ctx].get();
-            const int32_t p1 = counter1[c1][ctx].get();
-            const int32_t p2 = counter1[c2][ctx].get();
+            const int32_t p1 = row1_c1[ctx].get();
+            const int32_t p2 = row1_c2[ctx].get();
             const int32_t p = (((p0 + p1) * 7) + p2 + p2) >> 4;
 
             /* Get probability of auxiliary symbols through linear interpolation */
-            const int32_t j = p >> 12; /* j takes the highest 4 bits of mixed probability, uses SSE combined with ctx (i.e., current character c to be processed) to correct p_mixed, making another prediction on the probability itself using ctx */
-            const int32_t x1 = counter2[f][ctx][j].get();
-            const int32_t x2 = counter2[f][ctx][j + 1].get();
+            const int32_t j = p >> 12; /* SSE index: highest 4 bits of mixed probability */
+            _counter<6>* const row2 = plane2 + idx17;
+            uint32_t x12;
+            memcpy(&x12, (const void*)(row2 + j), sizeof(uint32_t));
+            const int32_t x1 = (int32_t)(uint16_t)x12;
+            const int32_t x2 = (int32_t)(uint16_t)(x12 >> 16);
             const int32_t ssep = x1 + (((x2 - x1) * (p & 4095)) >> 12);
 
-            if (c & i) /* Current bit is 1 */
-            {
-                coder->encode_bit<18>(1, p + ssep + ssep + ssep); /* p + ssep + ssep + ssep represents the probability of high probability symbols, i.e., the probability that next bit is 1 */
+            /* p + 3*ssep is the probability that the next bit is 1. */
+            const int32_t bit = (c & i) ? 1 : 0;
+            coder->encode_bit<18>(bit, p + ssep + ssep + ssep);
 
-                counter0[ctx].update_high();
-                counter1[c1][ctx].update_high();
-                counter2[f][ctx][j].update_high();
-                counter2[f][ctx][j + 1].update_high();
+            counter0[ctx].update(bit);
+            row1_c1[ctx].update(bit);
+            row2[j].update(bit);
+            row2[j + 1].update(bit);
 
-                ctx += ctx + 1; /* ctx left shift by one bit + 1, here ctx is the bit context of current byte */
-            }
-            else /* Current bit is 0 */
-            {
-                coder->encode_bit<18>(0, p + ssep + ssep + ssep);
-
-                counter0[ctx].update_low();
-                counter1[c1][ctx].update_low();
-                counter2[f][ctx][j].update_low();
-                counter2[f][ctx][j + 1].update_low();
-
-                ctx += ctx; /* ctx left shift by one bit, here ctx is the bit context of current byte */
-            }
+            ctx += ctx + bit; /* ctx left shift by one bit (+1 when the bit was 1) */
+            idx17 += idx17 + (bit ? (size_t)17 : (size_t)0);
         }
 
-        c2 = c1;        /* c2 updates to ctx of previous byte, here ctx is the actual value of processed character */
-        c1 = ctx - 256; /* c1 updates to ctx of current processed byte. Other: after processing current byte, ctx is at least 256, because even in extreme case where current byte is all 0, ctx == 1 << 8 == 256 */
+        c2 = c1;        /* c2 = previous byte */
+        c1 = ctx - 256; /* c1 = current byte */
 
-        if (c1 == c2)   /* If current byte repeats with previous byte, then increment run */
+        if (c1 == c2)   /* Increment run if the byte repeats. */
             ++run;
         else
             run = 0;
@@ -435,38 +507,38 @@ private:
     {
         const int32_t f = (run > 2);
 
+        /* Same factoring as put(). */
+        _counter<4>* const row1_c1 = counter1[c1];
+        _counter<4>* const row1_c2 = counter1[c2];
+        _counter<6>* const plane2 = &counter2[f][0][0];
+
         int32_t ctx = 1;
+        size_t idx17 = 17; /* ctx * 17, maintained incrementally */
         while (ctx < 256)
         {
             const int32_t p0 = counter0[ctx].get();
-            const int32_t p1 = counter1[c1][ctx].get();
-            const int32_t p2 = counter1[c2][ctx].get();
+            const int32_t p1 = row1_c1[ctx].get();
+            const int32_t p2 = row1_c2[ctx].get();
             const int32_t p = (((p0 + p1) * 7) + p2 + p2) >> 4;
 
             /* Get probability of auxiliary symbols through linear interpolation */
             const int32_t j = p >> 12;
-            const int32_t x1 = counter2[f][ctx][j].get();
-            const int32_t x2 = counter2[f][ctx][j + 1].get();
+            _counter<6>* const row2 = plane2 + idx17;
+            uint32_t x12;
+            memcpy(&x12, (const void*)(row2 + j), sizeof(uint32_t));
+            const int32_t x1 = (int32_t)(uint16_t)x12;
+            const int32_t x2 = (int32_t)(uint16_t)(x12 >> 16);
             const int32_t ssep = x1 + (((x2 - x1) * (p & 0xFFF)) >> 12);
 
-            if (coder->decode_bit<18>(p + ssep + ssep + ssep))
-            {
-                counter0[ctx].update_high();
-                counter1[c1][ctx].update_high();
-                counter2[f][ctx][j].update_high();
-                counter2[f][ctx][j + 1].update_high();
+            /* Same counter updates as put(). */
+            const int32_t bit = coder->decode_bit<18>(p + ssep + ssep + ssep);
+            counter0[ctx].update(bit);
+            row1_c1[ctx].update(bit);
+            row2[j].update(bit);
+            row2[j + 1].update(bit);
 
-                ctx += ctx + 1; /* ctx left shift by one bit, here ctx is the bit context of current byte */
-            }
-            else
-            {
-                counter0[ctx].update_low();
-                counter1[c1][ctx].update_low();
-                counter2[f][ctx][j].update_low();
-                counter2[f][ctx][j + 1].update_low();
-
-                ctx += ctx; /* ctx left shift by one bit, here ctx is the bit context of current byte */
-            }
+            ctx += ctx + bit; /* ctx left shift by one bit (+1 when the bit was 1) */
+            idx17 += idx17 + (bit ? (size_t)17 : (size_t)0);
         }
 
         c2 = c1;
@@ -481,7 +553,11 @@ private:
     int32_t decode_one_block()
     {
         int32_t i, p;
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;
         bsize = get32();
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;  // stream truncated while reading bsize
         if (bsize == 0)
             return 0;
         // check_exit(bsize > 0,  coder_ns::CODER_ERR_INNER, "block size %d is invalid", bsize);
@@ -492,6 +568,8 @@ private:
 
 
         bidx = get32();
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;
         // check_exit(bidx >= 1 && bidx <= bsize,  coder_ns::CODER_ERR_INNER, "corrupt input");
         if (!(bidx >= 1 && bidx <= bsize)) {
             coder_logger(coder_ns::ERROR, "corrupt input");
@@ -504,10 +582,10 @@ private:
             {
                 i = bsize + (bsize << 2) + bsize;
                 coder_buff = static_cast<uint8_t*>(safe_alloc(i));
-                // check_exit(coder_buff, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "Error: Insufficient memory: need %" PRIu64 " MB\n",         
+                // check_exit(coder_buff, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "Error: Insufficient memory: need %" PRIu64 " MB\n",
                 //         (static_cast<uint64_t>(sizeof(uint8_t)) * (i)) >> 20);
                 if (!coder_buff) {
-                    coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",         
+                    coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",
                         (static_cast<uint64_t>(sizeof(uint8_t)) * (i)) >> 20);
                     return coder_ns::CODER_ERR_MEM_ALLOC_FAIL;
                 }
@@ -518,10 +596,10 @@ private:
             { /* 4*N */
                 i = bsize + (bsize << 2);
                 coder_buff = static_cast<uint8_t*>(safe_alloc(i));
-                //check_exit(coder_buff, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "Error: Insufficient memory: need %" PRIu64 " MB\n",         
+                //check_exit(coder_buff, coder_ns::CODER_ERR_MEM_ALLOC_FAIL, "Error: Insufficient memory: need %" PRIu64 " MB\n",
                 //    (static_cast<uint64_t>(sizeof(uint8_t)) * (i)) >> 20);
                 if (!coder_buff) {
-                    coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",         
+                    coder_logger(coder_ns::ERROR, "Error: Insufficient memory: need %" PRIu64 " MB\n",
                         (static_cast<uint64_t>(sizeof(uint8_t)) * (i)) >> 20);
                     return coder_ns::CODER_ERR_MEM_ALLOC_FAIL;
                 }
@@ -573,9 +651,12 @@ private:
             }
         }
         curr_out_offset = 0;
+        /* Stream exhausted during the inverse transform: report corruption. */
+        if (io->err != coder_io::IO_OK)
+            return coder_ns::CODER_ERR_STREAM_END;
         return bsize;
     }
-    
+
 private:
     int32_t run;
     int32_t c1;
@@ -584,10 +665,11 @@ private:
     _counter<4> counter1[256][256];
     _counter<6> counter2[2][256][17];
 
-    uint8_t *coder_buff;  /* Buffer for caching original data, transform and process only when enough for one block */
+    uint8_t *coder_buff;  /* Cached original data, transformed once a full block is ready */
     int32_t curr_incache; /* Length of currently cached data */
     uint8_t *buf_bwt;
     uint32_t *buf_arr;
+    int32_t cap;          /* Bytes each of coder_buff/buf_bwt currently holds (buf_arr holds 4x) */
     int32_t bsize;
     int32_t bidx;
     int32_t curr_out_offset; /* Offset position during decompression */

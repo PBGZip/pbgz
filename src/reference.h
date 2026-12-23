@@ -2,33 +2,26 @@
  * reference.h - Header file for pbgz project
  * Copyright (C) 2025 PBGZip
  *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
 #pragma once
 
+#include <atomic>
 #include <stdint.h>
 #include <string>
-#include <map>
 #include <memory>
+#include <thread>
+#include <vector>
 #include <json/json.h>
+#include <map>
+#include <mutex>
 #include "utils/guard_bar.h"
+#include "utils/checksum.h"
 #include "io_wrapper.h"
 
 typedef std::vector<std::pair<std::pair<uint32_t*, uint32_t>, uint32_t>> HashTable;
@@ -42,215 +35,192 @@ private:
     } BaseGroupHash;
 
 public:
-    Reference(const std::string& fasqaName, uint32_t threadNum);
+    Reference(const std::string& fasqaName, uint32_t threadNum,
+              ChecksumType checksumType = ChecksumType::FarmHash128);
 
     virtual ~Reference();
 
-    /// @brief Create index table
-    /// @return  bool true for success / false for failure
+    /// @brief Create the index table.
     bool makeIndex();
 
-    /// @brief Query position information in reference genome based on hash value
-    /// @param hash Input hash value
-    /// @param length Output parameter, returns the number of position information in this hash bucket
-    /// @return Pointer to position information array, array contains length uint32_t values
+    /// @brief Load the reference squash without building the hash table.
+    bool makeSquashIndex();
+
+    /// @brief Query reference position info for a hash value.
     const uint32_t* queryPosition(const uint32_t &hash, uint32_t &length);
 
-    /// @brief Get base group length used when building index
-    /// @return Base group length, fixed to 31
+    /// @brief Get the base group length.
     uint32_t getBaseGroupLength() const;
 
-    /// @brief Get base group step used when building index
-    /// @return Base group step, fixed to 32
+    /// @brief Get the base group step.
     uint32_t getBaseGroupStep() const;
 
-    /// @brief Get compressed data buffer of reference genome
-    /// @return Pointer to compressed data buffer, each byte contains 2-bit encoding of 4 bases
+    /// @brief Get the compressed reference genome buffer.
     const uint8_t* getSquash() const;
 
-    /// @brief Get length of reference genome compressed data
-    /// @return Byte length of compressed data
+    /// @brief Get the compressed reference data length.
     int64_t getSquashLength() const;
 
-    /// @brief Get FASTA reference genome file name
-    /// @return String reference of FASTA file name
+    /// @brief Get the FASTA file name.
     const std::string& getFastaFileName() const;
 
-    /// @brief Get content length of FASTA reference genome file
-    /// @return Byte length of FASTA file
-    int64_t getFastaLength() const;
+    /// @brief Get the FASTA file length. Waits for the background checksum pass if needed.
+    int64_t getFastaLength();
 
-    /// @brief Get MD5 checksum of FASTA reference genome file
-    /// @return MD5 checksum string
-    const std::string& getFastaChecksum() const;
+    /// @brief Get the FASTA checksum. Waits for the background checksum pass if needed.
+    const std::string& getFastaChecksum();
 
-    /// @brief Get complete path of NI index file
-    /// @return String reference of NI file path
-    const std::string& getNiFilePath() const;
+    /// @brief Algorithm used by getFastaChecksum().
+    ChecksumType getFastaChecksumType() const { return fastaChecksumType; }
 
-    /// @brief Clean up unmatched regions in reference genome
-    /// Set unmatched squash bytes to 0 within specified range
-    /// @param startPos Starting squash position (byte index)
-    /// @param length Length to be cleaned (in bytes)
+    /// @brief True when the reference was loaded from an NI index (no FASTA file pass ran).
+    bool loadedFromNiFile() const { return loadedFromNi; }
+
+    /* One FASTA record's name, base offset and length in the concatenated reference. */
+    struct SequenceSpan {
+        std::string name;
+        uint64_t offset;
+        uint64_t length;
+
+        SequenceSpan(const std::string& n, uint64_t o, uint64_t l = 0)
+            : name(n), offset(o), length(l) {}
+    };
+
+    /// @brief Per-record names and base offsets of the FASTA.
+    const std::vector<SequenceSpan>& getSequences() const { return refSequences; }
+
+    /// @brief Zero unmatched squash bytes in the given range.
     void sanitizeRefSquash(int64_t startPos, int64_t length);
 
-    /// @brief Update matched gene region information
-    /// Mark specified position range of reference genome as matched
-    /// @param actgPos Starting ACTG base position
-    /// @param matchLength Matched base length
+    /// @brief Mark the given base range of the reference as matched.
     void updateMatchedGene(uint64_t actgPos, uint32_t matchLength);
 
-    /// @brief Generate NI index file path based on reference genome file
-    /// @param niFile Output parameter, returns generated NI file complete path
-    void getNiFileFromReference(std::string& niFile);
+    /// @brief Build an NI index file from the FASTA at the given path.
+    bool makeNiFile(const std::string& niFile);
 
-    /// @brief Initialize reference genome compressed data from NI file
-    /// Read NI file and initialize refGeneSquash buffer
-    /// @return true for success, false for failure
-    bool initSquashByNiFile();
+    /// @brief Set a prebuilt NI index to load instead of re-reading the FASTA.
+    void setNiFile(const std::string& niFile) { niIndexFile = niFile; }
 
-    /// @brief Initialize reference genome compressed data through streaming
-    /// Allocate buffer of specified size for storing compressed data
-    /// @param squashLength Expected length of compressed data
-    /// @return Pointer to allocated compressed data buffer
+    /// @brief Demand mode: seek+read the NI squash on demand and skip the whole-payload checksum /
+    ///        matched array.  Used when -n (the reference is not packed into the archive).
+    void setDemandMode(bool on) { demandMode = on; }
+    bool isDemandMode() const { return demandMode; }
+
+    /// @brief Load compressed reference data from an NI file.
+    bool loadFromNiFile(const std::string& niFile);
+
+    /// @brief Demand variant: seek+read the squash, read only the metadata (and NI v2 index).
+    bool loadFromNiFileDemand(const std::string& niFile);
+
+    /// @brief Return true when a path holds a pbgz NI index.
+    static bool isNiFile(const std::string& file);
+
+    /// @brief Build the squash buffer in memory from the FASTA file.
+    bool initSquashFromFasta();
+
+    /// @brief Fill refSequences (names/offsets/lengths) from the FASTA alone.
+    bool loadSequenceSpansFromFasta();
+
+    /// @brief Allocate the compressed-data buffer of the given length.
     uint8_t* initSquashByStream(int64_t squashLength);
 
-    /// @brief Get ACTG base sequence of specified position range
-    /// Extract ACTG base sequence of specified position and length from reference genome
-    /// @param out Output buffer for storing ACTG characters
-    /// @param outLength Length of output buffer
-    /// @param actgPos Starting ACTG base position
+    /// @brief Get ACTG bases for the given position range.
     void getStretchActg(uint8_t* out, uint32_t outLength, uint64_t actgPos);
 
-    /// @brief Get 2-bit encoding sequence of specified position range
-    /// Extract 2-bit encoding sequence of specified position and length from reference genome (each character stores 2 bits)
-    /// @param out Output buffer for storing 2-bit encoding
-    /// @param outLength Length of output buffer
-    /// @param actgPos Starting ACTG base position
+    /// @brief Get 2-bit encoded bases for the given position range.
     void getStretch2Bits1Char(uint8_t* out, uint32_t outLength, uint64_t actgPos);
 
-    /// @brief Convert 2-bit encoding to ACTG character sequence
-    /// Convert input 2-bit encoding data to corresponding ACTG characters
-    /// @param src2Bit Input 2-bit encoding data
-    /// @param src2BitsLen Length of input data
-    /// @param dstActg Output buffer for storing ACTG characters
+    /* Copyout helpers shared by the flat and demand paths. */
+    void squashStretch2Bits(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff);
+    void squashStretchActg(uint8_t* out, uint32_t outLen, const uint8_t* p, uint32_t bitOff);
+
+    /// @brief Convert 2-bit encoded data to ACTG characters.
     void getActgFrom2Bits(const uint8_t* src2Bit, uint32_t src2BitsLen, uint8_t* dstActg);
 
-    /// @brief Debug function: export hash table content to file
-    /// Write hash table content to "hash_table" file for debugging and analysis
+    /// @brief Debug: dump the hash table to the "hash_table" file.
     void dumpHashTable();
 
     void dumpSquash();
 
-    /// @brief Detect if file is in gzip format
-    /// @param fileName File path to check
-    /// @return true if gzip file, false otherwise
+    /// @brief Return true if the file is in gzip format.
     bool isGzipFile(const std::string& fileName);
 
-    /// @brief Create appropriate IOReader based on file type and hardware support
-    /// @param fileName File path to read
-    /// @return Unique pointer to IOReader instance
+    /// @brief Create an IOReader for the file based on type and hardware support.
     std::unique_ptr<IOReader> createIOReader(const std::string& fileName);
 
 private:
-    /// @brief Check validity of reference genome parameters
-    /// Verify key parameters like baseGroupStep and baseGroupLen meet requirements
-    /// @return PBGZ_ERR_OK for success, error code for failure
+    /// @brief Validate the reference parameters.
     int32_t referencCheck();
 
-    /// @brief Extract base groups from reference genome and calculate hash values
-    /// Multi-threaded processing, split reference genome into base groups of baseGroupLen length with baseGroupStep step,
-    /// calculate hash value for each base group and store in bgHash array
-    /// @param bgHash Output parameter, pointer to array storing base group hash information
+    /// @brief Load the reference squash and allocate the matched buffer.
+    bool loadSquashAndMatched();
+
+    /// @brief Extract base groups and compute their hashes.
     void makeIndexFetchBaseGroup(BaseGroupHash *&bgHash);
 
-    /// @brief Calculate hash table size and element count for each bucket
-    /// Count elements in each hash bucket and allocate memory space for hash table
-    /// @param hashTable Output parameter, vector containing hash table size information
+    /// @brief Compute hash table size and per-bucket element counts.
     void makeIndexCalcHashTableSize(HashTable &hashTable);
 
-    /// @brief Initialize hash table structure
-    /// Initialize hash table memory layout based on calculated hash table size information,
-    /// set starting position and conflict handling mechanism for each bucket
-    /// @param hashTable Hash table size information
-    /// @param hashBucketCurPos Output parameter, current position pointer array for each bucket
+    /// @brief Initialize the hash table layout.
     void makeIndexInitHashTable(const HashTable& hashTable, uint32_t* &hashBucketCurPos);
 
-    /// @brief Build hash table content
-    /// Fill hash table with base group position information and handle hash conflicts
-    /// @param bgHash Base group hash information array
-    /// @param hashBucketCurPos Current position pointer array for each bucket
+    /// @brief Fill the hash table with base group positions.
     void makeIndexBuildHashTable(const BaseGroupHash* bgHash, uint32_t* &hashBucketCurPos);
-    
-    /// @brief Sort hash table
-    /// Sort position information in each bucket to optimize query performance
+
+    /// @brief Sort positions within each bucket.
     void makeIndexSortHashTable();
 
-    /// @brief Check if NI index file is valid
-    /// Verify existence, format correctness and matching with reference genome file of NI file
-    /// @param niFile NI file path
-    /// @return true for valid, false for invalid
-    bool isNiFileValid(const std::string& niFile);
-
-    /// @brief Create NI index file
-    /// Read FASTA reference genome file, perform compression encoding, generate NI index file containing compressed data and metadata
-    /// @param niFile NI file path to create
-    /// @return true for success, false for failure
-    bool makeNiFile(const std::string& niFile);
-
 private:
-    /// @brief Handle file locking for NI file creation
-    /// @param niFile NI file path
-    /// @return true if lock acquired and should proceed, false if should skip
-    bool handleNiFileLock(const std::string& niFile);
+    /// @brief Compute the FASTA checksum and length with the selected algorithm.
+    static void calculateReferenceChecksum(const std::string& refGeneFile,
+                                           ChecksumType type,
+                                           std::string& refGeneHash,
+                                           int64_t& refGeneLen,
+                                           int64_t forcedTotalLen = -1);
 
-    /// @brief Calculate MD5 checksum of reference genome file
-    /// @param refGeneFile Reference genome file path
-    /// @param refGeneMd5 Output MD5 string
-    /// @param refGeneLen Output file length
-    void calculateReferenceMd5(const std::string& refGeneFile, std::string& refGeneMd5, int64_t& refGeneLen);
+    /// @brief Join the background checksum thread (if any) and publish its result.
+    void ensureFastaInfo();
 
-    /// @brief Write NI file header
-    /// @param niWriter File writer for NI file
-    /// @param offset Output offset for data section
-    /// @return true for success, false for failure
-    bool writeNiFileHeader(FileWriter& niWriter, int64_t& offset);
+    /// @brief Write the NI file header.
+    bool writeNiFileHeader(DefaultFileWriter& niWriter, int64_t& offset);
 
-    /// @brief Process FASTA file and write compressed data
-    /// @param refGeneFile Reference genome file path
-    /// @param niWriter File writer for NI file
-    /// @param md5 MD5 context for checksum calculation
-    /// @param wlen Output written data length
-    /// @return true for success, false for failure
-    bool processFastaFile(const std::string& refGeneFile, const std::string& niFile);
+    /// @brief Process the FASTA and write compressed data to the NI file.
+    bool writeNiFile(const std::string& niFile);
+    /// @brief Generate and write metadata to the NI file.
+    bool writeNiFileMetadata(DefaultFileWriter& niWriter, ChecksumType niChecksumType,
+                             const std::string& niDataHash, ChecksumType refeChecksumType,
+                             const std::string& refeHash, int64_t refGeneLen);
 
-    /// @brief Generate and write metadata to NI file
-    /// @param niWriter File writer for NI file
-    /// @param refGeneMd5 Reference genome MD5
-    /// @param refGeneLen Reference genome length
-    /// @param md5 MD5 context for data checksum
-    /// @return true for success, false for failure
-    bool writeNiFileMetadata(FileWriter& niWriter, const std::string& refGeneMd5, int64_t refGeneLen, std::string& md5);
-
-    /// @brief Update configuration file with NI file information
-    /// @param niFile NI file path
-    /// @return true for success, false for failure
-    bool updateConfigurationFile(const std::string& niFile);
+    /// @brief Rewrite an old NI file so it carries the contig list.
+    bool rewriteNiFileWithContigNames(const std::string& niFile, ChecksumType niChecksumType,
+                                      const std::string& niDataHash);
 
 private:
     // Progress bar
     GuardBar* guardBar;
     int64_t gbCurrent;
     int64_t gbTotal;
-    
-    // FASTA file checksum, currently using MD5
+
+    // FASTA checksum and the algorithm that produced it
     std::string fastaChecksum;
-    // NI file path
-    std::string niFilePath;
+    ChecksumType fastaChecksumType;
+    bool loadedFromNi = false;
     // FASTA file content length
     int64_t fastaLength;
-    // Length of bases used as key when building index table, must be odd
-    const uint32_t baseGroupLen = 31;
+    /* Background FASTA checksum pass, started with the squash build and joined lazily. It sits
+       behind a shared handle so Reference stays copy-constructible (the tests return it by value
+       and rely on copy elision; a live std::thread would make the copy constructor unavailable). */
+    struct ChecksumJob {
+        std::thread thread;
+        std::string value;
+        int64_t len = 0;
+        bool joined = false;
+    };
+    std::shared_ptr<ChecksumJob> checksumJob;
+    // Per-record names and base offsets; empty when built from an NI index.
+    std::vector<SequenceSpan> refSequences;
+    // Base-group key length; must be odd.
+    static constexpr uint32_t baseGroupLen = 31;
     // Base step when building index table
     const uint32_t baseGroupStep = 32;
     // Concurrency level
@@ -260,26 +230,47 @@ private:
     // Element count for each hash bucket
     uint32_t* hashBucketCnt;
 
-    // Hash table buffer recording reference genome base position information
+    // Buffer of reference genome base positions
     uint32_t* hashTableBuffer;
 
     // Reference genome file
     std::string refGeneFile;
 
+    // Optional prebuilt index; empty means parse refGeneFile
+    std::string niIndexFile;
+
     // Buffer for reference gene ACTG encoding
     uint8_t* refGeneSquash;
 
-    // Corresponding length of reference gene ACTG encoding buffer
+    // Length of the reference encoding buffer
     int64_t refGeneSquashlen;
 
-    // Buffer for matched bases after reference genome ACTG encoding
-    uint8_t* refGeneSquashMatched;
+    // Demand (seek+read) state for an NI-backed reference.  Kept behind a shared_ptr
+    // so Reference stays copy-constructible (the tests return it by value).
+    bool demandMode = false;
+    struct SquashBlock {
+        std::vector<uint8_t> data;
+        uint64_t stamp = 0;
+    };
+    struct SquashCacheState {
+        int fd = -1;
+        int64_t squashOffset = 0;
+        int64_t squashLen = 0;
+        int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per block */
+        size_t capacity = 32;             /* 32 blocks = 128 MB per Reference */
+        std::mutex mutex;
+        std::map<uint64_t, SquashBlock> blocks;
+        uint64_t clock = 0;
+        ~SquashCacheState();
+    };
+    std::shared_ptr<SquashCacheState> squashCacheState;
+    bool readSquashBytes(int64_t byteOff, size_t len, uint8_t* out);
+
+    // One byte per squash byte, set to 1 once covered by a read; written by worker threads.
+    std::atomic<uint8_t>* refGeneSquashMatched;
 
     // Corresponding length
     uint64_t refGeneSquashMatchedlen;
-
-    // Cache file
-    Json::Value ref2niCache;
 
     // ACTG hash information
     const int32_t hashBuckets = (32 << 20); // 32M
