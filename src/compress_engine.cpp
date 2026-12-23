@@ -243,7 +243,6 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
 
     /* File-level BAM fallback decision: once binary won the warm-up, skip the
        structured column encode entirely (and vice versa). */
-    const uint32_t bamBlockId = (uint32_t)inBlockPtr->getBlockId();
     BamCompressActuator* bamActuator = dynamic_cast<BamCompressActuator*>(actuator);
     if (bamActuator != nullptr && !kBamStructuredOnly &&
         preprocessInfo.bamTrialMode.load(std::memory_order_acquire) == 1) {

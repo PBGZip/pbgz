@@ -13,7 +13,7 @@ This document records important changes to the PBGZ project.
   (generates `.pbgzi` index files), plus region decompression with
   `decompress -p chr:start-end`.
 - Added BAM output support for decompression (`decompress -b`).
-- Added the `pbgz sort` subcommand for sorting SAM files.
+- Added the `pbgz sort` subcommand for sorting SAM and BAM files; BAM input defaults to BAM output and `sort -b` writes BAM output for SAM input.
 - Added the `pbgz makeref` subcommand for building reusable `.ni` reference
   indexes, and the `-N/--ni` option for explicitly reusing them during
   compression and decompression.

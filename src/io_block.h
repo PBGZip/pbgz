@@ -195,7 +195,7 @@ public:
         return buffer + dataLen;
     }
 
-    size_t getMetaLen(){   
+    size_t getMetaLen() const {
         return metaLen;
     }
 

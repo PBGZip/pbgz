@@ -70,7 +70,7 @@ typedef std::vector<Arg> PbgzArg;
 static PbgzArg pbgzArgs =
 {
     {'z', "gz", no_argument, "decompress to gz format"},
-    {'b', "bam", no_argument, "decompress SAM to bam format"},
+    {'b', "bam", no_argument, "convert output to BAM format"},
     {'o', "outfile", required_argument, "<outfile> specify output filename for compress/decompress, - means output to pipe"},
     {'O', "outdir", required_argument, "<outdir> specify output directory for compress/decompress"},
     {'f', "force", no_argument, "force overwrite of output file. use for compress/decompress"},
@@ -533,6 +533,32 @@ public:
             return -1;
         }
 
+        const bool inputIsBam =
+            parameter.inputFile != STDIN && BlockUtil::isBamFile(parameter.inputFile);
+        const bool explicitOutputBam =
+            !parameter.outputFile.empty() && PathUtil::suffixCheck(parameter.outputFile, ".bam");
+        const bool explicitOutputSam =
+            !parameter.outputFile.empty() &&
+            (PathUtil::suffixCheck(parameter.outputFile, ".sam") ||
+             PathUtil::suffixCheck(parameter.outputFile, ".sam.gz"));
+
+        /* Default output format: BAM input -> BAM output; SAM input -> SAM output.
+           -b forces BAM output, -z asks for gzip text output, and an explicit .bam/.sam
+           output suffix selects that format unless -b/-z overrides it. */
+        bool outputBam = false;
+        if (parameter.isDecToBam) {
+            outputBam = true;
+        } else if (parameter.isDecToGZ) {
+            outputBam = false;
+        } else if (explicitOutputBam) {
+            outputBam = true;
+        } else if (explicitOutputSam) {
+            outputBam = false;
+        } else {
+            outputBam = inputIsBam;
+        }
+        parameter.isDecToBam = outputBam;
+
         if (!parameter.outputFile.empty()) {
             return 0;
         }
@@ -544,16 +570,29 @@ public:
 
         // Split the name around its last dot
         size_t lastDotPos = inputFile.find_last_of('.');
+        std::string fileNamePrefix = inputFile;
+        std::string fileExtension;
         if (lastDotPos != std::string::npos && lastDotPos > 0) {
-            std::string fileNamePrefix = inputFile.substr(0, lastDotPos);
-            std::string  fileExtension = inputFile.substr(lastDotPos);
-            inputFile = fileNamePrefix + ".sort" + fileExtension;
-        } else {
-            inputFile = inputFile + ".sort";
+            fileNamePrefix = inputFile.substr(0, lastDotPos);
+            fileExtension = inputFile.substr(lastDotPos);
         }
 
-        if (parameter.isDecToGZ) {
-            inputFile = inputFile + ".gz";
+        if (outputBam) {
+            inputFile = fileNamePrefix + ".sort.bam";
+        } else if (inputIsBam || fileExtension == ".bam") {
+            inputFile = fileNamePrefix + ".sort.sam";
+            if (parameter.isDecToGZ) {
+                inputFile = inputFile + ".gz";
+            }
+        } else {
+            if (!fileExtension.empty()) {
+                inputFile = fileNamePrefix + ".sort" + fileExtension;
+            } else {
+                inputFile = inputFile + ".sort";
+            }
+            if (parameter.isDecToGZ) {
+                inputFile = inputFile + ".gz";
+            }
         }
 
         if (parameter.outputFile.empty() && parameter.outputDir.empty()) {
@@ -567,6 +606,11 @@ public:
 
     int32_t checkProc() override {
         if (0 != CommandProc::checkProc()) {
+            return -1;
+        }
+
+        if (parameter.isDecToBam && parameter.isDecToGZ) {
+            fprintf(stderr, "-z and -b cannot be used together.\n");
             return -1;
         }
 
@@ -681,8 +725,8 @@ static std::vector<SubCommand> subCommands = {
     },
     {
         "sort",
-        "Sort sam file",
-        {'h', 'v', 'o', 'O', 'f', 't', 'g', 'G', 'z'},
+        "Sort SAM/BAM file",
+        {'h', 'v', 'o', 'O', 'f', 't', 'g', 'G', 'z', 'b'},
         [](PbgzParameter& para) {
             return MemoryUtil::safeNewClass<SortCmdProc>(para);
         },
@@ -773,7 +817,9 @@ void printUsage(const std::string& subCommandName = "") {
         } else if (subCommandName == "sort") {
             fprintf(fp, "\nExample:\n");
             fprintf(fp, "  pbgz sort human.sam -O /output\n");
-            fprintf(fp, "  pbgz sort human.sam.gz -O /output -z\n\n");
+            fprintf(fp, "  pbgz sort human.sam.gz -O /output -z\n");
+            fprintf(fp, "  pbgz sort input.bam -O /output\n");
+            fprintf(fp, "  pbgz sort input.sam -b -O /output\n\n");
         } else if (subCommandName == "makeref") {
             fprintf(fp, "\nExample:\n");
             fprintf(fp, "  pbgz makeref ucsc.hg19.fa -o /path/ucsc.hg19.ni\n");

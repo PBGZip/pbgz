@@ -37,7 +37,7 @@
   - `compress`：压缩文件为 PBGZ 归档
   - `decompress`：还原原始文件（支持解压为 gzip 或 BAM）
   - `index`：为 SAM/BAM PBGZ 归档创建 `.pbgzi` 比对索引
-  - `sort`：对 SAM 文件排序
+  - `sort`：对 SAM/BAM 文件排序
   - `makeref`：从 FASTA 文件构建可复用的 `.ni` 参考索引
 
 > **索引功能约束：** 压缩命令的 `-i (index)` 参数和解压命令的 `-p (position)` 参数仅适用于 SAM/BAM 文件/归档；`index` 命令仅适用于 SAM/BAM PBGZ 归档。对 FASTQ 或其他非 SAM/BAM 数据使用这些功能会返回非零失败码并输出错误提示，不会生成输出文件。
@@ -147,7 +147,7 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ### 基本用法
 
-PBGZ 采用子命令设计，支持五种主要操作：压缩、解压、创建索引、SAM 排序和创建参考索引。
+PBGZ 采用子命令设计，支持五种主要操作：压缩、解压、创建索引、SAM/BAM 排序和创建参考索引。
 
 ```bash
 # 查看帮助
@@ -253,7 +253,7 @@ pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sa
 
 `-r` 始终决定实际使用的参考序列，`.ni` 文件仅用于避免重新解析 FASTA。如果索引与参考文件名不匹配或校验失败，PBGZ 会给出警告并回退到读取 FASTA。`makeref` 采用两遍流式实现，大参考基因组无需完整加载到内存。
 
-#### SAM 排序
+#### SAM/BAM 排序
 
 ```bash
 # 对 SAM 文件排序
@@ -261,6 +261,13 @@ pbgz sort input.sam -o sorted.sam
 
 # 输出到指定目录（生成 input.sort.sam）
 pbgz sort input.sam -O /output
+
+# 对 BAM 文件排序（BAM 输入默认输出 BAM）
+pbgz sort input.bam -o sorted.bam
+pbgz sort input.bam -O /output        # 生成 input.sort.bam
+
+# 对 SAM 文件排序并输出 BAM
+pbgz sort input.sam -b -o sorted.bam
 ```
 
 ### 命令行参数说明
@@ -306,7 +313,8 @@ pbgz sort input.sam -O /output
 #### 排序参数 (sort)
 - `-o, --outfile`: 指定输出文件名
 - `-O, --outdir`: 指定输出目录
-- `-z, --gz`: 输出 gzip 压缩文件
+- `-z, --gz`: 输出 gzip 压缩的文本文件
+- `-b, --bam`: 输出 BAM 格式（BAM 输入默认输出 BAM）
 - `-f, --force`: 强制覆盖输出文件
 - `-t, --threads`: 指定线程数
 - `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: 输出与日志选项
