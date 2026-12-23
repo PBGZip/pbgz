@@ -70,7 +70,9 @@ public:
     /* Encode one line of QNAME (including the trailing '\t'). */
     void encode_line(const uint8_t *in, const uint32_t in_len, [[maybe_unused]] bool need2hold = false)
     {
-        check_exit(in_len <= MAX_POS, coder_ns::CODER_ERR_BAD_ARGS,
+        /* A line of MAX_POS bytes would make model_len[last_len] (256 entries) overflow
+           on the next line; MAX_POS-1 (255 = 254 QNAME chars + tab) is the safe bound. */
+        check_exit(in_len < MAX_POS, coder_ns::CODER_ERR_BAD_ARGS,
             "coder_qname: QNAME too long (%u)", in_len);
 
         if (io->m != coder_io::MENC) {
@@ -146,7 +148,7 @@ public:
             memcpy(out, recent[ridx], len);
         } else {
             len = model_len[last_len].decodeSymbolOrder(&rc);
-            if (len > out_len || len > MAX_POS) {
+            if (len > out_len || len >= MAX_POS) {
                 return coder_ns::CODER_ERR_BUF_SMALL;
             }
             for (uint32_t p = 0; p < len; p++) {

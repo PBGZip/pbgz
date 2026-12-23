@@ -227,6 +227,20 @@ int32_t PbgzEngine::start() {
     ret =startReadPreProc();
     if (ret != 0) {
         LOG_ERROR("call startReadPreProc failed, ret = %d", ret);
+        abortWorkStart();
+        for (uint32_t i = 0; i < parameter.threadNum; ++i) {
+            inputDataPool->push(nullptr);
+        }
+        for (auto& th : workThreads) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        drainOutputStage();
+        outputDataPool->push(nullptr);
+        if (writeThread.joinable()) {
+            writeThread.join();
+        }
         return ret;
     }
 
@@ -234,6 +248,9 @@ int32_t PbgzEngine::start() {
     if (ret != 0) {
         LOG_ERROR("call startReadTask failed, ret = %d", ret);
 
+        /* Reader failed before publishing the worker startup state: release any coder
+           thread blocked in workStartBarrier() before joining them. */
+        abortWorkStart();
         // Termination symbol for encoding
         for (uint32_t i = 0; i < parameter.threadNum; ++i) {
             inputDataPool->push(nullptr);

@@ -947,8 +947,16 @@ int32_t BamBlockReader::parseBamHeader() {
         while (!name.empty() && name.back() == '\0') {
             name.pop_back();
         }
+        if (name.empty()) {
+            LOG_ERROR("Invalid BAM ref name at index %d", i);
+            return -1;
+        }
         int32_t refLen = 0;
         if (readBamBytes(&refLen, 4) != 4) {
+            return -1;
+        }
+        if (refLen < 0) {
+            LOG_ERROR("Invalid BAM ref length %d for %s", refLen, name.c_str());
             return -1;
         }
         refs.push_back({name, refLen});
@@ -1018,22 +1026,31 @@ int32_t bamRecordToSamLine(const uint8_t* data, int32_t size,
     const int32_t nextPos = bamI32(p);
     const int32_t tlen = bamI32(p);
 
-    if (lReadName == 0 || p > end) {
+    if (lReadName == 0 || lSeq < 0 || p > end) {
+        return -1;
+    }
+    if ((size_t)lReadName > (size_t)(end - p)) {
         return -1;
     }
     std::string qname((const char*)p, lReadName - 1);
     p += lReadName;
 
     const uint8_t* cigarData = p;
-    p += (size_t)nCigarOp * 4;
-    const uint8_t* seqData = p;
-    p += (size_t)(lSeq + 1) / 2;
-    const uint8_t* qualData = p;
-    p += (size_t)lSeq;
-
-    if (p > end) {
+    if ((size_t)nCigarOp > (size_t)(end - p) / 4) {
         return -1;
     }
+    p += (size_t)nCigarOp * 4;
+    const uint8_t* seqData = p;
+    const size_t seqBytes = ((size_t)lSeq + 1) / 2;
+    if (seqBytes > (size_t)(end - p)) {
+        return -1;
+    }
+    p += seqBytes;
+    const uint8_t* qualData = p;
+    if ((size_t)lSeq > (size_t)(end - p)) {
+        return -1;
+    }
+    p += (size_t)lSeq;
 
     const std::string rname = (refID >= 0 && refID < (int32_t)refs.size()) ? refs[refID].name : "*";
     const std::string rnext = (nextRefID >= 0 && nextRefID < (int32_t)refs.size())
@@ -1205,6 +1222,7 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
     if (structMode) {
         colsCur = std::make_shared<BamColumns>();
         colsCur->recordStreamOffset = (uint32_t)outLen;
+        colsCur->refCount = (int32_t)refs.size();
     }
 
     // Data region: decompress each read into a SAM line until the read or base cap is reached.
@@ -1279,12 +1297,21 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
         lastBlockHasData = true;
     }
 
+    bool recordCorrupt = false;
     while (reads < readsPerBlock) {
         int32_t blockSize = 0;
-        if (readBamBytes(&blockSize, 4) != 4) {
-            break;   // EOF
+        const size_t sizeGot = readBamBytes(&blockSize, 4);
+        if (sizeGot == 0) {
+            break;   // clean EOF
+        }
+        if (sizeGot != 4) {
+            recordTruncated = true;   // 1..3 trailing bytes
+            break;
         }
         if (blockSize <= 0 || blockSize > (1 << 30)) {
+            LOG_ERROR("BamBlockReader: invalid BAM record size %d at block %ld",
+                      blockSize, (long)blockPtr->getBlockId());
+            recordCorrupt = true;
             break;
         }
         recBuf.resize((size_t)blockSize);
@@ -1351,6 +1378,9 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
 
         lineBuf.clear();
         if (0 != parseBamRecord(recBuf.data(), blockSize, lineBuf)) {
+            LOG_ERROR("BamBlockReader: failed to parse BAM record at block %ld",
+                      (long)blockPtr->getBlockId());
+            recordCorrupt = true;
             break;
         }
         /* Slice on reads or bases reached; park this read rather than overshoot the cap. */
@@ -1379,10 +1409,11 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
         lastBlockHasData = true;
     }
 
-    if (hasReadError() || recordTruncated) {
+    if (hasReadError() || recordTruncated || recordCorrupt) {
         /* A corrupt/truncated BGZF member must not be mistaken for a clean end of file. */
-        if (recordTruncated && !hasReadError()) {
-            reportInputStreamError("truncated BAM record", "bgzf_read");
+        if ((recordTruncated || recordCorrupt) && !hasReadError()) {
+            reportInputStreamError(recordCorrupt ? "corrupt BAM record" : "truncated BAM record",
+                                   "bgzf_read");
         }
         LOG_ERROR("BAM input is corrupt or truncated; aborting this block.");
         return -1;
@@ -2478,6 +2509,9 @@ int32_t BamToSamConverter::convert(RoughIOBlock* blockPtr)
             int32_t refLen = 0;
             memcpy(&refLen, p, 4);
             p += 4;
+            if (name.empty() || refLen < 0) {
+                return -1;
+            }
             refs.push_back({name, refLen});
         }
         std::set<std::string> sqRefs;

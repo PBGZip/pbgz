@@ -276,3 +276,45 @@ TEST_F(FastqPreAnalysisTest, testPreAnalysisComplete) {
     // Verify quality score analysis
     EXPECT_GT(actuator.qualityFreqTable.size(), 0);
 }
+
+/* Malformed FASTQ records rejected by pre-analysis; the engine then stores the block
+   as binary. */
+TEST_F(FastqPreAnalysisTest, testPreAnalysisRejectsMalformedQuality) {
+    auto expectReject = [&](const std::string& qual) {
+        const std::string name = "preanalysis_reject.fq";
+        {
+            std::ofstream out(name, std::ios::binary);
+            ASSERT_TRUE(out.is_open());
+            out << "@r1\nACGT\n+\n";
+            out.write(qual.data(), (std::streamsize)qual.size());
+            out << "\n";
+        }
+        loadFastQData(name);
+        FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
+        EXPECT_EQ(actuator.preAnalysis(), -1);
+        std::remove(name.c_str());
+    };
+
+    expectReject("III");                                /* SEQ/QUAL length mismatch */
+    expectReject("II" + std::string(1, '\x01') + "I"); /* QUAL below '!' */
+    expectReject("II" + std::string(1, (char)0x80) + "I"); /* QUAL above '~' */
+}
+
+/* ID positions are tracked in 32 bits: long read names must not wrap at 256 bytes. */
+TEST_F(FastqPreAnalysisTest, testPreAnalysisLongIdPositions) {
+    const std::string name = "preanalysis_longid.fq";
+    {
+        std::ofstream out(name, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        const std::string id = "@" + std::string(250, 'A') + "_" + std::string(10, 'B') + "/1";
+        out << id << "\nACGT\n+\nIIII\n";
+    }
+    loadFastQData(name);
+    FastqCodecActuator actuator(pInBlock, pOutBlock, nullptr);
+    ASSERT_EQ(actuator.preAnalysis(), 0);
+    ASSERT_GE(actuator.idPositions.size(), 3u);
+    EXPECT_EQ(actuator.idPositions[0], 251u);  /* '_' */
+    EXPECT_EQ(actuator.idPositions[1], 262u);  /* '/' */
+    EXPECT_EQ(actuator.idPositions[2], 264u);  /* '\n' */
+    std::remove(name.c_str());
+}

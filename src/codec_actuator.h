@@ -37,6 +37,12 @@ public:
     /* Aggregation point for this block's out-of-bounds errors; see Actuator::ioError(). */
     const coder_err_sink& ioError() const { return ioErrSink; }
 
+    /* Clear the sticky I/O error after the engine replaced this block by a fallback codec. */
+    void clearIoError() {
+        ioErrSink.err = coder_io::IO_OK;
+        ioErrSink.what = "";
+    }
+
     /* Supply metadata already decoded by the engine (e.g. actuator selection). */
     void setMeta(const Json::Value& decoded) { meta = decoded; }
     void setMeta(Json::Value&& decoded) { meta = std::move(decoded); }

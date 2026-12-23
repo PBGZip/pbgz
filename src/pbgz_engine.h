@@ -93,6 +93,10 @@ protected:
     /* Synchronization point before workers start pulling blocks; no-op by default. */
     virtual void workStartBarrier() {}
 
+    /* Release any worker waiting in workStartBarrier() when the reader task fails
+       before it can publish the state those workers wait on. */
+    virtual void abortWorkStart() {}
+
     /* Disposition of a block after it is read and before it enters inputDataPool. */
     enum class BlockIntake {
         DISPATCH,   /* Normal data block; enqueue it for the worker threads */

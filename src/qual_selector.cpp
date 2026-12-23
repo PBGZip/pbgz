@@ -654,6 +654,16 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
         return sel;
     }
 
+    /* Quality bytes outside printable Phred+33 cannot go through coder_qual/fcv2.
+       The block's pre-analysis will reject it and the engine stores it as binary;
+       skip the trial here so codec selection itself cannot touch the bad bytes. */
+    for (size_t b = 0; b < freqByByte.size() && b < 256; ++b) {
+        if (freqByByte[b] > 0 && (b < (size_t)'!' || b > (size_t)'~')) {
+            sel.status = FieldStatus::SKIPPED;
+            return sel;
+        }
+    }
+
     /* The sample's mean record length prunes the fcv2 candidate set. */
     const uint64_t meanLen = (uint64_t)sampleLen / (uint64_t)records.size();
 

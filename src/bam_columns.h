@@ -28,6 +28,8 @@ struct BamColumns {
     /* Byte offset where the [u32 size][record] stream starts; non-zero only when a
        SAM header is prepended to the first data block (!splitHeader). */
     uint32_t recordStreamOffset = 0;
+    /* BAM header n_ref (-1 = unknown, for standalone parser callers). Preserved by clear(). */
+    int32_t refCount = -1;
 
     /* Fixed-width columns, one entry per record. */
     std::vector<uint16_t> flag;
@@ -102,8 +104,8 @@ inline int32_t rI32(const uint8_t*& p) {
 
 /* Parse one BAM alignment record (data..data+size) into cols. Bases are expanded to
    characters; quality is raw phred with 0xFF rendered as '*'. Validates every length
-   before touching the buffer or mutating cols, so a truncated record is rejected
-   without leaving partial columns behind. */
+   and field value before mutating cols, so a malformed record is rejected without
+   leaving partial columns behind. */
 inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
 {
     if (data == nullptr || size < 32) {
@@ -124,7 +126,19 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     const int32_t nextPos = rI32(p);
     const int32_t tlen = rI32(p);
 
-    if (lReadName == 0 || lSeq < 0) {
+    /* l_read_name includes the trailing NUL; a valid SAM QNAME is 1..254 chars. */
+    if (lReadName < 2 || lSeq < 0) {
+        return -1;
+    }
+    if (cols.refCount >= 0) {
+        if (refID < -1 || refID >= cols.refCount) {
+            return -1;
+        }
+        if (nextRefID < -1 || nextRefID >= cols.refCount) {
+            return -1;
+        }
+    }
+    if (pos < -1 || nextPos < -1) {
         return -1;
     }
     const size_t remaining0 = (size_t)(end - p);
@@ -133,6 +147,22 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     }
     const uint8_t* qnameData = p;
     p += lReadName;
+    if (qnameData[lReadName - 1] != 0) {
+        return -1;
+    }
+    /* Printable ASCII including space (some real read names carry a space-separated
+       comment); control characters and high-bit bytes are rejected. Fold the range
+       check into a byte reduction so the compiler can vectorize it. */
+    uint8_t qnameOutOfRange = 0;
+    for (size_t i = 0; i + 1 < (size_t)lReadName; ++i) {
+        const uint8_t v = (uint8_t)(qnameData[i] - (uint8_t)' ');
+        if (v > qnameOutOfRange) {
+            qnameOutOfRange = v;
+        }
+    }
+    if (qnameOutOfRange > (uint8_t)('~' - ' ')) {
+        return -1;
+    }
 
     const size_t remaining1 = (size_t)(end - p);
     if ((size_t)nCigarOp > remaining1 / 4) {
@@ -140,6 +170,33 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     }
     const uint8_t* cigarData = p;
     p += (size_t)nCigarOp * 4;
+    /* Validate CIGAR and materialize the column in a single pass; roll back the
+       appended ops if a later record field turns out to be malformed. */
+    const size_t cigarBase = cols.cigar.size();
+    if (nCigarOp > 0) {
+        cols.cigar.resize(cigarBase + nCigarOp);
+    }
+    uint32_t* cigarDst = (nCigarOp > 0) ? cols.cigar.data() + cigarBase : nullptr;
+    uint64_t queryConsumed = 0;
+    for (uint16_t i = 0; i < nCigarOp; ++i) {
+        uint32_t v;
+        memcpy(&v, cigarData + (size_t)i * 4, 4);   /* BAM is little-endian */
+        const uint32_t opCode = v & 0xfu;
+        const uint32_t opLen = v >> 4;
+        if (__builtin_expect(opCode > 8u || opLen == 0u, 0)) {
+            cols.cigar.resize(cigarBase);
+            return -1;
+        }
+        if (opCode == 0u || opCode == 1u || opCode == 4u ||
+            opCode == 7u || opCode == 8u) {
+            queryConsumed += opLen;
+        }
+        cigarDst[i] = v;
+    }
+    if (nCigarOp > 0 && lSeq > 0 && queryConsumed != (uint64_t)lSeq) {
+        cols.cigar.resize(cigarBase);
+        return -1;
+    }
 
     const uint32_t seqLen = (uint32_t)lSeq;
     const size_t packedLen = ((size_t)seqLen + 1) / 2;
@@ -155,6 +212,40 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     const uint8_t* tagsData = p;
     const size_t tagsLen = (size_t)(end - p);
 
+    /* QUAL: all 0xFF is the missing-quality marker; otherwise every raw phred byte
+       must fit 0..93 so the rendered ASCII stays in '!'..'~'. Validate with a
+       vectorizable max reduction, then materialize the column below. */
+    const size_t qualBase = cols.qual.size();
+    bool qualMissing = false;
+    if (qualLen > 0) {
+        if (qualData[0] == 0xFF) {
+            /* Missing quality must be all 0xFF; any concrete/mixed byte is invalid. */
+            bool allMissing = true;
+            for (size_t i = 0; i < qualLen; ++i) {
+                if (qualData[i] != 0xFF) {
+                    allMissing = false;
+                    break;
+                }
+            }
+            if (!allMissing) {
+                cols.cigar.resize(cigarBase);
+                return -1;
+            }
+            qualMissing = true;
+        } else {
+            uint8_t maxQual = 0;
+            for (size_t i = 0; i < qualLen; ++i) {
+                if (qualData[i] > maxQual) {
+                    maxQual = qualData[i];
+                }
+            }
+            if (maxQual > 93u) {
+                cols.cigar.resize(cigarBase);
+                return -1;
+            }
+        }
+    }
+
     cols.flag.push_back(flag);
     cols.refId.push_back(refID);
     cols.pos.push_back(pos);
@@ -168,11 +259,6 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
 
     cols.qnameLen.push_back(nameLen);
     cols.cigarLen.push_back((uint32_t)nCigarOp);
-    for (uint16_t i = 0; i < nCigarOp; ++i) {
-        const uint8_t* op = cigarData + (size_t)i * 4;   /* BAM is little-endian */
-        cols.cigar.push_back((uint32_t)op[0] | ((uint32_t)op[1] << 8) |
-                             ((uint32_t)op[2] << 16) | ((uint32_t)op[3] << 24));
-    }
 
     const size_t seqBase = cols.seq.size();
     cols.seq.resize(seqBase + (size_t)seqLen);
@@ -191,18 +277,17 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     cols.seqLen.push_back(seqLen);
     cols.lSeq.push_back(lSeq);
 
-    bool qualMissing = qualLen > 0;
-    for (size_t i = 0; i < qualLen; ++i) {
-        if (qualData[i] != 0xFF) {
-            qualMissing = false;
-            break;
-        }
-    }
     cols.qualMissing.push_back(qualMissing ? 1 : 0);
-    const size_t qualBase = cols.qual.size();
-    cols.qual.resize(qualBase + qualLen);
-    for (size_t i = 0; i < qualLen; ++i) {
-        cols.qual[qualBase + i] = qualMissing ? (uint8_t)'*' : (uint8_t)(qualData[i] + 33);
+    if (qualLen > 0) {
+        cols.qual.resize(qualBase + qualLen);
+        uint8_t* dst = cols.qual.data() + qualBase;
+        if (qualMissing) {
+            memset(dst, '*', qualLen);
+        } else {
+            for (size_t i = 0; i < qualLen; ++i) {
+                dst[i] = (uint8_t)(qualData[i] + 33);
+            }
+        }
     }
 
     cols.tags.insert(cols.tags.end(), tagsData, tagsData + tagsLen);
@@ -215,19 +300,25 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
 inline int32_t parseRecordStream(const uint8_t* buf, size_t len, BamColumns& cols)
 {
     cols.clear();
+    if (buf == nullptr && len != 0) {
+        return -1;
+    }
     size_t off = 0;
     while (off + 4 <= len) {
         int32_t blockSize;
         memcpy(&blockSize, buf + off, 4);
         if (blockSize <= 0 || off + 4 + (size_t)blockSize > len) {
+            cols.clear();
             return -1;
         }
         if (parseRecord(buf + off + 4, blockSize, cols) != 0) {
+            cols.clear();
             return -1;
         }
         off += 4 + (size_t)blockSize;
     }
     if (off != len) {
+        cols.clear();
         return -1;
     }
     cols.nRecords = (uint32_t)cols.lSeq.size();

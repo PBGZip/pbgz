@@ -375,3 +375,61 @@ TEST(BamBlockReaderTest, CorruptBgzfHeaderFailsRead) {
     expectCorruptReadFails(path.c_str());
     std::remove(path.c_str());
 }
+
+/* A malformed record size is corruption, not a clean EOF; the reader must reject it. */
+TEST(BamBlockReaderTest, InvalidRecordSizeFailsRead)
+{
+    const std::string raw = buildBam(2, kBamHeader);
+    const size_t dataOff = 4 + 4 + kBamHeader.size() + 4 + 4 + 5 + 4;
+    for (int32_t badSize : {0, -5}) {
+        std::string bam = raw;
+        memcpy(&bam[dataOff], &badSize, 4);
+        writeFile("ut_bam_bad_size.bam", bam);
+
+        IOReader* io = new FileReader("ut_bam_bad_size.bam");
+        ASSERT_EQ(io->openIO(), 0);
+        BamBlockReader* reader = new BamBlockReader(io, nullptr, 0, 3);
+        RoughIOBlock block(kBlockSize);
+        ASSERT_GT(reader->readBlock(&block, TYPE_UNKNOW), 0);   /* header block */
+        block.reset();
+        EXPECT_LT(reader->readBlock(&block, TYPE_UNKNOW), 0);
+        delete reader;
+        delete io;
+        std::remove("ut_bam_bad_size.bam");
+    }
+
+    /* Trailing bytes that are not a complete record size are corruption too. */
+    for (const std::string& tail : {std::string(1, 'X'), std::string(2, 'X'), std::string(4, 'X')}) {
+        writeFile("ut_bam_bad_tail.bam", raw + tail);
+        IOReader* io = new FileReader("ut_bam_bad_tail.bam");
+        ASSERT_EQ(io->openIO(), 0);
+        BamBlockReader* reader = new BamBlockReader(io, nullptr, 0, 3);
+        RoughIOBlock block(kBlockSize);
+        ASSERT_GT(reader->readBlock(&block, TYPE_UNKNOW), 0);
+        block.reset();
+        EXPECT_LT(reader->readBlock(&block, TYPE_UNKNOW), 0);
+        delete reader;
+        delete io;
+        std::remove("ut_bam_bad_tail.bam");
+    }
+}
+
+/* Negative reference lengths in the BAM header are rejected. */
+TEST(BamBlockReaderTest, NegativeRefLengthFailsHeader)
+{
+    std::string bam = buildBam(1, kBamHeader);
+    /* refLen is the last 4 bytes of the header (n_ref=1 + one ref entry). */
+    const size_t refLenOff = 4 + 4 + kBamHeader.size() + 4 + 4 + 5;
+    const int32_t badLen = -5;
+    memcpy(&bam[refLenOff], &badLen, 4);
+    writeFile("ut_bam_bad_reflen.bam", bam);
+
+    IOReader* io = new FileReader("ut_bam_bad_reflen.bam");
+    ASSERT_EQ(io->openIO(), 0);
+    BamBlockReader* reader = new BamBlockReader(io, nullptr, 0, 3);
+    RoughIOBlock block(kBlockSize);
+    EXPECT_LT(reader->readBlock(&block, TYPE_UNKNOW), 0);
+    delete reader;
+    delete io;
+    std::remove("ut_bam_bad_reflen.bam");
+}

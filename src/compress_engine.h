@@ -84,6 +84,9 @@ protected:
     /* Coder thread startup latch: waits until the prior is published or decided absent. */
     virtual void workStartBarrier() override;
 
+    /* Reader failed before pretraining could publish; release the startup latch. */
+    virtual void abortWorkStart() override;
+
     /* Train on the accumulated QUAL, publish the prior, and notify waiting coder threads. */
     void finalizePretrain();
     virtual BlockReader* createBlockReader() override;
