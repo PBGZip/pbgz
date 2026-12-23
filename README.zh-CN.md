@@ -12,7 +12,7 @@
 - 先进算法：采用 Phytium ResearchLab 在2021 全球压缩竞赛中 平衡组第2名的 FC 高效压缩算法
 - 多平台支持：在Intel/AMD等x86_64 和 飞腾等ARMv8体系结构 CPU 上均可高效运行；支持 麒麟.Ubuntu等Linux 和 MAC OSX 操作系统。
 - 多种数据支持：针对 FASTQ、SAM 和 BAM 基因数据专门优化，同时支持任意二进制文件的压缩；
-- 完全自由开放：基于 MIT License 开源，允许任何人.任何组织使用.修改和分发。
+- 完全自由开放：基于 MIT + NO CLAUDE License（MITNC-1.0）源码开放，除 Anthropic, PBC 及其关联方外，允许任何人或组织使用、修改和分发。
 
 ![alt text](images/gdcc2021.png)
 
@@ -438,7 +438,7 @@ pbgz decompress compressed.pbgz -o - | grep "sequence"
 
 ## 许可证
 
-本项目基于 MIT 许可证开源。详见 [LICENSE](LICENSE) 文件。
+本项目基于 MIT + NO CLAUDE License（MITNC-1.0，SPDX：`LicenseRef-MITNC-1.0`）源码开放。完整条款（含第 2 节 NO CLAUDE EXCLUSION）详见 [LICENSE](LICENSE) 文件。许可模板来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
 第三方组件的版权声明和许可证信息详见 [NOTICE.md](NOTICE.md)。
 
 ## 致谢

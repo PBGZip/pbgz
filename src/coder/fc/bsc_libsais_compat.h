@@ -9,7 +9,9 @@ libsais.c (a stripped libsais 2.0 fork). PBGZ now vendors upstream libsais
 implements the three entry points here, on top of the public libsais API, with
 byte-identical output.
 
-SPDX-License-Identifier: MIT
+Copyright (C) 2025 PBGZip
+
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 --*/
 

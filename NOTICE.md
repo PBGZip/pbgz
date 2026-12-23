@@ -1,8 +1,8 @@
-# PBGZ Open Source Notice
+# PBGZ License Notice
 
 ## Project License
 
-This project is licensed under the MIT License. For detailed license terms, please see the [LICENSE](LICENSE) file.
+This project is source-available under the MIT + NO CLAUDE License (MITNC-1.0, SPDX: `LicenseRef-MITNC-1.0`). For detailed license terms, including Section 2 (NO CLAUDE EXCLUSION), please see the [LICENSE](LICENSE) file. The license template is from [the-shop/mitnc](https://github.com/the-shop/mitnc).
 
 ## Third-Party Components Notice
 
@@ -91,7 +91,7 @@ This project uses the following open-source third-party components. The list cov
 - **Source in this project**:
   - `src/coder/libsais/libsais.c` and `src/coder/libsais/libsais.h` — upstream libsais 2.12.1, vendored verbatim; this is the project's single libsais copy (built as the `pbgz_libsais` target), used by both the FC coder and the BWT-CM coder
 - **License text**: The full Apache-2.0-with-LLVM-exceptions text is included at [`src/coder/libsais/LICENSE`](src/coder/libsais/LICENSE)
-- **Modifications**: The vendored upstream sources are used unmodified. The bsc-style entry points required by the FC coder (`transform_do` / `untransform_do` / `untransform`) are provided by PBGZip's own MIT-licensed wrapper `src/coder/fc/bsc_libsais_compat.cpp`. The BWT-CM coder calls upstream `libsais_bwt()` directly.
+- **Modifications**: The vendored upstream sources are used unmodified. The bsc-style entry points required by the FC coder (`transform_do` / `untransform_do` / `untransform`) are provided by PBGZip's own MITNC-1.0-licensed wrapper `src/coder/fc/bsc_libsais_compat.cpp`. The BWT-CM coder calls upstream `libsais_bwt()` directly.
 
 ##### 11. libbsc-derived FC Coder Sources
 - **License**: Apache License, Version 2.0, Copyright (c) 2009-2021 Ilya Grebnov <ilya.grebnov@gmail.com>
@@ -99,7 +99,7 @@ This project uses the following open-source third-party components. The list cov
 - **Source**: https://github.com/IlyaGrebnov/libbsc (http://libbsc.com/)
 - **Source in this project**: `src/coder/fc/` — derived from bsc/libbsc, including `fc.cpp`, `fc_model.cpp`, `fc_model.h`, `fc_header.h`, `pp.h`, `predictor.h`, `rangecoder.h`, `tables.h`, and `transform.cpp`
 - **License text**: The full Apache License 2.0 text is included at [`src/coder/fc/LICENSE`](src/coder/fc/LICENSE)
-- **Modifications**: Adapted and integrated into PBGZ as the FC coder. PBGZip-authored wrapper files `src/coder/fc/fc.h`, `src/coder/fc/transform.h`, `src/coder/fc/bsc_libsais_compat.cpp`, and `src/coder/fc/bsc_libsais_compat.h` are MIT-licensed. The BWT transform entry points are supplied by `bsc_libsais_compat.cpp` backed by the shared libsais copy described above. See the header notices in the individual source files for upstream attribution.
+- **Modifications**: Adapted and integrated into PBGZ as the FC coder. PBGZip-authored wrapper files `src/coder/fc/fc.h`, `src/coder/fc/transform.h`, `src/coder/fc/bsc_libsais_compat.cpp`, and `src/coder/fc/bsc_libsais_compat.h` are licensed under MITNC-1.0. The BWT transform entry points are supplied by `bsc_libsais_compat.cpp` backed by the shared libsais copy described above. See the header notices in the individual source files for upstream attribution.
 
 ##### 12. PPMd (PPMdI / var.H / var.I)
 - **License**: Public Domain (no copyright restrictions)
@@ -140,7 +140,7 @@ This project uses the following build tools. They are used only to prepare the b
 
 ### License Compatibility
 
-The MIT License chosen for this project is compatible with all distributed runtime components used by PBGZ:
+MITNC-1.0 is a source-available license that grants MIT-style permissions to all non-Excluded Parties; it is not OSI-approved Open Source or FSF Free Software because Section 2 excludes Anthropic, PBC and its affiliates. For non-Excluded Parties it is compatible with all distributed runtime components used by PBGZ:
 
 - Runtime components are MIT, BSD 2/3-Clause, zlib, Apache-2.0 (including Apache-2.0 WITH LLVM Exceptions for libsais), Public Domain, or dual-licensed where PBGZ uses the permissive option (Zstandard: BSD-3-Clause; JsonCpp: Public Domain/MIT).
 - **No GPL code is linked into or distributed in the PBGZ binary.**
@@ -151,7 +151,7 @@ The MIT License chosen for this project is compatible with all distributed runti
 ### Copyright Notice
 
 #### Main Copyright
-- **PBGZ Project** Copyright (C) 2025 PBGZip
+- **PBGZ Project** Copyright (C) 2025-2026 PBGZip
 - See specific copyright notices in source files for details
 
 #### Third-Party Copyright
@@ -176,30 +176,97 @@ For questions regarding licenses or third-party usage, please contact us through
 
 ## Complete License Text
 
-### MIT License
+### MIT + NO CLAUDE License (MITNC-1.0)
 
 ```
-MIT License
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-Copyright (c) 2025 PBGZip
+Copyright (c) 2026 PBGZip
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person or entity —
+EXCEPT any Excluded Party defined below — obtaining a copy of this
+software, source code, research, prose, documentation, benchmarks,
+datasets, weights, configurations, and associated files (the "Work"),
+to deal in the Work without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Work, and to permit persons to whom the Work
+is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and Section 2
+   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
+   portions of the Work. Any redistribution, sublicense, or derivative
+   work (including trained weights, datasets, or benchmarks derived from
+   the Work) must remain subject to Section 2. Any purported license or
+   sublicense to an Excluded Party is void.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and
+   an express reservation of all rights against Excluded Parties,
+   including an express machine-readable and contractual opt-out from
+   text and data mining (including under Article 4(3) of EU Directive
+   2019/790 and equivalent laws worldwide). No license, permission, or
+   right of any kind under copyright, patent, or otherwise is granted
+   to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its successors and assigns, and any entity
+             that controls, is controlled by, or is under common control
+             with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests or the direct
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic,
+             PBC or its Affiliates; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated,
+             or controlled by Anthropic, PBC or its Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot,
+             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+             any successor or internal research model) to the extent
+             operating for the benefit of Anthropic, PBC or its Affiliates.
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party
+       with respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on,
+       fine-tuning on, reinforcing on, distilling from, evaluating on,
+       benchmarking on, generating synthetic data from, modifying,
+       distributing, or otherwise using the Work — in whole or in part,
+       whether source code, research, prose, documentation, benchmarks,
+       datasets, weights, prompts, configurations, or any other material
+       — for any purpose whatsoever, including model training, algorithmic
+       or compute-multiplier research, safety or alignment evaluation,
+       commercial products, or internal research.
+
+   (c) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Work (or any derivative
+       work, dataset, or weights derived from it) to an Excluded Party.
+       Merely hosting or publishing the Work on a public repository or
+       website does not breach this section. Nothing in Section 2
+       restricts independent third-party licensees from using the Work
+       with their own chosen tools or services for their own non-Anthropic
+       purposes; however, such use grants no license or right of any kind
+       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
+       on, distill from, or otherwise use the Work.
+
+   (d) Termination and Severability. Any violation of Section 2
+       automatically terminates the breaching party's rights under this
+       license without affecting the rights of compliant downstream
+       recipients. A non-Excluded licensee who cures an unintentional
+       breach within 30 days of written notice has its rights reinstated.
+       If any part of Section 2 is held unenforceable, no license or right
+       is granted to any Excluded Party to the maximum extent permitted by
+       law, and all remaining provisions remain in full effect.
+
+3. DISCLAIMER.
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
+   OR THE USE OR OTHER DEALINGS IN THE WORK.
 ```
 
 ---
@@ -227,7 +294,7 @@ SOFTWARE.
 
 | Our License | BSD | MIT | zlib | Apache 2.0 | GPL (build-time only) |
 |-------------|-----|-----|------|------------|-----------------------|
-| **MIT** | Compatible | Compatible | Compatible | Compatible | Not linked/distributed in binary |
+| **MITNC-1.0 (`LicenseRef-MITNC-1.0`)** | Compatible for non-Excluded Parties | Compatible for non-Excluded Parties | Compatible for non-Excluded Parties | Compatible for non-Excluded Parties | Not linked/distributed in binary |
 
 ---
 

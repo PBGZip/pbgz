@@ -8,6 +8,12 @@
  * meta ("lines"/"reps"), so decoder and encoder agree without extra framing.
  *
  * Copyright (C) 2025 PBGZip
+ *
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ *
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full license
+ * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 #ifndef _CODER_QNAME_DEDUP_H_
 #define _CODER_QNAME_DEDUP_H_

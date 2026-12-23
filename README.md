@@ -12,7 +12,7 @@
 - **Advanced algorithm**: Uses the FC high-efficiency compression algorithm from Phytium ResearchLab, which ranked 2nd in the balanced category of the 2021 Global Compression Championship
 - **Multi-platform support**: Efficiently runs on Intel/AMD x86_64 and Phytium ARMv8 architecture CPUs; supports Linux (Kylin, Ubuntu, etc.) and macOS operating systems
 - **Multiple data support**: Specifically optimized for FASTQ, SAM and BAM genomic data, and also supports compression of arbitrary binary files
-- **Completely free and open**: Open source under MIT License, allowing anyone and any organization to use, modify, and distribute
+- **Completely free and open**: Source-available under the MIT + NO CLAUDE License (MITNC-1.0), granting MIT-style permissions to everyone except Anthropic, PBC and its affiliates
 
 ![alt text](images/gdcc2021.png)
 
@@ -440,7 +440,7 @@ Contributions are welcome. Please see [CONTRIBUTING.md](CONTRIBUTING.md) for det
 
 ## License
 
-This project is open source under the MIT License. See [LICENSE](LICENSE) file for details.
+This project is source-available under the MIT + NO CLAUDE License (MITNC-1.0, SPDX: `LicenseRef-MITNC-1.0`). See the [LICENSE](LICENSE) file for full terms, including Section 2 (NO CLAUDE EXCLUSION). The license template is from [the-shop/mitnc](https://github.com/the-shop/mitnc).
 Third-party component attribution and license information are listed in [NOTICE.md](NOTICE.md).
 
 ## Acknowledgments

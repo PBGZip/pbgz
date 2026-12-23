@@ -2,7 +2,9 @@
 
 bsc_libsais_compat.cpp - see bsc_libsais_compat.h.
 
-SPDX-License-Identifier: MIT
+Copyright (C) 2025 PBGZip
+
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 --*/
 
