@@ -37,7 +37,7 @@
   - `compress` – compress a file into a PBGZ archive
   - `decompress` – restore the original file (including decompression to gzip or BAM)
   - `index` – create a `.pbgzi` alignment index for a SAM/BAM PBGZ archive
-  - `sort` – sort a SAM file
+  - `sort` – sort a SAM/BAM file
   - `makeref` – build a reusable `.ni` reference index from a FASTA file
 
 > **Index restrictions:** The `-i (index)` option of `compress` and the `-p (position)` option of `decompress` are only valid for SAM/BAM files/archives. The `index` command is only valid for SAM/BAM PBGZ archives. Using them with FASTQ or other non-SAM/BAM data returns a non-zero exit code and an error message without creating an output file.
@@ -147,7 +147,7 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ### Basic Usage
 
-PBGZ uses a subcommand design with five main operations: compression, decompression, index creation, SAM sorting, and reference index creation.
+PBGZ uses a subcommand design with five main operations: compression, decompression, index creation, SAM/BAM sorting, and reference index creation.
 
 ```bash
 # View help
@@ -253,7 +253,7 @@ pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sa
 
 `-r` always specifies the reference in use. The `.ni` file only avoids parsing the FASTA again. If the index does not match the reference name or fails its checksum, PBGZ warns and falls back to reading the FASTA. `makeref` uses a two-pass streaming implementation so large references do not need to be held entirely in memory.
 
-#### Sort SAM Files
+#### Sort SAM/BAM Files
 
 ```bash
 # Sort a SAM file
@@ -261,6 +261,13 @@ pbgz sort input.sam -o sorted.sam
 
 # Write to an output directory (produces input.sort.sam)
 pbgz sort input.sam -O /output
+
+# Sort a BAM file (BAM input keeps BAM output by default)
+pbgz sort input.bam -o sorted.bam
+pbgz sort input.bam -O /output        # produces input.sort.bam
+
+# Sort a SAM file and write BAM output
+pbgz sort input.sam -b -o sorted.bam
 ```
 
 ### Command Line Parameters
@@ -306,7 +313,8 @@ pbgz sort input.sam -O /output
 #### Sort Parameters (sort)
 - `-o, --outfile`: Specify output filename
 - `-O, --outdir`: Specify output directory
-- `-z, --gz`: Write gzip-compressed output
+- `-z, --gz`: Write gzip-compressed text output
+- `-b, --bam`: Write BAM output (default for BAM input)
 - `-f, --force`: Force overwrite output file
 - `-t, --threads`: Specify thread count
 - `-v, --verbose`, `-g, --loglevel`, `-G, --logfile`: Output and logging options

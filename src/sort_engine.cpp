@@ -16,6 +16,7 @@
 #include "sam_sort_actuator.h"
 #include "utils/path_util.h"
 #include "sam_sort.h"
+#include "block_wrapper.h"
 #include "config_manager.h"
 
 int32_t SamCombineOutputFileWriter::writerSam(int64_t samSortPos, std::string& samFileLine) {
@@ -36,6 +37,7 @@ int32_t SamCombineOutputBlockWriter::writerSam(int64_t, std::string& samFileLine
         outBlock = freePool->get();
         outBlock->reset();
         outBlock->setBlockId(writeBlockId++);
+        outBlock->setBlockType(SAM);
     }
     memcpy(outBlock->getCurrent(), samFileLine.c_str(), samFileLine.length());
     outBlock->setDataLen(outBlock->getDataLen() + samFileLine.length());
@@ -53,6 +55,7 @@ int32_t SamCombineOutputBlockWriter::initial(uint32_t beginBlockId) {
     outBlock = freePool->get();
     outBlock->reset();
     outBlock->setBlockId(writeBlockId++);
+    outBlock->setBlockType(SAM);
     return 0;
 }
 
@@ -70,6 +73,7 @@ void SamCombineOutputBlockWriter::flush() {
         outBlock = freePool->get();
         outBlock->reset();
         outBlock->setBlockId(writeBlockId++);
+        outBlock->setBlockType(SAM);
     }
     return;
 }
@@ -109,7 +113,9 @@ void SortEngine::printTailInfo(Timer& costTimer) {
 
 BlockReader* SortEngine::createBlockReader() {
     /* Each block must carry its @SQ, so the header is not a standalone block. */
-    BlockReader* blockReader = BlockFactory::createBlockReader(ioReader, parameter.compressLevel, false);
+    BlockReader* blockReader = BlockFactory::createBlockReader(
+        ioReader, parameter.compressLevel, false, false, false,
+        bamInflateThreadNum(parameter.threadNum));
     if (blockReader == nullptr) {
         LOG_ERROR("Create block reader failed.");
         return nullptr;
@@ -118,6 +124,15 @@ BlockReader* SortEngine::createBlockReader() {
 }
 
 BlockWriter* SortEngine::createBlockWriter() {
+    if (parameter.isDecToBam) {
+        BlockWriter* blockWriter = MemoryUtil::safeNewClass<BamWriter>(
+            ioWriter, bamDeflateThreadNum(parameter.threadNum));
+        if (blockWriter == nullptr) {
+            LOG_ERROR("Failed to create bam writer.");
+            return nullptr;
+        }
+        return blockWriter;
+    }
     BlockWriter* blockWriter = BlockFactory::createBlockWriter(ioWriter);
     if (blockWriter == nullptr) {
         LOG_ERROR("Create block writer failed.");
@@ -131,6 +146,10 @@ void SortEngine::releaseBlockReader(BlockReader* &blockReader) {
 }
 
 void SortEngine::releaseBlockWriter(BlockWriter* &blockWriter) {
+    BamWriter* bamWriter = dynamic_cast<BamWriter*>(blockWriter);
+    if (bamWriter != nullptr && 0 != bamWriter->finish()) {
+        LOG_ERROR("Bam writer finish failed.");
+    }
     MemoryUtil::safeDeleteClass(blockWriter);
 }
 
