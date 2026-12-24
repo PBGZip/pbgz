@@ -12,7 +12,7 @@
 bool seqTrialCoder(CoderType type, const uint8_t* buf, uint32_t len, uint8_t level, bool noPack,
                    uint32_t& outSize, uint64_t& outUs);
 
-/* Data-characteristic verdict: fc when it saves at least 3% and is not much slower (or
-   saves 10%+); arith_ctx only when it is smaller than order-1 *and* faster than it;
-   otherwise the speed tier order-1. */
+/* Data-characteristic verdict: three tiers.  Small/medium files use 3% FC / 5%
+   arith_ctx gains; on large (>= 8 GiB effective) files the FC gate is 6% and the
+   arith_ctx intermediate tier takes a 4% gain, otherwise order-1 is kept. */
 CoderType seqDecideCoder(int64_t fcSize, int64_t ctxSize, int64_t akSize, uint64_t fileBytes);

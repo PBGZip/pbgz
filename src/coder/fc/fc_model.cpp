@@ -39,6 +39,7 @@ See also the bsc and libbsc web site:
 #include <mutex>
 
 fcModel1 gfcModel1;
+fcModelDna gfcModelDna;
 fcModel2 gfcModel2;
 
 static const int16_t tid_state_model0[256] =
@@ -120,6 +121,32 @@ int fcinit_model()
         gfcModel1.run_t.state_model[s] = (short)run_state_model0[s];
     }
 
+    for (int mixer = 0; mixer < 4; ++mixer)
+    {
+        gfcModelDna.tid_mixer[mixer].Init();
+        gfcModelDna.tid_mixerout_of_range[mixer].Init();
+        gfcModelDna.run_mixer[mixer].Init();
+    }
+    for (int bit = 0; bit < 8; ++bit)
+    {
+        gfcModelDna.tid_mixerbits_value[bit].Init();
+        for (int context = 0; context < 8; ++context)
+            gfcModelDna.tid_mixerbit_width[context][bit].Init();
+    }
+    for (int bit = 0; bit < 32; ++bit)
+    {
+        gfcModelDna.run_mixerbits_value[bit].Init();
+        for (int context = 0; context < 32; ++context)
+            gfcModelDna.run_mixerbit_width[context][bit].Init();
+    }
+    fcmemset(&gfcModelDna.tid_t, sizeof(gfcModelDna.tid_t), 2048);
+    fcmemset(&gfcModelDna.run_t, sizeof(gfcModelDna.run_t), 2048);
+    for (int s = 0; s < CHAR_SIZE; ++s)
+    {
+        gfcModelDna.tid_t.state_model[s] = (short)tid_state_model0[s];
+        gfcModelDna.run_t.state_model[s] = (short)run_state_model0[s];
+    }
+
     fcmemset(&gfcModel2.tid_t, sizeof(gfcModel2.tid_t), 4096);
     fcmemset(&gfcModel2.run_t, sizeof(gfcModel2.run_t), 1024);
 
@@ -130,6 +157,12 @@ void fcinit_model(fcModel1 * model)
 {
     std::shared_lock<std::shared_mutex> lock(model_mutex);
     memcpy(model, &gfcModel1, sizeof(fcModel1));
+}
+
+void fcinit_model(fcModelDna * model)
+{
+    std::shared_lock<std::shared_mutex> lock(model_mutex);
+    memcpy(model, &gfcModelDna, sizeof(fcModelDna));
 }
 
 void fcinit_model(fcModel2 * model)

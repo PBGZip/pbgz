@@ -3460,7 +3460,7 @@ bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool prefer
     /* Shared with the BAM path: a wide block may carry several disjoint dense windows,
        so the l8 100k-read blocks do not lose the consensus their l5 halves had. */
     SeqConsensusOptions opt;
-    opt.maxWindowBases = (engineCompressLevel() >= 8) ? (32LL << 20) : (2LL << 20);
+    opt.maxWindowBases = (engineCompressLevel() >= 8) ? (256LL << 20) : (32LL << 20);
     opt.denseWindowBases = 16LL << 10;
     opt.maxWindows = 64;
     opt.minCoverageShift = 3;
@@ -3552,9 +3552,7 @@ bool SamCodecActuator::buildBlockConsensusAttempt(uint32_t fieldIdx, bool prefer
                 if (readPos + n > seqLength) {
                     n = seqLength - readPos;
                 }
-                for (uint32_t i = 0; i < n; ++i) {
-                    builder.addBase(refPos + (int64_t)i, seqStart[readPos + i]);
-                }
+                builder.addBases(refPos, seqStart + readPos, n);
                 readPos += n;
                 refPos += n;
             } else if (op.op == 'I' || op.op == 'S') {

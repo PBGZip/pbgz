@@ -241,6 +241,73 @@ public:
     pMixer run_mixerbits_value[32];
 };
 
+/* Four-symbol DNA profile: the same adaptive QLFC model state/run tables, but
+   the per-character arrays are indexed by a 0..3 alphabet instead of all 256 bytes. */
+struct fcModelDna
+{
+
+public:
+
+    struct tid_t
+    {
+        short static_model;
+        short state_model[CHAR_SIZE];
+        short char_model[4];
+
+        struct bit_width
+        {
+            short static_model[8];
+            short state_model[CHAR_SIZE][8];
+            short char_model[4][8];
+        } bit_width;
+
+        struct bits_value
+        {
+            short static_model[2];
+            short state_model[CHAR_SIZE][2];
+            short char_model[4][2];
+        } bits_value[8];
+
+        struct out_of_range
+        {
+            short static_model[2];
+            short state_model[CHAR_SIZE][2];
+            short char_model[4][2];
+        } out_of_range;
+
+    } tid_t;
+
+    struct run_t
+    {
+        short static_model;
+        short state_model[CHAR_SIZE];
+        short char_model[4];
+
+        struct bit_width
+        {
+            short static_model[32];
+            short state_model[CHAR_SIZE][32];
+            short char_model[4][32];
+        } bit_width;
+
+        struct bits_value
+        {
+            short static_model[32];
+            short state_model[CHAR_SIZE][32];
+            short char_model[4][32];
+        } bits_value[32];
+
+    } run_t;
+
+    pMixer tid_mixer[4];
+    pMixer tid_mixerbit_width[8][8];
+    pMixer tid_mixerbits_value[8];
+    pMixer tid_mixerout_of_range[4];
+    pMixer run_mixer[4];
+    pMixer run_mixerbit_width[32][32];
+    pMixer run_mixerbits_value[32];
+};
+
 struct fcModel2
 {
 
@@ -261,6 +328,7 @@ public:
 
 int  fcinit_model();
 void fcinit_model(fcModel1 * model);
+void fcinit_model(fcModelDna * model);
 void fcinit_model(fcModel2 * model);
 
 #endif

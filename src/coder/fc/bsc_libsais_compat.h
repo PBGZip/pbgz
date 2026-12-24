@@ -25,6 +25,7 @@ extern "C" {
 #endif
 
 int32_t transform_do(const uint8_t * T, uint8_t * U, int32_t * A, int32_t n, int32_t fs, int32_t r, int32_t * I);
+int32_t transform_primary(const uint8_t * T, uint8_t * U, int32_t * A, int32_t n);
 int32_t untransform_do(const uint8_t * T, uint8_t * U, int32_t * A, int32_t n, int32_t r, const int32_t * I);
 int32_t untransform(const uint8_t * T, uint8_t * U, int32_t * A, int32_t n, int32_t i);
 

@@ -397,9 +397,71 @@ unsigned char * fctransform (const unsigned char * RESTRICT input, unsigned char
 #endif
 
 
-int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned char * buffer, int inputSize, int outputSize, fcModel1 * model)
+/* Four-symbol variant of fctransform(): same MTF/rank formulation as the 256-byte
+   table version, but the move-to-front list has only four slots.  The caller has
+   already remapped the input alphabet to 0..3 in ascending byte order, so the BWT
+   suffix order is unchanged. */
+static inline ptrdiff_t fc_dna_transform_ (const unsigned char * RESTRICT input, ptrdiff_t i, unsigned char currentChar)
 {
-    unsigned char MTFTable[CHAR_SIZE];
+#if FC_CPU_TYPES >= FC_CPU_TYPES_SSE2 || FC_CPU_TYPES == FC_CPU_TYPES_A64
+    return transform_(input, i, currentChar);
+#else
+    do {} while ((--i >= 0) && (input[i] == currentChar));
+    return i;
+#endif
+}
+
+static unsigned char * fctransform_dna (const unsigned char * RESTRICT input, unsigned char * RESTRICT buffer, int n, unsigned char * RESTRICT MTFTable)
+{
+    signed char ALIGNED(64) tids[4];
+    signed char ALIGNED(64) flags[4];
+
+    for (int i = 0; i < 4; ++i) { tids[i] = (signed char)(i - 128); flags[i] = 0; }
+
+    ptrdiff_t i = (ptrdiff_t)n - 1, j = n; signed char nSymbols = 0;
+
+    for (; i >= 0; )
+    {
+        unsigned char currentChar1 = input[i]; i = fc_dna_transform_(input, i, currentChar1); if (i < 0) { i = 0; break; }
+        unsigned char currentChar2 = input[i]; i = fc_dna_transform_(input, i, currentChar2);
+
+        signed char tid1 = tids[currentChar1], tid2 = tids[currentChar2]; tid2 += tid1 > tid2;
+
+        buffer[--j] = tid1 + 128; if (flags[currentChar1] == 0) { flags[currentChar1] = 1; buffer[j] = nSymbols++; }
+        buffer[--j] = tid2 + 128; if (flags[currentChar2] == 0) { flags[currentChar2] = 1; buffer[j] = nSymbols++; }
+
+        for (int t = 0; t < 4; ++t)
+        {
+            tids[t] -= (tid1 > tids[t] ? (signed char)-1 : (signed char)0)
+                     + (tid2 > tids[t] ? (signed char)-1 : (signed char)0);
+        }
+
+        tids[currentChar1] = -127; tids[currentChar2] = -128;
+    }
+
+    if (i >= 0)
+    {
+        unsigned char currentChar = input[0]; signed char tid = tids[currentChar];
+
+        buffer[--j] = tid + 128; if (flags[currentChar] == 0) { flags[currentChar] = 1; buffer[j] = nSymbols++; }
+
+        for (int t = 0; t < 4; ++t) { tids[t] -= (tids[t] < tid ? -1 : 0); }
+        tids[currentChar] = -128;
+    }
+
+    buffer[n - 1] = 1;
+
+    for (int t = 0; t < 4; ++t) { MTFTable[tids[t] + 128] = (unsigned char)t; }
+    for (int t = 1; t < 4; ++t) { if (flags[MTFTable[t]] == 0) { MTFTable[t] = MTFTable[t - 1]; break; } }
+
+    return buffer + j;
+}
+
+template <bool DNA, typename Model>
+static int fc_encode_do_t (const unsigned char * input, unsigned char * output, unsigned char * buffer, int inputSize, int outputSize, Model * model)
+{
+    constexpr int kAlpha = DNA ? 4 : CHAR_SIZE;
+    unsigned char MTFTable[kAlpha];
 
     fcinit_model(model);
 
@@ -409,14 +471,21 @@ int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned 
     int maxRank      = 7;
     int avgRank      = 0;
 
-    unsigned char tidHistory[CHAR_SIZE], runHistory[CHAR_SIZE];
-    for (int i = 0; i < CHAR_SIZE; ++i)
+    unsigned char tidHistory[kAlpha], runHistory[kAlpha];
+    for (int i = 0; i < kAlpha; ++i)
     {
         tidHistory[i] = runHistory[i] = 0;
     }
 
-    // Global frequency sorting optimizes the symbol distribution of MTF output
-    unsigned char * tidArray = fctransform(input, buffer, inputSize, MTFTable);
+    unsigned char * tidArray;
+    if constexpr (DNA)
+    {
+        tidArray = fctransform_dna(input, buffer, inputSize, MTFTable);
+    }
+    else
+    {
+        tidArray = fctransform(input, buffer, inputSize, MTFTable);
+    }
 
 #ifdef FC_DEBUG
     fprintf(stderr, "\ninput after bwt: \n");
@@ -426,53 +495,68 @@ int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned 
 
     FcRangeCoder coder;
 
-    coder.InitEncoder(output, outputSize);
+    if constexpr (DNA)
+    {
+        for (int t = 0; t < 4; ++t) output[t] = MTFTable[t];
+        coder.InitEncoder(output + 4, outputSize - 4);
+    }
+    else
+    {
+        coder.InitEncoder(output, outputSize);
+    }
     coder.EncodeWord((unsigned int)inputSize);
 
-    unsigned char usedChar[CHAR_SIZE];
-    for (int i = 0; i < CHAR_SIZE; ++i) usedChar[i] = 0;
-
-#ifdef FC_DEBUG
-    fprintf(stderr, "\nMTFTable: \n");
-#endif
-
-    int prevChar = -1;
-    for (int tid = 0; tid < CHAR_SIZE; ++tid)
+    if constexpr (DNA)
     {
-        int currentChar = MTFTable[tid];
+        maxRank = 1;
+    }
+    else
+    {
+        unsigned char usedChar[kAlpha];
+        for (int i = 0; i < kAlpha; ++i) usedChar[i] = 0;
+
 #ifdef FC_DEBUG
-        fprintf(stderr, "%u|", currentChar); if (((tid + 1) & 0xF) == 0)fprintf(stderr, "\n");
+        fprintf(stderr, "\nMTFTable: \n");
 #endif
 
-        for (int bit = 7; bit >= 0; --bit)
+        int prevChar = -1;
+        for (int tid = 0; tid < kAlpha; ++tid)
         {
-            bool bit0 = false, bit1 = false;
+            int currentChar = MTFTable[tid];
+#ifdef FC_DEBUG
+            fprintf(stderr, "%u|", currentChar); if (((tid + 1) & 0xF) == 0)fprintf(stderr, "\n");
+#endif
 
-            for (int c = 0; c < CHAR_SIZE; ++c)
+            for (int bit = 7; bit >= 0; --bit)
             {
-                if (c == prevChar || usedChar[c] == 0)
+                bool bit0 = false, bit1 = false;
+
+                for (int c = 0; c < kAlpha; ++c)
                 {
-                    if ((currentChar >> (bit + 1)) == (c >> (bit + 1)))
+                    if (c == prevChar || usedChar[c] == 0)
                     {
-                        if (c & (1 << bit)) bit1 = true; else bit0 = true;
-                        if (bit0 && bit1) break;
+                        if ((currentChar >> (bit + 1)) == (c >> (bit + 1)))
+                        {
+                            if (c & (1 << bit)) bit1 = true; else bit0 = true;
+                            if (bit0 && bit1) break;
+                        }
                     }
+                }
+
+                if (bit0 && bit1)
+                {
+                    coder.EncodeBit(currentChar & (1 << bit));
                 }
             }
 
-            if (bit0 && bit1)
+            if (currentChar == prevChar)
             {
-                coder.EncodeBit(currentChar & (1 << bit));
+                maxRank = fc_bit_scan_reverse(tid - 1);
+                break;
             }
-        }
 
-        if (currentChar == prevChar)
-        {
-            maxRank = fc_bit_scan_reverse(tid - 1); // Get the number of valid bits for the last tid, i.e., the distance between 0 and the leftmost 1, e.g., 5 for 101000
-            break;
+            prevChar = currentChar; usedChar[currentChar] = 1;
         }
-
-        prevChar = currentChar; usedChar[currentChar] = 1;
     }
 #ifdef FC_DEBUG
     fprintf(stderr, " @ maxRank %d\n", maxRank);
@@ -549,6 +633,66 @@ int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned 
         short *            RESTRICT staticPredictor = & model->tid_t.static_model;
         pMixer * RESTRICT mixer           = & model->tid_mixer[currentChar];
 
+        if constexpr (DNA)
+        {
+            /* Four-symbol DNA transform produces only ranks 1..3 and maxRank==1.
+               Keep every predictor update and coder call identical to the generic
+               path, but remove the unreachable bit-width/out-of-range branches. */
+            if (tid == 1)
+            {
+                tidHistory[currentChar] = 0;
+
+                int probability0 = *charPredictor, probability1 = *statePredictor, probability2 = *staticPredictor;
+
+                fc_count::UpdateBit0(*statePredictor,  FC_RANK_TS_TH0, FC_RANK_TS_AR0);
+                fc_count::UpdateBit0(*charPredictor,   FC_RANK_TC_TH0, FC_RANK_TC_AR0);
+                fc_count::UpdateBit0(*staticPredictor, FC_RANK_TP_TH0, FC_RANK_TP_AR0);
+
+                coder.EncodeBit0(mixer->MixupAndUpdateBit0(probability0, probability1, probability2, FC_RANK_TM_LR0, FC_RANK_TM_LR1, FC_RANK_TM_LR2, FC_RANK_TM_TH0, FC_RANK_TM_AR0));
+            }
+            else
+            {
+                {
+                    int probability0 = *charPredictor, probability1 = *statePredictor, probability2 = *staticPredictor;
+
+                    fc_count::UpdateBit1(*statePredictor,  FC_RANK_TS_TH1, FC_RANK_TS_AR1);
+                    fc_count::UpdateBit1(*charPredictor,   FC_RANK_TC_TH1, FC_RANK_TC_AR1);
+                    fc_count::UpdateBit1(*staticPredictor, FC_RANK_TP_TH1, FC_RANK_TP_AR1);
+
+                    coder.EncodeBit1(mixer->MixupAndUpdateBit1(probability0, probability1, probability2, FC_RANK_TM_LR0, FC_RANK_TM_LR1, FC_RANK_TM_LR2, FC_RANK_TM_TH1, FC_RANK_TM_AR1));
+                }
+
+                tidHistory[currentChar] = 1;
+
+                short * RESTRICT mantissaState  = & model->tid_t.bits_value[1].state_model[state][1];
+                short * RESTRICT mantissaChar   = & model->tid_t.bits_value[1].char_model[currentChar][1];
+                short * RESTRICT mantissaStatic = & model->tid_t.bits_value[1].static_model[1];
+                pMixer * RESTRICT mantissaMixer = & model->tid_mixerbits_value[1];
+
+                if (tid & 1)
+                {
+                    int probability0 = *mantissaChar, probability1 = *mantissaState, probability2 = *mantissaStatic;
+
+                    fc_count::UpdateBit1(*mantissaState,  FC_RANK_MS_TH1, FC_RANK_MS_AR1);
+                    fc_count::UpdateBit1(*mantissaChar,   FC_RANK_MC_TH1, FC_RANK_MC_AR1);
+                    fc_count::UpdateBit1(*mantissaStatic, FC_RANK_MP_TH1, FC_RANK_MP_AR1);
+
+                    coder.EncodeBit1(mantissaMixer->MixupAndUpdateBit1(probability0, probability1, probability2, FC_RANK_MM_LR0, FC_RANK_MM_LR1, FC_RANK_MM_LR2, FC_RANK_MM_TH1, FC_RANK_MM_AR1));
+                }
+                else
+                {
+                    int probability0 = *mantissaChar, probability1 = *mantissaState, probability2 = *mantissaStatic;
+
+                    fc_count::UpdateBit0(*mantissaState,  FC_RANK_MS_TH0, FC_RANK_MS_AR0);
+                    fc_count::UpdateBit0(*mantissaChar,   FC_RANK_MC_TH0, FC_RANK_MC_AR0);
+                    fc_count::UpdateBit0(*mantissaStatic, FC_RANK_MP_TH0, FC_RANK_MP_AR0);
+
+                    coder.EncodeBit0(mantissaMixer->MixupAndUpdateBit0(probability0, probability1, probability2, FC_RANK_MM_LR0, FC_RANK_MM_LR1, FC_RANK_MM_LR2, FC_RANK_MM_TH0, FC_RANK_MM_AR0));
+                }
+            }
+        }
+        else
+        {
         // @@@ --- In summary: encode condition flag bits for decompression restoration; encode bit width of tid (corresponding to model bit_width); encode real bits of tid (corresponding to model bits_value)
         if (avgRank < 32)
         {
@@ -689,6 +833,8 @@ int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned 
             }
         }
 
+        }
+
         avgRank         =   (avgRank * 125 + tid * 3) >> 7; // Current tid encoding is completed, put into avgRank, this is actually also a context,
         tid            =   tid - 1;
         history         =   runHistory[currentChar];
@@ -805,11 +951,13 @@ int fc_encode_do (const unsigned char * input, unsigned char * output, unsigned 
 }
 
 
-int fc_decode_do (const unsigned char * input, unsigned char * output, fcModel1 * model)
+template <bool DNA, typename Model>
+static int fc_decode_do_t (const unsigned char * input, unsigned char * output, Model * model)
 {
+    constexpr int kAlpha = DNA ? 4 : CHAR_SIZE;
     FcRangeCoder coder;
 
-    unsigned char ALIGNED(64) MTFTable[CHAR_SIZE];
+    unsigned char ALIGNED(64) MTFTable[kAlpha];
 
     fcinit_model(model);
 
@@ -819,59 +967,70 @@ int fc_decode_do (const unsigned char * input, unsigned char * output, fcModel1 
     int maxRank      = 7;
     int avgRank      = 0;
 
-    unsigned char tidHistory[CHAR_SIZE], runHistory[CHAR_SIZE];
-    for (int i = 0; i < CHAR_SIZE; ++i)
+    unsigned char tidHistory[kAlpha], runHistory[kAlpha];
+    for (int i = 0; i < kAlpha; ++i)
     {
         tidHistory[i] = runHistory[i] = 0;
     }
 
-    coder.InitDecoder(input);
-    int n = (int)coder.DecodeWord();
-
-    unsigned char usedChar[CHAR_SIZE];
-    for (int i = 0; i < CHAR_SIZE; ++i) usedChar[i] = 0;
-
-    int prevChar = -1;
-    for (int tid = 0; tid < CHAR_SIZE; ++tid)
+    int n;
+    if constexpr (DNA)
     {
-        int currentChar = 0;
+        for (int t = 0; t < 4; ++t) MTFTable[t] = input[t];
+        coder.InitDecoder(input + 4);
+        n = (int)coder.DecodeWord();
+        maxRank = 1;
+    }
+    else
+    {
+        coder.InitDecoder(input);
+        n = (int)coder.DecodeWord();
 
-        for (int bit = 7; bit >= 0; --bit)
+        unsigned char usedChar[kAlpha];
+        for (int i = 0; i < kAlpha; ++i) usedChar[i] = 0;
+
+        int prevChar = -1;
+        for (int tid = 0; tid < kAlpha; ++tid)
         {
-            bool bit0 = false, bit1 = false;
+            int currentChar = 0;
 
-            for (int c = 0; c < CHAR_SIZE; ++c)
+            for (int bit = 7; bit >= 0; --bit)
             {
-                if (c == prevChar || usedChar[c] == 0)
+                bool bit0 = false, bit1 = false;
+
+                for (int c = 0; c < kAlpha; ++c)
                 {
-                    if (currentChar == (c >> (bit + 1)))
+                    if (c == prevChar || usedChar[c] == 0)
                     {
-                        if (c & (1 << bit)) bit1 = true; else bit0 = true;
-                        if (bit0 && bit1) break;
+                        if (currentChar == (c >> (bit + 1)))
+                        {
+                            if (c & (1 << bit)) bit1 = true; else bit0 = true;
+                            if (bit0 && bit1) break;
+                        }
                     }
+                }
+
+                if (bit0 && bit1)
+                {
+                    currentChar += currentChar + coder.DecodeBit();
+                }
+                else
+                {
+                    if (bit0) currentChar += currentChar + 0;
+                    if (bit1) currentChar += currentChar + 1;
                 }
             }
 
-            if (bit0 && bit1)
+            MTFTable[tid] =  currentChar;
+
+            if (currentChar == prevChar)
             {
-                currentChar += currentChar + coder.DecodeBit();
+                maxRank = fc_bit_scan_reverse(tid - 1);
+                break;
             }
-            else
-            {
-                if (bit0) currentChar += currentChar + 0;
-                if (bit1) currentChar += currentChar + 1;
-            }
+
+            prevChar = currentChar; usedChar[currentChar] = 1;
         }
-
-        MTFTable[tid] =  currentChar;
-
-        if (currentChar == prevChar)
-        {
-            maxRank = fc_bit_scan_reverse(tid - 1);
-            break;
-        }
-
-        prevChar = currentChar; usedChar[currentChar] = 1;
     }
 
     for (int i = 0; i < n;)
@@ -888,6 +1047,50 @@ int fc_decode_do (const unsigned char * input, unsigned char * output, fcModel1 
         pMixer * RESTRICT mixer           = & model->tid_mixer[currentChar];
 
         int tid = 1;
+        if constexpr (DNA)
+        {
+            if (coder.DecodeBit(mixer->Mixup(*charPredictor, *statePredictor, *staticPredictor)))
+            {
+                fc_count::UpdateBit1(*statePredictor,  FC_RANK_TS_TH1, FC_RANK_TS_AR1);
+                fc_count::UpdateBit1(*charPredictor,   FC_RANK_TC_TH1, FC_RANK_TC_AR1);
+                fc_count::UpdateBit1(*staticPredictor, FC_RANK_TP_TH1, FC_RANK_TP_AR1);
+                mixer->UpdateBit1(FC_RANK_TM_LR0, FC_RANK_TM_LR1, FC_RANK_TM_LR2, FC_RANK_TM_TH1, FC_RANK_TM_AR1);
+
+                tidHistory[currentChar] = 1;
+
+                short * RESTRICT mantissaState  = & model->tid_t.bits_value[1].state_model[state][1];
+                short * RESTRICT mantissaChar   = & model->tid_t.bits_value[1].char_model[currentChar][1];
+                short * RESTRICT mantissaStatic = & model->tid_t.bits_value[1].static_model[1];
+                pMixer * RESTRICT mantissaMixer = & model->tid_mixerbits_value[1];
+
+                if (coder.DecodeBit(mantissaMixer->Mixup(*mantissaChar, *mantissaState, *mantissaStatic)))
+                {
+                    fc_count::UpdateBit1(*mantissaState,  FC_RANK_MS_TH1, FC_RANK_MS_AR1);
+                    fc_count::UpdateBit1(*mantissaChar,   FC_RANK_MC_TH1, FC_RANK_MC_AR1);
+                    fc_count::UpdateBit1(*mantissaStatic, FC_RANK_MP_TH1, FC_RANK_MP_AR1);
+                    mantissaMixer->UpdateBit1(FC_RANK_MM_LR0, FC_RANK_MM_LR1, FC_RANK_MM_LR2, FC_RANK_MM_TH1, FC_RANK_MM_AR1);
+                    tid = 3;
+                }
+                else
+                {
+                    fc_count::UpdateBit0(*mantissaState,  FC_RANK_MS_TH0, FC_RANK_MS_AR0);
+                    fc_count::UpdateBit0(*mantissaChar,   FC_RANK_MC_TH0, FC_RANK_MC_AR0);
+                    fc_count::UpdateBit0(*mantissaStatic, FC_RANK_MP_TH0, FC_RANK_MP_AR0);
+                    mantissaMixer->UpdateBit0(FC_RANK_MM_LR0, FC_RANK_MM_LR1, FC_RANK_MM_LR2, FC_RANK_MM_TH0, FC_RANK_MM_AR0);
+                    tid = 2;
+                }
+            }
+            else
+            {
+                tidHistory[currentChar] = 0;
+                fc_count::UpdateBit0(*statePredictor, FC_RANK_TS_TH0, FC_RANK_TS_AR0);
+                fc_count::UpdateBit0(*charPredictor,  FC_RANK_TC_TH0, FC_RANK_TC_AR0);
+                fc_count::UpdateBit0(*staticPredictor, FC_RANK_TP_TH0, FC_RANK_TP_AR0);
+                mixer->UpdateBit0(FC_RANK_TM_LR0, FC_RANK_TM_LR1, FC_RANK_TM_LR2, FC_RANK_TM_TH0, FC_RANK_TM_AR0);
+            }
+        }
+        else
+        {
         if (avgRank < 32)
         {
             if (coder.DecodeBit(mixer->Mixup(*charPredictor, *statePredictor, *staticPredictor)))
@@ -993,6 +1196,17 @@ int fc_decode_do (const unsigned char * input, unsigned char * output, fcModel1 
             tidHistory[currentChar] = (unsigned char)fc_bit_scan_reverse(tid);
         }
 
+        }
+
+        if constexpr (DNA)
+        {
+            for (int r = 0; r < tid; ++r)
+            {
+                MTFTable[r] = MTFTable[r + 1];
+            }
+            MTFTable[tid] = (unsigned char)currentChar;
+        }
+        else
         {
 #if FC_CPU_TYPES >= FC_CPU_TYPES_SSE41
             __m128i * MTFTable_p = (__m128i *)&MTFTable[tid & (-16)];
@@ -1125,7 +1339,7 @@ int fc_encode(const unsigned char * input, unsigned char * output, int inputSize
     {
         if (unsigned char * buffer = (unsigned char *)malloc(inputSize * sizeof(unsigned char)))
         {
-            int result = fc_encode_do(input, output, buffer, inputSize, outputSize, model);
+            int result = fc_encode_do_t<false, fcModel1>(input, output, buffer, inputSize, outputSize, model);
 
             free(buffer); free(model);
 
@@ -1141,7 +1355,41 @@ int fc_decode(const unsigned char * input, unsigned char * output)
 {
     if (fcModel1 * model = (fcModel1 *)malloc(sizeof(fcModel1)))
     {
-        int result = fc_decode_do(input, output, model);
+        int result = fc_decode_do_t<false, fcModel1>(input, output, model);
+
+        free(model);
+
+        return result;
+    }
+    return FC_LACK_OF_MEMORY;
+}
+
+int fc_encode_dna(const unsigned char * input, unsigned char * output, int inputSize, int outputSize)
+{
+    if (inputSize <= 1 || outputSize <= 4)
+    {
+        return FC_BAD_ARGS;
+    }
+    if (fcModelDna * model = (fcModelDna *)malloc(sizeof(fcModelDna)))
+    {
+        if (unsigned char * buffer = (unsigned char *)malloc(inputSize * sizeof(unsigned char)))
+        {
+            int result = fc_encode_do_t<true, fcModelDna>(input, output, buffer, inputSize, outputSize, model);
+
+            free(buffer); free(model);
+
+            return result >= 0 ? result + 4 : result;
+        }
+        free(model);
+    }
+    return FC_LACK_OF_MEMORY;
+}
+
+int fc_decode_dna(const unsigned char * input, unsigned char * output)
+{
+    if (fcModelDna * model = (fcModelDna *)malloc(sizeof(fcModelDna)))
+    {
+        int result = fc_decode_do_t<true, fcModelDna>(input, output, model);
 
         free(model);
 

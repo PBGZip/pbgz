@@ -54,6 +54,10 @@ public:
     /* One aligned base, at its absolute (chromosome-offset) reference position. */
     void addBase(int64_t globalRefPos, uint8_t base);
 
+    /* A contiguous aligned run starting at globalRefPos. Keeps the hot voting loop
+       inside this translation unit instead of making one call per base. */
+    void addBases(int64_t globalRefPos, const uint8_t* bases, uint32_t len);
+
     /* Compute the squash and drop windows below the coverage floor. */
     bool finish();
 

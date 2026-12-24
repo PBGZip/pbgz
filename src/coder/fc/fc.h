@@ -16,4 +16,8 @@ int fcinit();
  int fc_encode(const unsigned char * input, unsigned char * output, int inputSize, int outputSize);
  int fc_decode(const unsigned char * input, unsigned char * output);
 
+/* Four-symbol DNA profile (input bytes 0..3 after caller remapping). */
+int fc_encode_dna(const unsigned char * input, unsigned char * output, int inputSize, int outputSize);
+int fc_decode_dna(const unsigned char * input, unsigned char * output);
+
 #endif

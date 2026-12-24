@@ -81,9 +81,9 @@ private:
     short stretchedProbability2;
     int   mixedProbability;
     int   index;
-    const int weight_probability = 31;
-    const int weight_mappedProbability = 10;
-    const int weight_total =  weight_probability + weight_mappedProbability;
+    static constexpr int weight_probability = 31;
+    static constexpr int weight_mappedProbability = 10;
+    static constexpr int weight_total = weight_probability + weight_mappedProbability;
 
     short probabilityMap[17];
 
@@ -141,8 +141,10 @@ public:
         const int mappedProbability = probabilityMap[index] + (((probabilityMap[index + 1] - probabilityMap[index]) * weight) >> 8);
         const int mixedProbability  = ((weight_probability * probability) + (weight_mappedProbability * mappedProbability)) / weight_total;
 
-        fc_count::UpdateBit0(probabilityMap[index], threshold, adaptationRate);
-        fc_count::UpdateBit0(probabilityMap[index + 1], threshold, adaptationRate);
+        short &map0 = probabilityMap[index];
+        short &map1 = probabilityMap[index + 1];
+        fc_count::UpdateBit0(map0, threshold, adaptationRate);
+        fc_count::UpdateBit0(map1, threshold, adaptationRate);
 
         const int eps = mixedProbability - 4095;
 
@@ -173,8 +175,10 @@ public:
         const int mappedProbability = probabilityMap[index] + (((probabilityMap[index + 1] - probabilityMap[index]) * weight) >> 8);
         const int mixedProbability  = ((weight_probability * probability) + (weight_mappedProbability * mappedProbability)) / weight_total;
 
-        fc_count::UpdateBit1(probabilityMap[index], threshold, adaptationRate);
-        fc_count::UpdateBit1(probabilityMap[index + 1], threshold, adaptationRate);
+        short &map0 = probabilityMap[index];
+        short &map1 = probabilityMap[index + 1];
+        fc_count::UpdateBit1(map0, threshold, adaptationRate);
+        fc_count::UpdateBit1(map1, threshold, adaptationRate);
 
         const int eps = mixedProbability - 1;
 
