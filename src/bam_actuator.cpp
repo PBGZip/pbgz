@@ -2102,9 +2102,12 @@ int32_t BamCodecActuator::encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* d
 int32_t BamCodecActuator::encodeTypedColumn(uint32_t fieldIdx, CoderType type,
                                             const uint8_t* data, size_t size,
                                             Json::Value& streamMeta, const char* name,
-                                            const char* mode, bool akNoPack)
+                                            const char* mode, bool akNoPack, bool fcDnaCandidate)
 {
     std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), name);
+    if (fcDnaCandidate) {
+        io->meta["fcdna"] = 1;
+    }
     if (akNoPack) {
         io->meta["aknopack"] = 1;
     }
@@ -2804,7 +2807,8 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
                 int32_t rc;
                 if (noRefLayout == 0) {
                     rc = encodeTypedColumn(SAM_SEQ, rawCoder, cols->seq.data(), cols->seq.size(),
-                                           meta, "SEQ", "bytes", noPack);
+                                           meta, "SEQ", "bytes", noPack,
+                                           rawCoder == CoderType::FC && !shortReads);
                 } else {
                     if (codes.empty() && !cols->seq.empty()) {
                         codes.reserve(cols->seq.size());
@@ -2813,7 +2817,8 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
                         }
                     }
                     rc = encodeTypedColumn(SAM_SEQ, rawCoder, codes.data(), codes.size(), meta,
-                                           "SEQ", "bytes", noPack);
+                                           "SEQ", "bytes", noPack,
+                                           rawCoder == CoderType::FC && !shortReads);
                     if (rc >= 0) {
                         meta[meta.size() - 1]["codes"] = (Json::Value::UInt)1;
                         if (encodeSeqExceptions(meta) < 0) {

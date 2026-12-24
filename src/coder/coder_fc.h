@@ -65,11 +65,19 @@ public:
         io->m = coder_io::MENC;
 
         /* A pure four-symbol block (SEQ ACGT / 0..3 codes) can use the compact DNA
-           profile.  LZP is only retained when a quick sample says it actually pays
-           for itself; incompressible long-read blocks skip the hash pass and the
-           four-slot MTF/BWT path.  Every other block keeps the historical path. */
+           profile when the caller marks the stream as a long-read raw-SEQ candidate
+           (meta["fcdna"], removed here before metadata is serialized).  LZP is only
+           retained when a quick sample says it actually pays for itself; every
+           other block takes the historical path without any extra probe work. */
+        bool dnaCandidate = false;
+        if (io->meta.isMember("fcdna"))
+        {
+            dnaCandidate = (io->meta["fcdna"].asInt() != 0);
+            io->meta.removeMember("fcdna");
+        }
         uint8_t symbols[4];
-        if (dnaAlphabetPrefix(in, in_len, symbols) &&
+        if (dnaCandidate &&
+            dnaAlphabetPrefix(in, in_len, symbols) &&
             !lzpWorthwhile(in, in_len, ppHashSize, ppMinLen) &&
             encodeDnaBlock(in, in_len, symbols))
         {
@@ -160,15 +168,19 @@ public:
 
         const uint8_t profile = io->data[0];
         int result;
-        if (profile >= 2 && profile <= 4)
+        if (profile >= 2 && profile <= 7)
         {
+            /* profiles 2/3/4 are the original four-byte MTF layout (legacy archives);
+               profiles 5/6/7 are the packed one-byte MTF layout. */
+            const bool packedMtf = (profile >= 5);
+            const uint8_t baseProfile = packedMtf ? (uint8_t)(profile - 3) : profile;
             uint8_t symbols[4];
             const uint8_t *payload = io->data + 1;
-            if (profile == 2)
+            if (baseProfile == 2)
             {
                 symbols[0] = 0; symbols[1] = 1; symbols[2] = 2; symbols[3] = 3;
             }
-            else if (profile == 3)
+            else if (baseProfile == 3)
             {
                 symbols[0] = 'A'; symbols[1] = 'C'; symbols[2] = 'G'; symbols[3] = 'T';
             }
@@ -178,7 +190,8 @@ public:
                 payload += 4;
             }
 
-            result = fc_decode_dna(payload, lout);
+            result = packedMtf ? fc_decode_dna(payload, lout)
+                               : fc_decode_dna_legacy(payload, lout);
             int lzSize = result;
             check_exit(lzSize > 0 && static_cast<uint32_t>(lzSize) <= out_len, coder_ns::CODER_ERR_INNER, "check failed (%d) : %d", __LINE__, lzSize);
 
@@ -319,16 +332,16 @@ private:
         num_indexes = 0;
         lzp_valid = false;
 
-        uint8_t profile = 4;
+        uint8_t profile = 7;   /* custom 4-byte alphabet table, packed MTF header */
         int mapBytes = 4;
         if (symbols[0] == 0 && symbols[1] == 1 && symbols[2] == 2 && symbols[3] == 3)
         {
-            profile = 2;
+            profile = 5;       /* 0..3 alphabet, packed MTF header */
             mapBytes = 0;
         }
         else if (symbols[0] == 'A' && symbols[1] == 'C' && symbols[2] == 'G' && symbols[3] == 'T')
         {
-            profile = 3;
+            profile = 6;       /* ACGT alphabet, packed MTF header */
             mapBytes = 0;
         }
         const int headerBytes = 1 + mapBytes;

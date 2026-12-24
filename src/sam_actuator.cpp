@@ -3318,6 +3318,10 @@ int32_t SamCodecActuator::writeSeqMatchStreams(const SeqRleSplit& rle, const uin
             payType = CoderType::BWT_CM;
         }
         CoderFactory::applyLevel(matchIo, payType, engineCompressLevel());
+        if (payType == CoderType::FC && maxBaseLength > 512 && !seqAnyMappedRecord &&
+            !seqAnyUsedReference && seqSelfRef == nullptr) {
+            matchIo->meta["fcdna"] = 1;
+        }
         std::shared_ptr<coder> payCoder = CoderFactory::makeEncoder(payType, matchIo);
         payCoder->encode_line(const_cast<uint8_t*>(payBuf), payLen);
         payCoder->encode_flush();

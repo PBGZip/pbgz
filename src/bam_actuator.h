@@ -93,7 +93,7 @@ private:
     /* Whole-column coding with one explicitly chosen coder (archive QNAME/QUAL paths). */
     int32_t encodeTypedColumn(uint32_t fieldIdx, CoderType type, const uint8_t* data, size_t size,
                               Json::Value& streamMeta, const char* name, const char* mode,
-                              bool akNoPack = false);
+                              bool akNoPack = false, bool fcDnaCandidate = false);
 
     /* Aux tags: archive strips the tag sequence into a per-block table and
        codes the values typed (the SAM opt_strip_t layout); fast is raw. */

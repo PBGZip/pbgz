@@ -497,8 +497,8 @@ static int fc_encode_do_t (const unsigned char * input, unsigned char * output, 
 
     if constexpr (DNA)
     {
-        for (int t = 0; t < 4; ++t) output[t] = MTFTable[t];
-        coder.InitEncoder(output + 4, outputSize - 4);
+        output[0] = (unsigned char)(MTFTable[0] | (MTFTable[1] << 2) | (MTFTable[2] << 4) | (MTFTable[3] << 6));
+        coder.InitEncoder(output + 1, outputSize - 1);
     }
     else
     {
@@ -952,7 +952,7 @@ static int fc_encode_do_t (const unsigned char * input, unsigned char * output, 
 
 
 template <bool DNA, typename Model>
-static int fc_decode_do_t (const unsigned char * input, unsigned char * output, Model * model)
+static int fc_decode_do_t (const unsigned char * input, unsigned char * output, Model * model, bool packedMtf = false)
 {
     constexpr int kAlpha = DNA ? 4 : CHAR_SIZE;
     FcRangeCoder coder;
@@ -976,8 +976,17 @@ static int fc_decode_do_t (const unsigned char * input, unsigned char * output, 
     int n;
     if constexpr (DNA)
     {
-        for (int t = 0; t < 4; ++t) MTFTable[t] = input[t];
-        coder.InitDecoder(input + 4);
+        if (packedMtf)
+        {
+            const unsigned char packed = input[0];
+            for (int t = 0; t < 4; ++t) MTFTable[t] = (unsigned char)((packed >> (2 * t)) & 3);
+            coder.InitDecoder(input + 1);
+        }
+        else
+        {
+            for (int t = 0; t < 4; ++t) MTFTable[t] = input[t];
+            coder.InitDecoder(input + 4);
+        }
         n = (int)coder.DecodeWord();
         maxRank = 1;
     }
@@ -1366,7 +1375,7 @@ int fc_decode(const unsigned char * input, unsigned char * output)
 
 int fc_encode_dna(const unsigned char * input, unsigned char * output, int inputSize, int outputSize)
 {
-    if (inputSize <= 1 || outputSize <= 4)
+    if (inputSize <= 1 || outputSize <= 1)
     {
         return FC_BAD_ARGS;
     }
@@ -1378,7 +1387,7 @@ int fc_encode_dna(const unsigned char * input, unsigned char * output, int input
 
             free(buffer); free(model);
 
-            return result >= 0 ? result + 4 : result;
+            return result >= 0 ? result + 1 : result;
         }
         free(model);
     }
@@ -1389,7 +1398,20 @@ int fc_decode_dna(const unsigned char * input, unsigned char * output)
 {
     if (fcModelDna * model = (fcModelDna *)malloc(sizeof(fcModelDna)))
     {
-        int result = fc_decode_do_t<true, fcModelDna>(input, output, model);
+        int result = fc_decode_do_t<true, fcModelDna>(input, output, model, true);
+
+        free(model);
+
+        return result;
+    }
+    return FC_LACK_OF_MEMORY;
+}
+
+int fc_decode_dna_legacy(const unsigned char * input, unsigned char * output)
+{
+    if (fcModelDna * model = (fcModelDna *)malloc(sizeof(fcModelDna)))
+    {
+        int result = fc_decode_do_t<true, fcModelDna>(input, output, model, false);
 
         free(model);
 
