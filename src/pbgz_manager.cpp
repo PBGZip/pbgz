@@ -98,11 +98,17 @@ void PbgzManager::updateWriteDataLen(RoughIOBlock* blockPtr) {
 }   
 
 void PbgzManager::updateDataInfo() {
+    if (!progressEnabled.load()) {
+        return;
+    }
     /* Refresh the progress bar in place: clear the line, then write with a trailing \r. */
-    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\r", totalReadLen.load(), totalWriteLen);
+    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\r", totalReadLen.load(), totalWriteLen.load());
 }
 
 void PbgzManager::printFileType(BlockType blockType) {
+    if (!progressEnabled.load()) {
+        return;
+    }
     /* Return to line start and clear before printing, to avoid overwriting the progress bar. */
     fprintf(stderr, "\r\033[KFile type: %s\n", BlockUtil::getBlockTypeName(blockType).c_str());
 }
@@ -113,10 +119,10 @@ void PbgzManager::printHeadInfo(PbgzParameter& para) {
 }
 
 void PbgzManager::printTailInfo(Timer costTime, bool isPrintRatio) {
-    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\033[0m\n", totalReadLen.load(), totalWriteLen);
+    fprintf(stderr, "\r\033[K\033[37mfrom/to ---[%ld/%ld]---\033[0m\n", totalReadLen.load(), totalWriteLen.load());
     if (isPrintRatio) {
         fprintf(stderr, "\nCompress finish, cost %um%us.\n", (costTime.elapsed() / 1000) / 60, (costTime.elapsed() / 1000) % 60);
-        fprintf(stderr, "Total size_dest size %lu bytes, compressed to %lu bytes, ratio %0.2f%%\n", totalReadLen.load(), totalWriteLen, (totalWriteLen * 1.0) * 100 / totalReadLen.load());
+        fprintf(stderr, "Total size_dest size %lu bytes, compressed to %lu bytes, ratio %0.2f%%\n", totalReadLen.load(), totalWriteLen.load(), (totalWriteLen.load() * 1.0) * 100 / totalReadLen.load());
     } else {
         fprintf(stderr, "\nDecompress finish, cost %um%us.\n", (costTime.elapsed() / 1000) / 60, (costTime.elapsed() / 1000) % 60);
     }

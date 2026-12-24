@@ -4270,9 +4270,15 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
             pickedQualCoder = picked;
         }
     }
-    /* Turning the verdict into an encoder is CoderFactory::makeQualEncoder's job; the prior's absolute address goes into the meta. */
+    /* Turning the verdict into an encoder is CoderFactory::makeQualEncoder's job; the
+       prior's absolute address goes into the meta. Read the address before the blob:
+       publication stores the blob and then releases the address, so a visible address
+       guarantees the snapshot can be fetched. The prior can appear mid-file when the
+       input length is unknown (deferred mode). */
+    qualPriorAddress = (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
     AuxPayloadPtr qualPriorBlob =
-        (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
+        (qualPriorAddress >= 0 && pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0)
+                                                         : AuxPayloadPtr();
     bool qualPriorLoaded = false;
     QualCoderArgs qualCoderArgs;
     qualCoderArgs.freqTable = qualFreqTable.empty() ? nullptr : &qualFreqTable;
@@ -4283,7 +4289,6 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
                                                                          : nullptr;
     qualCoderArgs.priorBlob = qualPriorBlob.get();
     qualCoderArgs.priorLoaded = &qualPriorLoaded;
-    qualPriorAddress = (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
 
     qualT1 = pbgzprof::nowOrZero();
     std::shared_ptr<qual_record_encoder> qualEncoder =
@@ -5901,6 +5906,55 @@ int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
         return -1;
     }
 
+    /* Some coder implementations (affix-match and FC) are whole-blob only: their
+       decode_line() ignores the newline delimiter and returns the complete sidx
+       stream.  Decode it once, then split the sequence indices ourselves. */
+    const std::string sidxCoderName = (*sidxMeta)["coder"]["magic"].asString();
+    const bool sidxWholeBlob = sidxCoderName == "coder_affix_match" ||
+                               sidxCoderName == "coder_fc";
+    std::vector<uint8_t> sidxWhole;
+    uint32_t sidxWholePos = 0;
+    if (sidxWholeBlob) {
+        const uint32_t sidxSrcLen = (*sidxMeta).isMember("srclen")
+                                        ? (*sidxMeta)["srclen"].asUInt()
+                                        : 0;
+        if (sidxSrcLen == 0) {
+            LOG_ERROR("OPTION sequence index stream has no length");
+            return -1;
+        }
+        sidxWhole.resize((size_t)sidxSrcLen + 1);
+        const int32_t got = sidxCoder->decode_line(sidxWhole.data(), sidxSrcLen,
+                                                   UINT8_MAX, false);
+        if (got <= 0 || (uint32_t)got > sidxSrcLen) {
+            LOG_ERROR("OPTION sequence index stream is corrupt");
+            return -1;
+        }
+        sidxWhole.resize((size_t)got);
+    }
+    auto decodeSidxLine = [&](uint8_t* out, uint32_t cap) -> int32_t {
+        if (!sidxWholeBlob) {
+            return sidxCoder->decode_line(out, cap, '\n', false);
+        }
+        if (sidxWholePos >= sidxWhole.size()) {
+            return 0;
+        }
+        size_t end = sidxWholePos;
+        while (end < sidxWhole.size() && sidxWhole[end] != '\n') {
+            ++end;
+        }
+        size_t n = end - sidxWholePos;
+        if (n + 1 > cap) {
+            return -1;
+        }
+        memcpy(out, sidxWhole.data() + sidxWholePos, n);
+        if (end < sidxWhole.size()) {
+            out[n++] = '\n';
+            ++end;
+        }
+        sidxWholePos = (uint32_t)end;
+        return (int32_t)n;
+    };
+
     /* opt_strip_t: the value stream is typed and delimiter-free, decoded whole here. */
     const bool typedVals =
         fieldMeta.isMember("mode") && fieldMeta["mode"].asString() == "opt_strip_t";
@@ -5928,7 +5982,7 @@ int32_t SamCodecActuator::decodeOptionStripColumn(const Json::Value& fieldMeta)
     uint8_t tmp[1 << 16];
     std::vector<uint32_t> valueStarts;
     while (true) {
-        const int32_t idxLen = sidxCoder->decode_line(tmp, sizeof(tmp), '\n', false);
+        const int32_t idxLen = decodeSidxLine(tmp, sizeof(tmp));
         if (idxLen <= 0) {
             break;   /* end of the column */
         }
@@ -8004,12 +8058,19 @@ int32_t SamCodecActuator::buildSamIndex() {
         if (mappedChr.find(lineNo) == mappedChr.end()) {
             continue;
         }
+        uint16_t flag = mappedFlag[lineNo];
+        uint16_t chrIndex = mappedChr[lineNo];
+
+        /* idxstats counters: reads without a reference go to the '*' row. */
+        if (chrIndex == 0xFFFF || chrIndex == 0xFFFE) {
+            SamIndex::getInstance().addNoCoord();
+        } else {
+            SamIndex::getInstance().addStat(chrIndex, (flag & 0x04) == 0);
+        }
+
         if (mappedPos.find(lineNo) == mappedPos.end()) {
             continue;
         }
-
-        uint16_t flag = mappedFlag[lineNo];
-        uint16_t chrIndex = mappedChr[lineNo];
         int64_t mapPos = mappedPos[lineNo];
 
         if ((flag & 0x04) == 0 && chrIndex != 0xFFFF && chrIndex != 0xFFFE) {

@@ -36,10 +36,7 @@ public:
         chrIdCounter = 0; 
     }
 
-    static SamInfo& getInstance() {
-        static SamInfo instance;
-        return instance;
-    }
+    static SamInfo& getInstance();
 
      // Add mapping of chromosome name and index
     void addChrNameIndex(const std::string& chrName);

@@ -409,6 +409,15 @@ int32_t IndexActuator::decodeAndBuildIndex(uint32_t lineNum) {
             refEnd = (int64_t)mapPos + (refSpan > 0 ? (int64_t)refSpan - 1 : 0);
         }
 
+        /* idxstats counters: reads without a reference go to the '*' row. */
+        if (flagDecoder != nullptr && chrDecoder != nullptr) {
+            if (chrIndex == 0xFFFF || chrIndex == 0xFFFE) {
+                SamIndex::getInstance().addNoCoord();
+            } else {
+                SamIndex::getInstance().addStat(chrIndex, (flag & 0x04) == 0);
+            }
+        }
+
         // Validate ordering for mapped reads
         if ((flag & 0x04) == 0 && chrIndex != 0xFFFF && chrIndex != 0xFFFE) {
             SortKey currentKey = {chrIndex, mapPos};
@@ -541,6 +550,11 @@ int32_t IndexActuator::buildIndexFromArrays(const std::vector<uint16_t>& flags,
         const uint16_t flag = flags[lineNo];
         const uint16_t chrIndex = chrs[lineNo];
         const uint32_t mapPos = positions[lineNo];
+        if (chrIndex == 0xFFFF || chrIndex == 0xFFFE) {
+            SamIndex::getInstance().addNoCoord();
+        } else {
+            SamIndex::getInstance().addStat(chrIndex, (flag & 0x04) == 0);
+        }
         if ((flag & 0x04) == 0 && chrIndex != 0xFFFF && chrIndex != 0xFFFE) {
             SortKey currentKey = {chrIndex, mapPos};
             if (currentKey < lastKey) {

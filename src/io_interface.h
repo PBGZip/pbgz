@@ -47,6 +47,12 @@ public:
 
     virtual bool isEOF() { return eofFlag; }
 
+    /* Flush boundary: a producer may ask the reader to cut a block at the current
+       complete-line boundary without ending the stream. readIO() returns 0 while
+       isBoundary() is true; the caller must clear it and continue. */
+    virtual bool isBoundary() const { return false; }
+    virtual void clearBoundary() { }
+
 protected:
     bool eofFlag;
 };

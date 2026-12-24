@@ -12,6 +12,11 @@
 #include "sam_info.h"
 #include <algorithm>   /* std::sort */
 #include "log/logger.h"
+#include "pbgz_context.h"
+
+SamInfo& SamInfo::getInstance() {
+    return pbgz_ctx::samInfo();
+}
 
 void SamInfo::addChrNameIndex(const std::string& chrName) {
     std::lock_guard<std::mutex> lock(chrNameMutex);

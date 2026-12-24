@@ -1452,10 +1452,14 @@ int32_t FastqCodecActuator::compressQuality() {
         pickedQualCoder = preInfo->coderFor(FQ_QUAL, pickedQualCoder);
     }
 
-    /* The prior's absolute address travels in the stream meta; registered only when actually loaded. */
-    AuxPayloadPtr qualPriorBlob = (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
-    bool qualPriorLoaded = false;
+    /* The prior's absolute address travels in the stream meta; registered only when
+       actually loaded. Read the address before the blob: publication releases the
+       address after storing the blob, and the prior can appear mid-file (deferred mode). */
     int64_t qualPriorAddress = (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
+    AuxPayloadPtr qualPriorBlob = (qualPriorAddress >= 0 && pbgzEngine != nullptr)
+                                      ? pbgzEngine->getQualPrior(0)
+                                      : AuxPayloadPtr();
+    bool qualPriorLoaded = false;
 
     const FieldCodecSelection* qualSel = (preInfo != nullptr) ? preInfo->getField(FQ_QUAL) : nullptr;
     QualCoderArgs qualCoderArgs;

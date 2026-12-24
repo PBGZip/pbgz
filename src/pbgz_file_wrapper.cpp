@@ -69,6 +69,24 @@ size_t PbgzFileReader::readFromSource(void* pBuffer, size_t n) {
     return got;
 }
 
+int32_t PbgzFileReader::seekToOffset(uint64_t offset) {
+    if (ioReader == nullptr) {
+        return -1;
+    }
+    SeekableReader* seekable = dynamic_cast<SeekableReader*>(ioReader);
+    if (seekable == nullptr) {
+        return -1;
+    }
+    /* The format probe prefetches up to 1MB; discard it before a real seek. */
+    preReadSize = 0;
+    preReadPos = 0;
+    if (seekable->seekIO(offset) != 0) {
+        return -1;
+    }
+    currentBlockStart = offset;
+    return 0;
+}
+
 int32_t PbgzFileReader::open() {
      // Read the PBGZ file header and meta
     if (0 != initFileHeadAndMeta()) {

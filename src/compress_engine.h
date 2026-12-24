@@ -37,6 +37,8 @@ public:
 
     PbgzStat* getStats() { return stats.get(); }
 
+    virtual bool writesPbgzContainer() const override { return true; }
+
     virtual const PreprocessInfo* getPreprocessInfo() override { return &preprocessInfo; }
 
     virtual PreprocessInfo* getPreprocessInfoMut() override { return &preprocessInfo; }
@@ -207,6 +209,10 @@ private:
     uint32_t pretrainTarget = 0;
     bool pretraining = false;
     bool priorDeferred = false;
+
+    /* Deferred mode (input size unknown): input bytes seen so far, in block data units;
+       the prior is published once qualPriorShare * deferredInputBytes covers its cost. */
+    uint64_t deferredInputBytes = 0;
 
     /* Publication latch: signaled once the prior is published or decided absent; coder
        threads wait in workStartBarrier. */

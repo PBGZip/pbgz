@@ -17,6 +17,7 @@
 #include <tuple>
 #include "io_wrapper.h"
 #include "log/logger.h"
+#include "pbgz_context.h"
 
 
 void BlockPosition::setBlockPosition(uint32_t blockId, int64_t position) {
@@ -25,14 +26,12 @@ void BlockPosition::setBlockPosition(uint32_t blockId, int64_t position) {
 }
 
 BlockPosition& BlockPosition::getInstance() {
-    static BlockPosition instance;
-    return instance;
+    return pbgz_ctx::blockPositions();
 }
 
 
 SamIndex& SamIndex::getInstance() {
-    static SamIndex instance;
-    return instance;
+    return pbgz_ctx::samIndex();
 }
 
 void SamIndex::beginBuild() {
@@ -250,6 +249,74 @@ bool SamIndex::loadFromFile(const std::string& fileName) {
         blockIndex.clear();
     }
     return ok;
+}
+
+void SamIndex::addStat(uint16_t chrIndex, bool mapped) {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    auto &v = stats[chrIndex];
+    if (mapped) {
+        ++v.first;
+    } else {
+        ++v.second;
+    }
+}
+
+void SamIndex::addNoCoord() {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    ++noCoord;
+}
+
+void SamIndex::dumpStatsToFile(const std::string& fileName) const {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    if (stats.empty() && noCoord == 0) {
+        /* Drop a stale sidecar when this index has no counters at all. */
+        std::remove(fileName.c_str());
+        return;
+    }
+    DefaultFileWriter writer(fileName);
+    writer.openIO();
+    char line[128];
+    for (const auto &item : stats) {
+        int len = snprintf(line, sizeof(line), "%hu\t%llu\t%llu\n",
+                           item.first,
+                           (unsigned long long)item.second.first,
+                           (unsigned long long)item.second.second);
+        writer.writeIO(line, len);
+    }
+    int len = snprintf(line, sizeof(line), "*\t%llu\n",
+                       (unsigned long long)noCoord);
+    writer.writeIO(line, len);
+    writer.closeIO();
+}
+
+void SamIndex::clearStats() {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    stats.clear();
+    noCoord = 0;
+}
+
+bool SamIndex::loadStatsFromFile(const std::string& fileName) {
+    DefaultFileReader fileReader(fileName);
+    if (fileReader.openIO() != 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(statsMutex);
+    stats.clear();
+    noCoord = 0;
+    std::string line;
+    while (fileReader.readLine(line) > 0) {
+        unsigned int chr = 0;
+        unsigned long long mapped = 0, unmapped = 0, only = 0;
+        if (!line.empty() && line[0] == '*') {
+            if (sscanf(line.c_str(), "*\t%llu", &only) == 1) {
+                noCoord = only;
+            }
+        } else if (sscanf(line.c_str(), "%u\t%llu\t%llu", &chr, &mapped, &unmapped) == 3) {
+            stats[(uint16_t)chr] = std::make_pair((uint64_t)mapped, (uint64_t)unmapped);
+        }
+    }
+    fileReader.closeIO();
+    return true;
 }
 
 void SamIndex::updateFileOffsetsFromBlockPosition() {

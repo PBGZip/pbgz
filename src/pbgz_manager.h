@@ -60,6 +60,10 @@ public:
 
     void printTailInfo(Timer costTime, bool isPrintRatio);
 
+    /* CLI keeps the live progress bar; library/quiet mode disables it. */
+    void setProgressEnabled(bool enabled) { progressEnabled.store(enabled); }
+    bool isProgressEnabled() const { return progressEnabled.load(); }
+
     void printBufferContent(uint8_t* buffer, uint32_t bufferLen) {
         char temp[2048 + 1] = {0};
         bufferLen = std::min<uint32_t>(bufferLen, 2048);
@@ -99,11 +103,15 @@ private:
     /* Total decompressed input size; updated by multiple threads, so atomic. */
     std::atomic<uint64_t> totalReadLen;
 
-    uint64_t totalWriteLen;
+    /* Set false in library/quiet mode to suppress the live progress line. */
+    std::atomic<bool> progressEnabled{true};
+
+    /* Total compressed output size; written by writer threads, so atomic. */
+    std::atomic<uint64_t> totalWriteLen;
 
 public:
     uint64_t getTotalReadLen() const { return totalReadLen.load(); }
-    uint64_t getTotalWriteLen() const { return totalWriteLen; }
+    uint64_t getTotalWriteLen() const { return totalWriteLen.load(); }
 };
 
 void pbgzExitProc(int errorCode, const char* errorMessage);

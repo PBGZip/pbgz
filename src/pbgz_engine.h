@@ -14,6 +14,7 @@
 #include <thread>
 #include <list>
 #include <atomic>
+#include <memory>
 
 #include "pbgz_types.h"
 #include "blocking_queue.h"
@@ -27,6 +28,7 @@
 #include "sam_option_plan.h"
 
 struct PreprocessInfo;
+struct PbgzRuntimeContext;
 
 using BlockingQueueType = BlockingQueue<RoughIOBlock*>;
 
@@ -39,6 +41,27 @@ public:
     virtual int32_t init();
 
     virtual int32_t start();
+
+    /* Embedding hook: use caller-owned IO instead of opening inputFile/outputFile.
+       Must be called before init(). The engine takes ownership and closes them. */
+    void setExternalIO(IOReader* reader, IOWriter* writer) {
+        ioReader = reader;
+        ioWriter = writer;
+        externalIO = (reader != nullptr || writer != nullptr);
+    }
+
+    bool hasExternalIO() const { return externalIO; }
+
+    /* Embedding hook: start the output block sequence at this id (used after seeking). */
+    void setBlockIdToWrite(int64_t id) { blockId2Write = id; }
+
+    /* Embedding hook: ask the reader loop to stop after the current block. */
+    void requestStop() { stopRequested.store(true); }
+    bool isStopRequested() const { return stopRequested.load(); }
+
+    /* Per-engine chromosome table/index/block positions; installed as thread-local
+       current on every engine thread. */
+    PbgzRuntimeContext* getRuntimeContext() const { return runtimeContext.get(); }
 
 protected:
     virtual void printHeadInfo() { };
@@ -157,7 +180,7 @@ protected:
     void completeSyncAuxBlock(BlockWriter* blockWriter, RoughIOBlock* block);
 
     /* Ask each consumer whether it claims an auxiliary block; result only used for logging. */
-    bool offerAuxBlock(RoughIOBlock* blockPtr, int64_t packageIndex);
+    virtual bool offerAuxBlock(RoughIOBlock* blockPtr, int64_t packageIndex);
 
     /* Synchronously emit an auxiliary block and return its container-header offset. */
     int64_t emitSyncAuxBlock(RoughIOBlock* block);
@@ -177,6 +200,7 @@ public:
     /* SAM QNAME coder decision, shared by every block: -1 undecided, 0 = coder_qname, 1 = affix split. */
     IOReader* ioReader;
     IOWriter* ioWriter;
+    bool externalIO = false;
     std::list<RoughIOBlock*> outputSortedCache;
     const PbgzParameter& getParameter() const { return parameter; }
 
@@ -187,6 +211,10 @@ public:
     bool isReferenceUsed() const { return referenceUsed.load(std::memory_order_relaxed); }
 
     virtual Reference* getReference() { return nullptr; }
+
+    /* True for engines whose output is a pbgz container (needs a seekable sink
+       so the dynamic-meta offset can be patched at close). */
+    virtual bool writesPbgzContainer() const { return false; }
 
     /* Block size upper bound from the file header; 0 if not yet read. */
     uint32_t fileBlockSize = 0;
@@ -221,6 +249,12 @@ public:
 
     /* Set on block-level failure; checked during engine cleanup. */
     std::atomic<bool> taskFailed{false};
+
+    /* Embedding: stop the read loop early (pbgz_reader_close after -H, etc.). */
+    std::atomic<bool> stopRequested{false};
+
+    /* Per-engine runtime context (chromosome table, index, block offsets). */
+    std::unique_ptr<PbgzRuntimeContext> runtimeContext;
 
     /* Set by the encoders when the supplied reference is actually used. */
     std::atomic<bool> referenceUsed{false};

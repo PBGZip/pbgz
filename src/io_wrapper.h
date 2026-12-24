@@ -18,6 +18,7 @@
 #include <string>
 #include <stdint.h>
 #include <cerrno>
+#include <memory>
 #include <htslib/bgzf.h>
 #include <isa-l/igzip_lib.h>
 #include <zlib.h>
@@ -177,6 +178,36 @@ using DefaultFileWriter = FileWriter;
 #else
 using DefaultFileReader = BufferedFileReader;
 using DefaultFileWriter = BufferedFileWriter;
+#endif
+
+#if !defined(_WIN32)
+/*
+ * STDOUT/pipe writer for pbgz containers. The container needs a seekable
+ * target to patch its dynamic-meta offset, so writes go to a temporary file and
+ * are copied to stdout by closeIO().
+ */
+class StagedPipeWriter : public IOWriter, public SeekableWriter {
+public:
+    StagedPipeWriter() = default;
+    ~StagedPipeWriter() override { closeIO(); }
+
+    int32_t openIO() override;
+    void closeIO() override;
+    size_t writeIO(const void* pBuffer, size_t writeLen) override;
+
+    int32_t seekIO(uint64_t seekOffset,
+                   IOWhence whence = IOWhence::IO_WHENCE_SET) override;
+    int32_t seekToEnd() override;
+    int32_t writeIOAt(size_t seekOffset, const void* pBuffer, size_t writeLen) override;
+    void flushIO() override;
+    size_t getCurrentPos() override;
+    size_t getFileSize() override;
+
+private:
+    std::string tempPath_;
+    std::unique_ptr<DefaultFileWriter> writer_;
+    bool closed_ = true;
+};
 #endif
 
 class PipeReader : public IOReader {
