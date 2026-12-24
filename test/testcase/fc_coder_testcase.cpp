@@ -76,12 +76,13 @@ TEST_F(FcCoderTest, FcDnaProfileRoundTrip) {
     std::vector<uint8_t> packed(cap);
     coder_err_sink sink;
     coder_io encIo(packed.data(), (int32_t)cap, &sink, "dna-fc-enc");
+    encIo.meta["fcdna"] = 1;
     coder_fc encoder(&encIo);
     encoder.encode_line(in.data(), (uint32_t)n);
     encoder.encode_flush();
     ASSERT_TRUE(sink.ok());
     ASSERT_GT(encIo.data_len, 0);
-    EXPECT_EQ(packed[0], 3);   /* ACGT profile */
+    EXPECT_EQ(packed[0], 6);   /* ACGT profile with packed MTF header */
 
     coder_err_sink decSink;
     coder_io decIo(packed.data(), encIo.data_len, &decSink, "dna-fc-dec");
@@ -107,12 +108,13 @@ TEST_F(FcCoderTest, FcDnaCodesProfileRoundTrip) {
     std::vector<uint8_t> packed(cap);
     coder_err_sink sink;
     coder_io encIo(packed.data(), (int32_t)cap, &sink, "dna-fc-codes-enc");
+    encIo.meta["fcdna"] = 1;
     coder_fc encoder(&encIo);
     encoder.encode_line(in.data(), (uint32_t)n);
     encoder.encode_flush();
     ASSERT_TRUE(sink.ok());
     ASSERT_GT(encIo.data_len, 0);
-    EXPECT_EQ(packed[0], 2);   /* 0..3 profile */
+    EXPECT_EQ(packed[0], 5);   /* 0..3 profile with packed MTF header */
 
     coder_err_sink decSink;
     coder_io decIo(packed.data(), encIo.data_len, &decSink, "dna-fc-codes-dec");

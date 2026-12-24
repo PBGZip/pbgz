@@ -19,5 +19,7 @@ int fcinit();
 /* Four-symbol DNA profile (input bytes 0..3 after caller remapping). */
 int fc_encode_dna(const unsigned char * input, unsigned char * output, int inputSize, int outputSize);
 int fc_decode_dna(const unsigned char * input, unsigned char * output);
+/* Legacy four-byte MTF header (archives written before packed headers). */
+int fc_decode_dna_legacy(const unsigned char * input, unsigned char * output);
 
 #endif
