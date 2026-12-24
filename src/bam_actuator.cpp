@@ -3975,14 +3975,16 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
         if (picked == CoderType::FCV2 && sel != nullptr) {
             args.fcv2Params = &sel->fcv2Params;
         }
-        /* fcv2 with a trained prior: same snapshot the SAM path writes. */
+        /* fcv2 with a trained prior: same snapshot the SAM path writes. Read the
+           address before the blob, as the prior may be published mid-file. */
+        int64_t priorAddress =
+            (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
         AuxPayloadPtr priorBlob =
-            (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
+            (priorAddress >= 0 && pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0)
+                                                         : AuxPayloadPtr();
         bool priorLoaded = false;
         args.priorBlob = priorBlob.get();
         args.priorLoaded = &priorLoaded;
-        int64_t priorAddress =
-            (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
         const auto qualT1 = pbgzprof::nowOrZero();
         std::shared_ptr<qual_record_encoder> enc =
             CoderFactory::makeQualEncoder(picked, io.get(), args,
@@ -4231,6 +4233,12 @@ static int32_t addBamBlockIndex(const std::vector<uint16_t>& flags,
     for (uint32_t r = 0; r < n; ++r) {
         const uint16_t flag = flags[r];
         const int32_t refId = refIds[r];
+        /* idxstats counters: reads without a reference go to the '*' row. */
+        if (refId < 0 || refId >= 0xFFFE) {
+            SamIndex::getInstance().addNoCoord();
+        } else {
+            SamIndex::getInstance().addStat((uint16_t)refId, (flag & 0x04) == 0);
+        }
         if ((flag & 0x04) != 0 || refId < 0 || refId >= 0xFFFE) {
             continue;
         }

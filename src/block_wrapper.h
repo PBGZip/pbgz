@@ -396,8 +396,17 @@ public:
         return pbgzFileReader->getCurrentFileIndex();
     }
 
+    /* Seeking is only meaningful after the header block has been consumed and the
+       chromosome table built; the caller (DecompressEngine) handles that. */
+    int32_t seekToOffset(uint64_t offset) {
+        return pbgzFileReader->seekToOffset(offset);
+    }
+
 private:
     PbgzFileReader* pbgzFileReader;
+    int32_t currentPackage = -1;
+    int64_t blockIdBase = 0;
+    int64_t maxBlockId = -1;
 };
 
 
@@ -462,6 +471,10 @@ public:
 
     /* Returns 0 on success. On success the block is marked bamPrebuilt when it now holds BAM bytes. */
     int32_t convert(RoughIOBlock* blockPtr);
+
+    /* After a region seek the header block was consumed by the reader; seed the
+       @SQ reference table so following SAM text data blocks still convert to BAM. */
+    void seedHeader(const uint8_t* data, size_t len);
 
 private:
     bool headerWritten = false;

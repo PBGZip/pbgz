@@ -21,6 +21,7 @@
 #include "block_wrapper.h"
 #include "actuator.h"
 #include "profile_stats.h"
+#include "pbgz_context.h"
 
 
 PbgzEngine::PbgzEngine(const PbgzParameter&  para) {
@@ -29,6 +30,7 @@ PbgzEngine::PbgzEngine(const PbgzParameter&  para) {
     ioWriter = nullptr;
     blockId2Write = 0;
     blockCount = 0;
+    runtimeContext = std::make_unique<PbgzRuntimeContext>();
 
     freeInputPool = std::make_unique<BlockingQueueType>();
     inputDataPool = std::make_unique<BlockingQueueType>();
@@ -91,6 +93,8 @@ int32_t PbgzEngine::init() {
     coder_ns::resister_logger_proc(coderLog);
     coder_ns::initFcCoder();
 
+    PbgzManager::getInstance().setProgressEnabled(!parameter.quiet);
+
     // Create queues
     /* Input capacity is threadNum + 1, so the reader can finish pre-training before the queue fills. */
     freeInputPool->setCapility(parameter.threadNum + 1);
@@ -119,8 +123,23 @@ int32_t PbgzEngine::init() {
         freeOutputPool->push(outPtr);
     }
 
-    PbgzManager::getInstance().setCurrentInputFile(
-        (parameter.inputFile == STDIN) ? std::string("<stdin>") : parameter.inputFile);
+    if (!parameter.libraryMode) {
+        PbgzManager::getInstance().setCurrentInputFile(
+            (parameter.inputFile == STDIN) ? std::string("<stdin>") : parameter.inputFile);
+    }
+
+    /* Embedded callers (htslib/samtools) supply their own IO; do not touch files. */
+    if (externalIO) {
+        if (ioReader != nullptr && ioReader->openIO() != 0) {
+            LOG_ERROR("External input IO open failed.");
+            return -1;
+        }
+        if (ioWriter != nullptr && ioWriter->openIO() != 0) {
+            LOG_ERROR("External output IO open failed.");
+            return -1;
+        }
+        return 0;
+    }
 
     if (parameter.inputFile == STDIN) {
         ioReader = MemoryUtil::safeNewClass<PipeReader>();
@@ -153,6 +172,18 @@ int32_t PbgzEngine::init() {
     ioReader->openIO();
 
     if (parameter.outputFile == STDOUT) {
+#if !defined(_WIN32)
+        if (writesPbgzContainer()) {
+            /* A pbgz container needs to seek back to patch its dynamic-meta
+               offset; stage stdout instead of failing on a pipe. */
+            if (parameter.isMakeIndex && !parameter.libraryMode && !parameter.quiet) {
+                fprintf(stderr, "pbgz: index generation is disabled when writing to stdout.\n");
+            }
+            parameter.isMakeIndex = false;
+            ioWriter = MemoryUtil::safeNewClass<StagedPipeWriter>();
+            LOG_INFO("Create StagedPipeWriter.");
+        } else
+#endif
         if(parameter.isDecToGZ) {
             ioWriter = MemoryUtil::safeNewClass<GzPipeWriter>(parameter.threadNum);
             LOG_INFO("Create GzPipeWriter.");
@@ -176,7 +207,7 @@ int32_t PbgzEngine::init() {
     ioWriter->openIO();
 
     /* Register the output file for cleanup on abnormal exit. */
-    if (parameter.outputFile != STDOUT && parameter.outputFile != "-") {
+    if (!parameter.libraryMode && parameter.outputFile != STDOUT && parameter.outputFile != "-") {
         PbgzManager::getInstance().addOutputFile(parameter.outputFile);
     }
 
@@ -184,7 +215,10 @@ int32_t PbgzEngine::init() {
 }
 
 int32_t PbgzEngine::start() {
-    printHeadInfo();
+    pbgz_ctx::Scope scope(runtimeContext.get());
+    if (!parameter.quiet) {
+        printHeadInfo();
+    }
     Timer costTimer(true);
     const std::chrono::steady_clock::time_point profWall0 = std::chrono::steady_clock::now();
 
@@ -241,6 +275,11 @@ int32_t PbgzEngine::start() {
         if (writeThread.joinable()) {
             writeThread.join();
         }
+        /* Close the output stream on the error path too: embedded readers block on
+           this EOF to distinguish a failed engine from a still-running one. */
+        if (ioWriter != nullptr) {
+            ioWriter->closeIO();
+        }
         return ret;
     }
 
@@ -267,6 +306,11 @@ int32_t PbgzEngine::start() {
         if (writeThread.joinable()) {
             writeThread.join();
         }
+        /* Close the output stream on the error path too: embedded readers block on
+           this EOF to distinguish a failed engine from a still-running one. */
+        if (ioWriter != nullptr) {
+            ioWriter->closeIO();
+        }
         return ret;
     }
 
@@ -287,7 +331,9 @@ int32_t PbgzEngine::start() {
 
     // Write end marker
     outputDataPool->push(nullptr);
-    writeThread.join();
+    if (writeThread.joinable()) {
+        writeThread.join();
+    }
 
     /* Flush and check the output here; closeIO is idempotent. */
     if (ioWriter != nullptr) {
@@ -307,7 +353,9 @@ int32_t PbgzEngine::start() {
         return -1;
     }
 
-    printTailInfo(costTimer);
+    if (!parameter.quiet) {
+        printTailInfo(costTimer);
+    }
     
     {
         const double wallSec = std::chrono::duration<double>(
@@ -391,6 +439,10 @@ int64_t PbgzEngine::readBlocks(BlockReader* blockReader) {
     BlockType fileType = TYPE_UNKNOW;
     int64_t ret = 0;
     do {
+        if (stopRequested.load()) {
+            ret = 0;
+            break;
+        }
         ret = readOneBlock(blockReader, fileType);
     } while(ret > 0 || ret == -2);
 
@@ -432,14 +484,20 @@ bool PbgzEngine::offerAuxBlock(RoughIOBlock* blockPtr, int64_t packageIndex) {
 }
 
 int32_t PbgzEngine::startWriteTask() {
-    auto writerTask = [this]() -> int32_t {
+    /* Create the writer on the caller thread: a failure can be returned before any
+       producer/worker is started, instead of terminating the process or leaving the
+       pipeline to deadlock on a dead writer. */
+    BlockWriter* blockWriter = createBlockWriter();
+    if (blockWriter == nullptr) {
+        LOG_ERROR("Create block writer failed.");
+        taskFailed.store(true);
+        return -1;
+    }
+
+    auto writerTask = [this, blockWriter]() mutable -> int32_t {
+        pbgz_ctx::Scope scope(runtimeContext.get());
         pthread_setname_np(pthread_self(), "writetask");
         PBGZ_PROF_SCOPE(pbgzprof::WRITE_TOTAL);
-        BlockWriter* blockWriter = createBlockWriter();
-        if (blockWriter == nullptr) {
-            PbgzManager::getInstance().exitProc(-1, "Inner error");
-            return -1;
-        }
 
         while (true) {
             RoughIOBlock* outBlockPtr = nullptr;
@@ -546,6 +604,7 @@ int64_t PbgzEngine::emitSyncAuxBlock(RoughIOBlock* block) {
 
 int32_t PbgzEngine::startWorkTask() {
     auto coderTask = [this](int32_t id) {
+        pbgz_ctx::Scope scope(runtimeContext.get());
         pthread_setname_np(pthread_self(), std::string("codertask_").append(std::to_string(id)).c_str());
         PBGZ_PROF_SCOPE(pbgzprof::CODER_TOTAL);
 

@@ -1022,17 +1022,54 @@ uint32_t CodecSelector::extractFastqFieldSamples(RoughIOBlock* block,
     return reader.scannedBytes();
 }
 
-/* Whether the QUAL prior is worth writing: a fixed cost versus a benefit that grows
-   with total QUAL volume. Unknown input size writes; the threshold is the break-even. */
-static bool qualPriorPaysOff(uint64_t qualSampleBytes, uint64_t scannedBytes, uint64_t inputTotalBytes)
+uint64_t CodecSelector::qualPriorMinTotalBytes()
 {
     /* Break-even total QUAL volume, taken at the high end of the measured range so the
        prior is never written at a loss. Size trade-off only. */
-    const uint64_t QUAL_PRIOR_MIN_TOTAL = 150ull * 1024ull * 1024ull;
+    static constexpr uint64_t kDefault = 150ull * 1024ull * 1024ull;
+    const char* env = getenv("PBGZ_QUAL_PRIOR_MIN_BYTES");
+    if (env != nullptr && *env != '\0') {
+        char* end = nullptr;
+        const unsigned long long parsed = strtoull(env, &end, 10);
+        if (end != env) {
+            return (uint64_t)parsed;
+        }
+    }
+    return kDefault;
+}
+
+bool CodecSelector::qualPriorPaysOffAt(double qualShare, uint64_t inputBytes)
+{
+    if (qualShare <= 0.0 || inputBytes == 0) {
+        return false;
+    }
+    const double estimated = qualShare * (double)inputBytes;
+    return estimated >= (double)qualPriorMinTotalBytes();
+}
+
+/* Whether the QUAL prior is worth writing: a fixed cost versus a benefit that grows
+   with total QUAL volume. When the input size is unknown the decision is deferred:
+   the caller publishes the prior only after the observed volume covers the cost. */
+static bool qualPriorPaysOff(uint64_t qualSampleBytes, uint64_t scannedBytes,
+                             uint64_t inputTotalBytes, double* shareOut, bool* deferredOut)
+{
+    if (shareOut != nullptr) {
+        *shareOut = (scannedBytes > 0)
+                        ? (double)qualSampleBytes / (double)scannedBytes
+                        : 0.0;
+    }
+    if (deferredOut != nullptr) {
+        *deferredOut = false;
+    }
 
     if (inputTotalBytes == 0 || scannedBytes == 0) {
-        LOG_INFO("Input size unknown, keep QUAL prior.");
-        return true;
+        /* No total to extrapolate from (pipe/bridge): keep collecting and decide once
+           enough QUAL has actually gone past. */
+        if (deferredOut != nullptr) {
+            *deferredOut = (shareOut != nullptr && *shareOut > 0.0);
+        }
+        LOG_INFO("Input size unknown, defer QUAL prior decision to observed volume.");
+        return (deferredOut != nullptr) ? *deferredOut : false;
     }
 
     const double qualShare = (double)qualSampleBytes / (double)scannedBytes;
@@ -1040,9 +1077,10 @@ static bool qualPriorPaysOff(uint64_t qualSampleBytes, uint64_t scannedBytes, ui
 
     LOG_INFO("Estimated total QUAL %llu bytes (share %.4f of %llu), prior threshold %llu.",
              (unsigned long long)estimatedQual, qualShare,
-             (unsigned long long)inputTotalBytes, (unsigned long long)QUAL_PRIOR_MIN_TOTAL);
+             (unsigned long long)inputTotalBytes,
+             (unsigned long long)CodecSelector::qualPriorMinTotalBytes());
 
-    return estimatedQual >= QUAL_PRIOR_MIN_TOTAL;
+    return estimatedQual >= CodecSelector::qualPriorMinTotalBytes();
 }
 
 /* Run the independent per-field trials in parallel on the idle cores. The verdict
@@ -2559,9 +2597,16 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
     info.scannedBytes = extractSamFieldSamples(block, fieldBufs, fieldLines, trialSampleTarget(), mode);
 
     /* Decided before the trials: when the QUAL prior is written it also defines the
-       fcv2 Huffman tree, so the QUAL trial must use the same tree as the encoder. */
-    const bool qualPriorExpected = qualPriorPaysOff(fieldBufs[SAM_QUAL].size(),
-                                                    info.scannedBytes, inputTotalBytes);
+       fcv2 Huffman tree, so the QUAL trial must use the same tree as the encoder.
+       Fast mode packs BAM columns, so there is no SAM text to sample a prior from. */
+    double qualShare = 0.0;
+    bool qualPriorDeferred = false;
+    const bool qualPriorExpected =
+        (mode != PBGZ_MODE_FAST) &&
+        qualPriorPaysOff(fieldBufs[SAM_QUAL].size(), info.scannedBytes, inputTotalBytes,
+                         &qualShare, &qualPriorDeferred);
+    info.qualPriorShare = qualShare;
+    info.qualPriorDeferred = qualPriorDeferred;
     /* Target scenario: short reads, every sampled read unmapped. */
     const bool samTargetLike = samSampleTargetLike(block, trialSampleTarget());
 
@@ -2799,8 +2844,14 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
     const std::vector<std::vector<LineSample>>& fieldLines = samples.fieldLines;
 
     /* Same pre-trial decisions as analyzeSam, now derived directly from the columns. */
-    const bool qualPriorExpected = qualPriorPaysOff(fieldBufs[SAM_QUAL].size(),
-                                                    info.scannedBytes, inputTotalBytes);
+    double qualShare = 0.0;
+    bool qualPriorDeferred = false;
+    const bool qualPriorExpected =
+        (mode != PBGZ_MODE_FAST) &&
+        qualPriorPaysOff(fieldBufs[SAM_QUAL].size(), info.scannedBytes, inputTotalBytes,
+                         &qualShare, &qualPriorDeferred);
+    info.qualPriorShare = qualShare;
+    info.qualPriorDeferred = qualPriorDeferred;
     const bool bamTargetLike = bamSampleTargetLike(*cols, sample, trialSampleTarget());
 
     info.fields.resize(SAM_FIELD_COUNT_SELECT);
@@ -2987,8 +3038,13 @@ int32_t CodecSelector::analyzeFastq(RoughIOBlock* block, uint64_t inputTotalByte
                                                  qualFreq, trialSampleTarget(), QUAL_PRIOR_TRAIN_MAX);
 
     /* Same pre-trial prior decision as the SAM side: the prior defines the fcv2 tree. */
+    double qualShare = 0.0;
+    bool qualPriorDeferred = false;
     const bool qualPriorExpected = qualPriorPaysOff(fieldBufs[FQ_QUAL].size(),
-                                                    info.scannedBytes, inputTotalBytes);
+                                                    info.scannedBytes, inputTotalBytes,
+                                                    &qualShare, &qualPriorDeferred);
+    info.qualPriorShare = qualShare;
+    info.qualPriorDeferred = qualPriorDeferred;
 
     info.fields.resize(FQ_FIELD_COUNT);
     uint64_t totalSample = 0;

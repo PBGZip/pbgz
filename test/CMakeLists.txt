@@ -20,20 +20,12 @@ set(THIRDPARTY_DIR ${CMAKE_SOURCE_DIR}/3rd_party)
 # silently not being compiled until someone happens to re-run cmake.
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/testcase/*.cpp)
 
-# Find all main project source files
-file(GLOB PBGZ_SOURCES ${CMAKE_SOURCE_DIR}/src/*.cpp
-                       ${CMAKE_SOURCE_DIR}/src/log/*.cpp
-                       ${CMAKE_SOURCE_DIR}/src/utils/*.cpp
-                       ${CMAKE_SOURCE_DIR}/src/farmhash/src/farmhash.cc
-)
-
-list(REMOVE_ITEM PBGZ_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
-
 # Add main test file
 set(TEST_MAIN ${CMAKE_CURRENT_SOURCE_DIR}/pbgz_test_main.cpp)
 
-# Generate test executable
-add_executable(pbgz_test ${TEST_MAIN} ${TEST_SOURCES} ${PBGZ_SOURCES} ${PBGZ_OPEN_SOURCES})
+# Generate test executable. Link the same pbgz_core the CLI uses so tests exercise
+# the library build, not a second independently compiled copy of the sources.
+add_executable(pbgz_test ${TEST_MAIN} ${TEST_SOURCES})
 
 # Keep the test's coder_factory.cpp on the same DotProd path as the pbgz binary.
 if(PBGZ_ARCH STREQUAL "arm64" AND PBGZ_CPU_HAS_DOTPROD)
@@ -55,6 +47,7 @@ add_executable(fcv2_model_roundtrip fcv2_model_roundtrip.cpp)
 # Include main project header files
 include_directories(${CMAKE_SOURCE_DIR}/src)
 include_directories(${CMAKE_SOURCE_DIR}/src/log)
+include_directories(${CMAKE_SOURCE_DIR}/include)
 include_directories(${CMAKE_SOURCE_DIR}/3rd_party/release/jsoncpp/include)
 include_directories(${CMAKE_SOURCE_DIR}/3rd_party/release/zstd/include)
 include_directories(${CMAKE_SOURCE_DIR}/3rd_party/release/hts/include)
@@ -67,6 +60,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/googletest/googlemock/include)
 
 # Link to libraries - Add PRIVATE keyword to match style with CoreServices linkage
 target_link_libraries(pbgz_test PRIVATE
+    pbgz_hts
+    pbgz_api
+    pbgz_core
     pbgz_coder
     ${THIRDPARTY_DIR}/release/jsoncpp/lib/libjsoncpp.a
     ${THIRDPARTY_DIR}/release/zstd/lib/libzstd.a

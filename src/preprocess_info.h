@@ -469,13 +469,22 @@ struct PreprocessInfo {
        CompressEngine::finalizePretrain). */
     bool qualPriorRequested;
 
+    /* QUAL bytes per scanned byte in the first sample; extrapolates the total QUAL
+       volume when the input size is known and drives the deferred decision when not. */
+    double qualPriorShare;
+
+    /* Input size unknown: start compressing immediately and publish the prior only
+       once the observed QUAL volume covers its fixed cost. */
+    bool qualPriorDeferred;
+
     /* Initializers follow the declaration order of the members. */
     PreprocessInfo() : fileType(TYPE_UNKNOW), state(PreprocessState::IDLE), sampleBytes(0), scannedBytes(0),
                        qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
                        qnameAffixSize(0), qnameQnameSize(0), qnameDedupSize(0), qnameTrialBytes(0), qnameTrialLines(0),
                        qnameConfirmBlocks(0), qnameInitialBlockId(UINT32_MAX), qnameConfirmed(true),
                        seqFastEligible(-1), seqChosenCoder(-1),
-                       inputTotalBytes(0), qualPriorRequested(false) {}
+                       inputTotalBytes(0), qualPriorRequested(false), qualPriorShare(0.0),
+                       qualPriorDeferred(false) {}
 
     void reset(BlockType type)
     {
@@ -487,6 +496,8 @@ struct PreprocessInfo {
         qualPriorSnapshot.clear();
         qualPriorTrainingBytes = 0;
         qualPriorRequested = false;
+        qualPriorShare = 0.0;
+        qualPriorDeferred = false;
         posPriorSnapshot.clear();
         seqMatchCoder.store(-1, std::memory_order_relaxed);
         seqSplitMode.store(-1, std::memory_order_relaxed);
@@ -603,6 +614,10 @@ struct PreprocessInfo {
     bool wantQualPrior() const { return qualPriorRequested; }
 
     void setQualPriorRequested(bool v) { qualPriorRequested = v; }
+
+    double qualSampleShare() const { return qualPriorShare; }
+
+    bool isQualPriorDeferred() const { return qualPriorDeferred; }
 
     const std::vector<uint8_t>& qualPrior() const
     {

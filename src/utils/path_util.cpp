@@ -9,6 +9,7 @@
  * text, including Section 2 (NO CLAUDE EXCLUSION).
  */
 
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
@@ -160,6 +161,14 @@ namespace PathUtil {
             LOG_ERROR("File %s open failed.", fileName.c_str());
             return 0;
         }
+        /* The trailer is only meaningful for a gzip stream. Without this check a
+           plain text file's last four bytes are read as ISIZE. */
+        uint8_t magic[2] = {0};
+        if (2 != fread(magic, 1, sizeof(magic), fp) ||
+            magic[0] != 0x1f || magic[1] != 0x8b) {
+            fclose(fp);
+            return 0;
+        }
         uint8_t trailer[4] = {0};
         const bool readOk = (0 == fseek(fp, (long)(fileSize - 4), SEEK_SET)) &&
                             (4 == fread(trailer, 1, 4, fp));
@@ -178,6 +187,96 @@ namespace PathUtil {
             return 0;
         }
         return (int64_t)isize;
+    }
+
+    int64_t estimateGzUncompressedSize(const std::string& fileName, uint64_t sampleBytes) {
+        struct stat st;
+        if (0 != stat(fileName.c_str(), &st) || st.st_size <= 0) {
+            return 0;
+        }
+        const int64_t fileSize = st.st_size;
+        FILE* fp = fopen(fileName.c_str(), "rb");
+        if (fp == nullptr) {
+            return 0;
+        }
+        if (sampleBytes == 0 || sampleBytes > (uint64_t)fileSize) {
+            sampleBytes = (uint64_t)fileSize;
+        }
+
+        uint64_t isizeSum = 0;
+        uint64_t compressed = 0;
+        bool readError = false;
+        while (compressed < sampleBytes) {
+            const int64_t memberStart = (int64_t)compressed;
+            if (memberStart + 18 > fileSize) {
+                break;
+            }
+            if (0 != fseeko(fp, (off_t)memberStart, SEEK_SET)) {
+                readError = true;
+                break;
+            }
+            uint8_t head[12];
+            if (12 != fread(head, 1, 12, fp)) {
+                readError = true;
+                break;
+            }
+            /* BGZF is gzip with an FEXTRA block holding BC (BSIZE). Plain gzip
+               members have no such field and are not handled here. */
+            if (head[0] != 0x1f || head[1] != 0x8b || head[2] != 8 || (head[3] & 0x04) == 0) {
+                break;
+            }
+            const uint32_t xlen = (uint32_t)head[10] | ((uint32_t)head[11] << 8);
+            std::vector<uint8_t> extra(xlen);
+            if (xlen != 0 && fread(extra.data(), 1, xlen, fp) != xlen) {
+                readError = true;
+                break;
+            }
+            uint32_t bsize = 0;
+            bool haveBsize = false;
+            for (uint32_t i = 0; i + 4 <= xlen;) {
+                const uint32_t subLen = (uint32_t)extra[i + 2] | ((uint32_t)extra[i + 3] << 8);
+                if (extra[i] == 'B' && extra[i + 1] == 'C' && subLen == 2 && i + 6 <= xlen) {
+                    bsize = (uint32_t)extra[i + 4] | ((uint32_t)extra[i + 5] << 8);
+                    haveBsize = true;
+                }
+                i += 4 + subLen;
+            }
+            if (!haveBsize) {
+                break;
+            }
+            const uint64_t memberLen = (uint64_t)bsize + 1;
+            if (memberLen < 18 || (uint64_t)memberStart + memberLen > (uint64_t)fileSize) {
+                readError = true;
+                break;
+            }
+            /* ISIZE is the last 4 bytes of every member (after CRC32). */
+            if (0 != fseeko(fp, (off_t)((uint64_t)memberStart + memberLen - 4), SEEK_SET) ||
+                4 != fread(head, 1, 4, fp)) {
+                readError = true;
+                break;
+            }
+            isizeSum += (uint32_t)head[0] | ((uint32_t)head[1] << 8) |
+                        ((uint32_t)head[2] << 16) | ((uint32_t)head[3] << 24);
+            compressed += memberLen;
+        }
+        fclose(fp);
+
+        /* No member was understood: not BGZF, or not a gzip stream at all. */
+        if (compressed == 0) {
+            return 0;
+        }
+        if (readError && compressed < sampleBytes / 2) {
+            /* A truncated head sample is not a reliable ratio sample. */
+            return 0;
+        }
+        if (compressed >= (uint64_t)fileSize) {
+            return (int64_t)isizeSum;
+        }
+        const double ratio = (double)isizeSum / (double)compressed;
+        if (ratio <= 0.0) {
+            return 0;
+        }
+        return (int64_t)((double)fileSize * ratio);
     }
 
     bool isGzFile(const std::string& fileName) {

@@ -140,6 +140,14 @@ public:
 
     bool loadFromFile(const std::string& fileName);
 
+    /* Per-chromosome mapped/unmapped counts for samtools idxstats. The sidecar
+       is written next to .pbgzi; old 5-column indexes simply have no sidecar. */
+    void addStat(uint16_t chrIndex, bool mapped);
+    void addNoCoord();
+    void dumpStatsToFile(const std::string& fileName) const;
+    bool loadStatsFromFile(const std::string& fileName);
+    void clearStats();
+
     const std::map<uint16_t, std::vector<SamIndexItem>>& getSamIndexList() const {
         return samIndexList;
     }
@@ -165,4 +173,8 @@ private:
     std::map<uint16_t, std::vector<SamIndexItem>> samIndexList;
     bool buildMode = false;
     std::map<uint32_t, std::vector<BlockIndexRow>> blockIndex;
+
+    std::map<uint16_t, std::pair<uint64_t, uint64_t>> stats; // mapped, unmapped
+    uint64_t noCoord = 0;
+    mutable std::mutex statsMutex;
 };

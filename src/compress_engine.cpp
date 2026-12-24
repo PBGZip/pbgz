@@ -22,6 +22,7 @@
 #include "field_coder_config.h"
 #include "pbgz_index.h"   /* SamIndex / BlockPosition, used by the index paths below */
 #include "sam_info.h"
+#include "pbgz_context.h"
 
 /* Diagnostic switch: when true the BAM path always uses the structured columns
    (the binary fallback is skipped) so structured-only sizes can be measured. */
@@ -154,7 +155,9 @@ void CompressEngine::startSamOptionPlan(RoughIOBlock* blockPtr)
     }
     try {
         optionPlanThread = std::thread([&plan, buffer = std::move(buffer),
-                                        npos = std::move(npos), ref, mode]() mutable {
+                                        npos = std::move(npos), ref, mode,
+                                        ctx = runtimeContext.get()]() mutable {
+            pbgz_ctx::Scope scope(ctx);
             std::unordered_map<std::string, std::string> layout;
             buildSamOptionPlan(buffer.data(), (uint32_t)buffer.size(), npos, ref, mode, layout);
             {
@@ -402,6 +405,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                 if (warmupScratch != nullptr) {
                     warmupBinaryThread = std::thread(
                         [this, inBlockPtr, scratch = warmupScratch.get(), &warmupBinaryOk]() {
+                            pbgz_ctx::Scope scope(runtimeContext.get());
                             BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
                             binary.setUpdateInputBlockType(false);
                             warmupBinaryOk = (binary.compress() == 0);
@@ -430,6 +434,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                 if (overlapScratch != nullptr) {
                     overlapBinaryThread = std::thread(
                         [this, inBlockPtr, scratch = overlapScratch.get(), &overlapBinaryOk]() {
+                            pbgz_ctx::Scope scope(runtimeContext.get());
                             BamRawBinaryCodecActuator binary(inBlockPtr, scratch, this);
                             binary.setUpdateInputBlockType(false);
                             overlapBinaryOk = (binary.compress() == 0);
@@ -876,6 +881,7 @@ void CompressEngine::renderStageDrain() {
 }
 
 void CompressEngine::renderWorker() {
+    pbgz_ctx::Scope scope(runtimeContext.get());
     pthread_setname_np(pthread_self(), "samrender");
     while (true) {
         RoughIOBlock* inBlockPtr = renderInputPool->get();
@@ -904,12 +910,28 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     }
 
     /* Total input length in the units the samples were taken in (uncompressed); 0 means
-       unknown (piped input). Only the reader thread knows it. */
+       unknown (piped input). Only the reader thread knows it.
+       A seekable BAM/BGZF input reports its *compressed* size, while the samples come
+       from the uncompressed blocks; extrapolating with the compressed size would
+       under-estimate the QUAL volume by the BGZF ratio (~4-6x for BAM). Estimate the
+       uncompressed size from the BGZF member headers instead. */
     uint64_t inputTotalBytes = 0;
     SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
     if (fileReader != nullptr && fileReader->getFileSize() > 0) {
-        inputTotalBytes = (uint64_t)fileReader->getFileSize();
-    } else if (parameter.inputFile != STDIN) {
+        const uint64_t rawSize = (uint64_t)fileReader->getFileSize();
+        int64_t uncompressed = 0;
+        if (!parameter.libraryMode && parameter.inputFile != STDIN) {
+            uncompressed = PathUtil::estimateGzUncompressedSize(parameter.inputFile);
+            if (uncompressed <= 0) {
+                uncompressed = PathUtil::getGzUncompressedSize(parameter.inputFile);
+            }
+        }
+        inputTotalBytes = (uncompressed > 0) ? (uint64_t)uncompressed : rawSize;
+        if (uncompressed > 0 && parameter.verbose) {
+            LOG_INFO("Input length estimated at %lld bytes uncompressed.", (long long)uncompressed);
+        }
+    } else if (!parameter.libraryMode && ioReader != nullptr &&
+               parameter.inputFile != STDIN) {
         const int64_t uncompressed = PathUtil::getGzUncompressedSize(parameter.inputFile);
         if (uncompressed > 0) {
             inputTotalBytes = (uint64_t)uncompressed;
@@ -1032,14 +1054,23 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
        until the prior is trained: blocks before publication simply omit the prior,
        and the prior block is emitted inline before any block that uses it. */
     if (preprocessInfo.wantQualPrior()) {
-        pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
         pretraining = true;
         pretrainBlockCount = 0;
-        if (inputTotalBytes == 0) {
+        if (preprocessInfo.isQualPriorDeferred()) {
+            /* Input length unknown: compress immediately and publish the prior later,
+               once the observed QUAL volume has amortised its fixed cost. Blocks that
+               start before publication are coded without it and say so in their meta. */
             priorDeferred = true;
+            deferredInputBytes = 0;
             preprocessInfo.markDone();
             signalPriorSettled();
+            if (parameter.verbose) {
+                fprintf(stderr, "[pipeline] QUAL prior deferred until %.1f MB of QUAL\n",
+                        (double)CodecSelector::qualPriorMinTotalBytes() / 1e6);
+            }
+            return;
         }
+        pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
         return;
     }
 
@@ -1059,6 +1090,19 @@ void CompressEngine::pretrainBlockProc(RoughIOBlock* blockPtr) {
     if (!pretraining) {
         return;
     }
+    if (priorDeferred) {
+        deferredInputBytes += (uint64_t)blockPtr->getTotalDataLen();
+        /* Raw BAM blocks are rendered later and cannot be sampled here; structured
+           BAM columns and SAM/FASTQ text blocks are sampled in place. */
+        if (!blockPtr->isRawBam()) {
+            CodecSelector::accumulateQualPrior(blockPtr, qualPriorAccum);
+        }
+        if (CodecSelector::qualPriorPaysOffAt(preprocessInfo.qualSampleShare(),
+                                              deferredInputBytes)) {
+            finalizePretrain(false);
+        }
+        return;
+    }
     ++pretrainBlockCount;
     CodecSelector::accumulateQualPrior(blockPtr, qualPriorAccum);
     if (pretrainBlockCount >= pretrainTarget || qualPriorAccum.full()) {
@@ -1074,13 +1118,17 @@ void CompressEngine::finalizePretrain(bool atEof) {
         return;
     }
     pretraining = false;
-    if (priorDeferred && atEof) {
-        /* The input ended before the pretrain window filled: the prior would never
-           be referenced by a later block, so do not emit a dead aux block. */
+    if (priorDeferred &&
+        (atEof || !CodecSelector::qualPriorPaysOffAt(preprocessInfo.qualSampleShare(),
+                                                     deferredInputBytes))) {
         qualPriorAccum = {};
         priorDeferred = false;
         preprocessInfo.markDone();
         signalPriorSettled();
+        if (parameter.verbose) {
+            fprintf(stderr, "[pipeline] QUAL prior dropped (%s)\n",
+                    atEof ? "end of input" : "volume below break-even");
+        }
         return;
     }
     priorDeferred = false;
@@ -1093,6 +1141,23 @@ void CompressEngine::finalizePretrain(bool atEof) {
     const FieldCodecSelection* qualSel =
         (preprocessInfo.fields.size() > (size_t)qualFieldIdx)
             ? &preprocessInfo.fields[qualFieldIdx] : nullptr;
+    /* Only coder_fcv2 consumes the snapshot. The multi-block confirmation may have
+       replaced the first-block verdict while pretraining was running; emitting an
+       unreferenced prior block would only cost bytes. */
+    const int32_t qualOverride = preprocessInfo.qualCoder();
+    const bool qualUsesFcv2 =
+        (qualOverride >= 0)
+            ? (qualOverride == (int32_t)CoderType::FCV2)
+            : (qualSel != nullptr && qualSel->selectedCoder == CoderType::FCV2);
+    if (!qualUsesFcv2) {
+        qualPriorAccum = {};
+        preprocessInfo.markDone();
+        signalPriorSettled();
+        if (parameter.verbose) {
+            fprintf(stderr, "[pipeline] QUAL prior dropped (fcv2 not selected)\n");
+        }
+        return;
+    }
     if (qualSel != nullptr && qualSel->selectedCoder == CoderType::FCV2) {
         qualParams = qualSel->fcv2Params;   /* same tier as the compression side, or the prior is unusable */
     }
@@ -1238,7 +1303,9 @@ void CompressEngine::flushIndexBlock(uint32_t blockId) {
     }
     if (!indexFileOpened) {
         indexFileOpened = true;
-        indexFileName = parameter.outputFile + ".pbgzi";
+        indexFileName = parameter.indexFile.empty()
+                            ? parameter.outputFile + ".pbgzi"
+                            : parameter.indexFile;
         if (PathUtil::fileExists(indexFileName)) {
             PathUtil::removeFile(indexFileName);
         }
@@ -1282,7 +1349,10 @@ void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
     }
     if (parameter.isMakeIndex) {
         std::string path = indexFileName.empty()
-                               ? (parameter.outputFile + ".pbgzi") : indexFileName;
+                               ? (parameter.indexFile.empty()
+                                      ? parameter.outputFile + ".pbgzi"
+                                      : parameter.indexFile)
+                               : indexFileName;
         if (!indexFileOpened) {
             if (PathUtil::fileExists(path)) {
                 PathUtil::removeFile(path);
@@ -1297,8 +1367,18 @@ void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
            discard the partial index, matching the previous all-or-nothing result. */
         PathUtil::removeFile(indexFileName);
     }
+    if (parameter.isMakeIndex && indexFileOpened) {
+        const std::string statsIndex = indexFileName.empty()
+                                           ? (parameter.indexFile.empty()
+                                                  ? parameter.outputFile + ".pbgzi"
+                                                  : parameter.indexFile)
+                                           : indexFileName;
+        SamIndex::getInstance().updateFileOffsetsFromBlockPosition();
+        SamIndex::getInstance().dumpStatsToFile(statsIndex + ".stats");
+    }
     if (indexFileOpened) {
         SamIndex::getInstance().clear();
+        SamIndex::getInstance().clearStats();
         indexFileOpened = false;
     }
 }
@@ -1310,6 +1390,7 @@ int32_t CompressEngine::startEnginePreProc() {
         fprintf(stderr, "The -i (index) parameter is only valid for SAM/BAM files.\n");
         return -1;
     }
+    SamIndex::getInstance().clearStats();
     if (parameter.isMakeIndex) {
         SamIndex::getInstance().beginBuild();
     }
@@ -1327,10 +1408,17 @@ bool CompressEngine::initReference() {
     if (pRefGene) {
         pRefGene->setNiFile(parameter.niIndexFile);
         /* SAM/BAM need only the reference base sequence, so skip the read-mapping
-           index; piped input falls back to the conservative makeIndex path. */
+           index; piped input falls back to the conservative makeIndex path.
+           In library mode inputFile is the output path, so use the declared source
+           type (the bridge sets BAM) instead of probing that path. */
+        BlockType sourceType = TYPE_UNKNOW;
+        if (parameter.srcFileType != 0) {
+            sourceType = (BlockType)parameter.srcFileType;
+        } else {
+            sourceType = BlockUtil::detectInputFileType(parameter.inputFile);
+        }
         const bool needIndex =
-            (parameter.inputFile == STDIN) ||
-            !BlockUtil::isSAMBlock(BlockUtil::detectInputFileType(parameter.inputFile));
+            (parameter.inputFile == STDIN) || !(sourceType == SAM || sourceType == BAM);
         /* --refunpack (-n) does not pack the reference, so a BAM/SAM run can read the
            NI squash on demand instead of loading it whole. */
         pRefGene->setDemandMode(parameter.isUnpackRef && !needIndex);
@@ -1521,13 +1609,17 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
     baseFileMeta.setMetaData("block_size", getBlockSize());
 
     /* Source file type: lets the decompressor decide between loading the reference
-       squash (SAM/BAM) and building the read-mapping index (FASTQ). */
-    if (parameter.inputFile != STDIN) {
-        const BlockType srcType = BlockUtil::detectInputFileType(parameter.inputFile);
-        if (srcType == BINARY || srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3 ||
-            srcType == SAM || srcType == BAM) {
-            baseFileMeta.setMetaData("srcFileType", (Json::Value::UInt)srcType);
-        }
+       squash (SAM/BAM) and building the read-mapping index (FASTQ). Embedded callers
+       (htslib, record streams) have no usable input file name and set it explicitly. */
+    BlockType srcType = TYPE_UNKNOW;
+    if (parameter.srcFileType != 0) {
+        srcType = (BlockType)parameter.srcFileType;
+    } else if (parameter.inputFile != STDIN) {
+        srcType = BlockUtil::detectInputFileType(parameter.inputFile);
+    }
+    if (srcType == BINARY || srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3 ||
+        srcType == SAM || srcType == BAM) {
+        baseFileMeta.setMetaData("srcFileType", (Json::Value::UInt)srcType);
     }
 
     if (pRefGene != nullptr) {
@@ -1561,8 +1653,8 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
     }
 
     if (pRefGene != nullptr) {
-        const BlockType srcType = preprocessInfo.fileType;
-        if (srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3) {
+        const BlockType blockType = preprocessInfo.fileType;
+        if (blockType == FASTQ_GEN2 || blockType == FASTQ_GEN3) {
             markReferenceUsed();
         }
     }

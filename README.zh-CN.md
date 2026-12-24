@@ -37,6 +37,7 @@
   - `compress`：压缩文件为 PBGZ 归档
   - `decompress`：还原原始文件（支持解压为 gzip 或 BAM）
   - `index`：为 SAM/BAM PBGZ 归档创建 `.pbgzi` 比对索引
+  - `stats`：按数据系列或按块显示压缩统计
   - `sort`：对 SAM/BAM 文件排序
   - `makeref`：从 FASTA 文件构建可复用的 `.ni` 参考索引
 
@@ -145,6 +146,12 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ## 使用指南
 
+### samtools 支持
+
+打过补丁的 samtools/htslib（1.23.1、1.24.1 或 1.25）可以直接读写 `.pbgz`；构建脚本会按版本自动选择补丁。使用 `integration/htslib-pbgz/build-samtools-pbgz.sh` 构建，完整命令说明见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md)。
+
+查看压缩统计可使用 `pbgz stats file.pbgz`，或打过补丁的 `samtools pbgz-size file.pbgz`，详见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) 第 6 节。
+
 ### 基本用法
 
 PBGZ 采用子命令设计，支持五种主要操作：压缩、解压、创建索引、SAM/BAM 排序和创建参考索引。
@@ -155,6 +162,7 @@ pbgz help                    # 显示通用帮助
 pbgz help compress           # 显示压缩命令帮助
 pbgz help decompress         # 显示解压命令帮助
 pbgz help index              # 显示索引命令帮助
+pbgz help stats              # 显示统计命令帮助
 pbgz help sort               # 显示排序命令帮助
 pbgz help makeref            # 显示 makeref 命令帮助
 
@@ -185,7 +193,7 @@ pbgz compress input.fastq -O /output/directory/
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
 
-压缩模式：`-m archive`（默认）追求最高压缩率；`-m fast` 对 BAM 使用结构化列路径，速度更快但体积略大。
+压缩模式：`-m archive`（默认）追求最高压缩率；`-m fast` 使用更快的编码档位，速度更快但体积略大。BAM 输入在两种模式下都使用结构化 BAM 列编码（不转换为 SAM）。
 
 #### 解压文件
 
@@ -270,6 +278,23 @@ pbgz sort input.bam -O /output        # 生成 input.sort.bam
 pbgz sort input.sam -b -o sorted.bam
 ```
 
+#### 查看压缩统计 (stats)
+
+```bash
+pbgz stats input.pbgz       # 按数据系列汇总压缩前/后大小、压缩率、编码器
+pbgz stats input.pbgz -v    # 按编码器展开
+pbgz stats input.pbgz -B    # 查看每个块
+```
+
+支持 pbgz 的 samtools 也提供相同统计：
+
+```bash
+samtools pbgz-size input.pbgz
+samtools pbgz-size -v input.pbgz
+```
+
+列定义和示例见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) 第 6 节。
+
 ### 命令行参数说明
 
 #### 压缩参数 (compress)
@@ -280,7 +305,7 @@ pbgz sort input.sam -b -o sorted.bam
 - `-n, --refunpack`: 不将压缩后的参考序列打包进归档；解压时需要提供参考基因组
 - `-t, --threads`: 指定线程数（1-1024，默认为CPU核心数）
 - `-l, --level`: 压缩级别（1-9，1最快，9压缩比最好，默认5）
-- `-m, --mode`: 压缩模式：`archive`（默认，最高压缩率）或 `fast`（BAM 结构化列路径）
+- `-m, --mode`: 压缩模式：`archive`（默认，最高压缩率）或 `fast`（更快档位；BAM 在两种模式下均使用结构化列）
 - `-e, --remove`: 压缩成功后删除原文件
 - `-f, --force`: 强制覆盖输出文件
 - `-i, --index`: 压缩时创建 `.pbgzi` 索引（仅 SAM/BAM）

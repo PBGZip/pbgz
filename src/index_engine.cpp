@@ -139,6 +139,7 @@ PbgzEngine::BlockIntake IndexEngine::intakeBlock(BlockReader* /*blockReader*/, R
 }
 
 int32_t IndexEngine::startEnginePreProc() {
+    SamIndex::getInstance().clearStats();
     streamingIndex = true;
     SamIndex::getInstance().beginBuild();
     return 0;
@@ -175,6 +176,13 @@ void IndexEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblock
 
 int32_t IndexEngine::startEnginePostProc() {
     if (streamingIndex) {
+        /* Index statistics live in a sidecar so idxstats can be answered without a
+           full scan. Old indexes simply have no .stats file and fall back. */
+        std::string indexFileName = parameter.outputFile;
+        if (!indexFileName.empty()) {
+            SamIndex::getInstance().dumpStatsToFile(indexFileName + ".stats");
+        }
+        SamIndex::getInstance().clearStats();
         return 0;
     }
     SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
@@ -245,6 +253,14 @@ int32_t IndexEngine::startEnginePostProc() {
     outputDataPool->push(outputPtr);
 
     SamIndex::getInstance().clear();
+
+    /* Index statistics live in a sidecar so idxstats can be answered without a
+       full scan. Old indexes simply have no .stats file and fall back. */
+    std::string indexFileName = parameter.outputFile;
+    if (!indexFileName.empty()) {
+        SamIndex::getInstance().dumpStatsToFile(indexFileName + ".stats");
+    }
+    SamIndex::getInstance().clearStats();
 
     return 0;
 }

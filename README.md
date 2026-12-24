@@ -37,6 +37,7 @@
   - `compress` – compress a file into a PBGZ archive
   - `decompress` – restore the original file (including decompression to gzip or BAM)
   - `index` – create a `.pbgzi` alignment index for a SAM/BAM PBGZ archive
+  - `stats` – show per-series or per-block compression statistics
   - `sort` – sort a SAM/BAM file
   - `makeref` – build a reusable `.ni` reference index from a FASTA file
 
@@ -145,6 +146,16 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ## Usage Guide
 
+### samtools Support
+
+A patched samtools/htslib (1.23.1, 1.24.1, or 1.25) can read and write `.pbgz` directly. The build script selects the matching patch by version. Build it with
+`integration/htslib-pbgz/build-samtools-pbgz.sh` and see
+[`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) for the full command guide.
+
+For compression statistics use `pbgz stats file.pbgz` or the patched
+`samtools pbgz-size file.pbgz`; see section 6 of
+[`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md).
+
 ### Basic Usage
 
 PBGZ uses a subcommand design with five main operations: compression, decompression, index creation, SAM/BAM sorting, and reference index creation.
@@ -155,6 +166,7 @@ pbgz help                    # Display general help
 pbgz help compress           # Display compression command help
 pbgz help decompress         # Display decompression command help
 pbgz help index              # Display index command help
+pbgz help stats              # Display stats command help
 pbgz help sort               # Display sort command help
 pbgz help makeref            # Display makeref command help
 
@@ -185,7 +197,7 @@ pbgz compress input.fastq -O /output/directory/
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
 
-Compression modes: `-m archive` (default) keeps the highest compression ratio; `-m fast` uses the structured column path for BAM, which is quicker but slightly larger.
+Compression modes: `-m archive` (default) keeps the highest compression ratio; `-m fast` uses a faster profile, which is quicker but slightly larger. BAM input is encoded with structured BAM columns in both modes (without converting to SAM).
 
 #### Decompress Files
 
@@ -280,7 +292,7 @@ pbgz sort input.sam -b -o sorted.bam
 - `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
 - `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
 - `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
-- `-m, --mode`: Compression mode: `archive` (default, highest ratio) or `fast` (structured column path for BAM)
+- `-m, --mode`: Compression mode: `archive` (default, highest ratio) or `fast` (faster profile; both encode BAM as structured columns)
 - `-e, --remove`: Delete original file after successful compression
 - `-f, --force`: Force overwrite output file
 - `-i, --index`: Create a `.pbgzi` index during compression (SAM/BAM only)
@@ -389,7 +401,7 @@ pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
    - Level 7-9: Highest compression ratio, slower speed
 3. **Multi-threading**: Set appropriate thread count based on number of CPU cores
 4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`
-5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker BAM compression
+5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker compression (BAM uses structured columns in both)
 
 #### Decompression Optimization
 

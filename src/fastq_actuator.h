@@ -162,7 +162,7 @@ private:
     // SIMD-optimized N character counting methods
     static inline uint32_t countN_SSE2(const uint8_t* data, size_t length);
     static inline uint32_t countN_Unrolled(const uint8_t* data, size_t length);
-    static inline uint32_t countN_Optimized(const uint8_t* data, size_t length);
+    static uint32_t countN_Optimized(const uint8_t* data, size_t length);
 
 private:
     std::vector<uint8_t> idSplitSymbols;

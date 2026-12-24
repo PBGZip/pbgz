@@ -26,6 +26,7 @@
 #include "compress_engine.h"
 #include "index_engine.h"
 #include "sort_engine.h"
+#include "stat_engine.h"
 
 
 /*
@@ -86,6 +87,7 @@ static PbgzArg pbgzArgs =
     {'p', "position", required_argument, "sepecify the reference gene posision"},
     {'i', "index", no_argument, "make index"},
     {'s', "stat", no_argument, "show statistics data"},
+    {'B', "blocks", no_argument, "show per-block detail instead of the aggregated data-series table"},
     {'v', "verbose", no_argument, "show codec selection per field and compression speed (MB/s)"},
     {'m', "mode", required_argument, "<archive|fast> compression mode. archive: highest ratio, textual BAM/SAM path (default); fast: structured column path for BAM, quicker but slightly larger. use for compress"},
 };
@@ -524,6 +526,47 @@ public:
     }
 };
 
+class StatsCmdProc : public CommandProc {
+public:
+    StatsCmdProc(PbgzParameter& para) : CommandProc(para) {}
+
+    int32_t reconstructPorc() override {
+        if (parameter.inputFile.empty() || parameter.inputFile == "-" ||
+            parameter.inputFile == STDIN) {
+            fprintf(stderr, "pbgz stats requires a regular pbgz file.\n");
+            return -1;
+        }
+        parameter.inputFile = PathUtil::getAbsPath(parameter.inputFile);
+        if (parameter.outputFile.empty() || parameter.outputFile == "-") {
+            parameter.outputFile = STDOUT;
+        } else {
+            parameter.outputFile = PathUtil::getAbsPath(parameter.outputFile);
+        }
+        return 0;
+    }
+
+    int32_t startEngine() override {
+        if (parameter.outputFile != STDOUT) {
+            if (freopen(parameter.outputFile.c_str(), "w", stdout) == nullptr) {
+                fprintf(stderr, "pbgz stats: cannot open output '%s'\n",
+                        parameter.outputFile.c_str());
+                return 1;
+            }
+        }
+
+        PbgzParameter statPara = parameter;
+        statPara.outputFile = STDOUT;
+        statPara.libraryMode = true;
+        statPara.quiet = true;
+        statPara.threadNum = 1;
+        engine = MemoryUtil::safeNewClass<StatEngine>(statPara);
+        if (engine == nullptr || engine->init() != 0) {
+            return 1;
+        }
+        return engine->start() == 0 ? 0 : 1;
+    }
+};
+
 class SortCmdProc : public CommandProc {
 public:
     SortCmdProc(PbgzParameter& para) : CommandProc(para) {}
@@ -721,6 +764,14 @@ static std::vector<SubCommand> subCommands = {
         {'h', 'v', 'o', 'O', 'f', 't', 'g', 'G'},
         [](PbgzParameter& para) {
             return MemoryUtil::safeNewClass<IndexCmdProc>(para);
+        },
+    },
+    {
+        "stats",
+        "Show compression sizes, ratios and coders (cram-size style)",
+        {'h', 'v', 'B', 'o', 'f', 'g', 'G'},
+        [](PbgzParameter& para) {
+            return MemoryUtil::safeNewClass<StatsCmdProc>(para);
         },
     },
     {
@@ -999,6 +1050,9 @@ int main(int argc, char** argv) {
             break;
         case 's':
             parameter.showStat = true;
+            break;
+        case 'B':
+            parameter.statBlocks = true;
             break;
         case 'v':
             parameter.verbose = true;

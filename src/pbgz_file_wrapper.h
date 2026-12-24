@@ -41,6 +41,10 @@ public:
     /* Absolute start of the block most recently read by readDataBlock. */
     uint64_t getCurrentBlockStart() const { return currentBlockStart; }
 
+    /* Reposition the underlying stream (used by the region iterator). Discards
+       any prefetched bytes; only valid for seekable input. */
+    int32_t seekToOffset(uint64_t offset);
+
     /* Index of the pbgz package currently being read. */
     int32_t getCurrentFileIndex() const { return currentFileIndex; }
 

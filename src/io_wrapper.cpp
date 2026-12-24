@@ -671,6 +671,148 @@ PipeReader::~PipeReader() {
     }
 }
 
+#if !defined(_WIN32)
+int32_t StagedPipeWriter::openIO() {
+    closeIO();
+    closed_ = false;
+
+    const char* tmpdir = getenv("TMPDIR");
+    if (tmpdir == nullptr || *tmpdir == '\0') {
+        tmpdir = "/tmp";
+    }
+    const size_t tmplLen = strlen(tmpdir) + sizeof("/pbgz-stdout-XXXXXX");
+    char* tmpl = (char*)malloc(tmplLen);
+    if (tmpl == nullptr) {
+        latchWriteError(ENOMEM);
+        closed_ = true;
+        return -1;
+    }
+    snprintf(tmpl, tmplLen, "%s/pbgz-stdout-XXXXXX", tmpdir);
+    const int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        const int err = errno;
+        free(tmpl);
+        latchWriteError(err);
+        closed_ = true;
+        return -1;
+    }
+    close(fd);
+    tempPath_ = tmpl;
+    free(tmpl);
+
+    writer_ = std::make_unique<DefaultFileWriter>(tempPath_);
+    if (writer_->openIO() != 0) {
+        latchWriteError(writer_->getWriteError() != 0 ? writer_->getWriteError() : EIO);
+        writer_.reset();
+        unlink(tempPath_.c_str());
+        tempPath_.clear();
+        closed_ = true;
+        return -1;
+    }
+    return 0;
+}
+
+void StagedPipeWriter::closeIO() {
+    if (closed_) {
+        return;
+    }
+    closed_ = true;
+
+    if (writer_) {
+        writer_->closeIO();
+        if (writer_->getWriteError() != 0) {
+            latchWriteError(writer_->getWriteError());
+        }
+    }
+
+    if (!tempPath_.empty()) {
+        FILE* in = fopen(tempPath_.c_str(), "rb");
+        if (in == nullptr) {
+            latchWriteError(errno);
+        } else {
+            char buffer[1 << 16];
+            size_t n;
+            while ((n = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+                size_t off = 0;
+                while (off < n) {
+                    const ssize_t written = write(STDOUT_FILENO, buffer + off, n - off);
+                    if (written <= 0) {
+                        latchWriteError(written < 0 ? errno : EIO);
+                        break;
+                    }
+                    off += (size_t)written;
+                }
+                if (off < n) {
+                    break;
+                }
+            }
+            if (ferror(in) && getWriteError() == 0) {
+                latchWriteError(errno);
+            }
+            fclose(in);
+        }
+        unlink(tempPath_.c_str());
+        tempPath_.clear();
+    }
+    writer_.reset();
+}
+
+size_t StagedPipeWriter::writeIO(const void* pBuffer, size_t writeLen) {
+    if (!writer_) {
+        latchWriteError(EIO);
+        return 0;
+    }
+    const size_t n = writer_->writeIO(pBuffer, writeLen);
+    if (n != writeLen && getWriteError() == 0) {
+        latchWriteError(writer_->getWriteError() != 0 ? writer_->getWriteError() : EIO);
+    }
+    return n;
+}
+
+int32_t StagedPipeWriter::seekIO(uint64_t seekOffset, IOWhence whence) {
+    if (!writer_) {
+        latchWriteError(EIO);
+        return -1;
+    }
+    const int32_t rc = writer_->seekIO(seekOffset, whence);
+    if (rc != 0 && getWriteError() == 0) {
+        latchWriteError(writer_->getWriteError() != 0 ? writer_->getWriteError() : EIO);
+    }
+    return rc;
+}
+
+int32_t StagedPipeWriter::seekToEnd() {
+    return writer_ ? writer_->seekToEnd() : -1;
+}
+
+int32_t StagedPipeWriter::writeIOAt(size_t seekOffset, const void* pBuffer, size_t writeLen) {
+    if (!writer_) {
+        latchWriteError(EIO);
+        return -1;
+    }
+    const int32_t rc = writer_->writeIOAt(seekOffset, pBuffer, writeLen);
+    /* BufferedFileWriter returns the new logical size; 0 means failure. */
+    if (rc == 0 && getWriteError() == 0) {
+        latchWriteError(writer_->getWriteError() != 0 ? writer_->getWriteError() : EIO);
+    }
+    return rc;
+}
+
+void StagedPipeWriter::flushIO() {
+    if (writer_) {
+        writer_->flushIO();
+    }
+}
+
+size_t StagedPipeWriter::getCurrentPos() {
+    return writer_ ? writer_->getCurrentPos() : 0;
+}
+
+size_t StagedPipeWriter::getFileSize() {
+    return writer_ ? writer_->getFileSize() : 0;
+}
+#endif
+
 size_t PipeWriter::writeIO(const void* pBuffer, size_t writeLen) {
     if (!pBuffer) {
         return 0;

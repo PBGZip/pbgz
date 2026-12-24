@@ -1,0 +1,653 @@
+diff -Nur -x htslib a/Makefile b/Makefile
+--- a/Makefile	2026-10-27 16:11:47.000000000 +0800
++++ b/Makefile	2026-12-02 10:27:53.382878089 +0800
+@@ -45,7 +45,7 @@
+             bam_quickcheck.o bam_addrprg.o bam_markdup.o tmp_file.o \
+             bam_ampliconclip.o amplicon_stats.o bam_import.o bam_samples.o \
+             bam_consensus.o consensus_pileup.o reference.o reset.o cram_size.o \
+-            bam_checksum.o
++            pbgz_size.o bam_checksum.o
+ LZ4OBJS  =  $(LZ4DIR)/lz4.o
+ 
+ prefix      = /usr/local
+@@ -208,6 +208,7 @@
+ bedidx.o: bedidx.c config.h $(bedidx_h) $(htslib_ksort_h) $(htslib_kseq_h) $(htslib_khash_h) $(sam_utils_h)
+ consensus_pileup.o: consensus_pileup.c config.h $(htslib_sam_h) $(consensus_pileup_h)
+ cram_size.o: cram_size.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_cram_h) $(htslib_kstring_h) $(htslib_khash_h) $(samtools_h) $(sam_opts_h) $(htslib_hfile_h)
++pbgz_size.o: pbgz_size.c config.h $(htslib_hts_h) $(htslib_sam_h) $(htslib_hfile_h) $(samtools_h) $(HTSDIR)/pbgz_glue.h
+ cut_target.o: cut_target.c config.h $(htslib_hts_h) $(htslib_sam_h) $(htslib_faidx_h) $(htslib_hts_alloc_h) $(samtools_h) $(sam_opts_h)
+ dict.o: dict.c config.h $(htslib_khash_h) $(htslib_kseq_h) $(htslib_hts_h) $(samtools_h)
+ faidx.o: faidx.c config.h $(htslib_faidx_h) $(htslib_hts_h) $(htslib_hfile_h) $(htslib_kstring_h) $(htslib_bgzf_h) $(htslib_thread_pool_h) $(sam_opts_h) $(samtools_h)
+diff -Nur -x htslib a/bam_cat.c b/bam_cat.c
+--- a/bam_cat.c	2026-10-20 22:04:45.000000000 +0800
++++ b/bam_cat.c	2026-12-02 10:27:22.678846166 +0800
+@@ -206,6 +206,173 @@
+ 
+ 
+ /* ----------------------------------------------------------------------
++ * PBGZ cat: the container explicitly supports concatenated packages, so the
++ * native operation is a byte-for-byte copy of the input files.
++ */
++/* Build a comparison key for PBGZ cat. The output keeps the first package's
++   header, so every input must agree on everything except provenance (@PG) and
++   comments (@CO). @SQ order is significant because it defines the tid mapping. */
++static char *pbgz_header_signature(const sam_hdr_t *h)
++{
++    const char *text = sam_hdr_str((sam_hdr_t *) h);
++    if (text == NULL) {
++        text = "";
++    }
++    size_t cap = strlen(text) + 1;
++    char *sig = malloc(cap);
++    if (sig == NULL) {
++        return NULL;
++    }
++
++    size_t out = 0;
++    const char *p = text;
++    while (*p != '\0') {
++        const char *e = strchr(p, '\n');
++        size_t len = e != NULL ? (size_t)(e - p) + 1 : strlen(p);
++        const int skip = len >= 3 && p[0] == '@' &&
++                         ((p[1] == 'P' && p[2] == 'G') ||
++                          (p[1] == 'C' && p[2] == 'O'));
++        if (!skip) {
++            memcpy(sig + out, p, len);
++            out += len;
++        }
++        if (e == NULL) {
++            break;
++        }
++        p = e + 1;
++    }
++    sig[out] = '\0';
++    return sig;
++}
++
++static int pbgz_headers_match(const char *fn, const sam_hdr_t *h,
++                              char **want_sig, const char **want_name)
++{
++    char *sig = pbgz_header_signature(h);
++    if (sig == NULL) {
++        print_error("cat", "failed to allocate header signature for \"%s\"", fn);
++        return -1;
++    }
++    if (*want_sig == NULL) {
++        *want_sig = sig;
++        *want_name = fn;
++        return 0;
++    }
++    if (strcmp(*want_sig, sig) != 0) {
++        print_error("cat",
++                    "PBGZ cat requires matching headers (ignoring @PG/@CO): "
++                    "\"%s\" differs from %s; use 'samtools merge' for "
++                    "files with different headers",
++                    fn, *want_name);
++        free(sig);
++        return -1;
++    }
++    free(sig);
++    return 0;
++}
++
++static int pbgz_cat(int nfn, char * const *fn, const char *outfn,
++                    const sam_hdr_t *header)
++{
++    char *want_sig = NULL;
++    const char *want_name = NULL;
++    int ret = -1;
++
++    /* Validate first: the reader applies the first package's header to every
++       record, so incompatible headers would silently corrupt names/RG tags. */
++    if (header != NULL) {
++        want_sig = pbgz_header_signature(header);
++        if (want_sig == NULL) {
++            print_error("cat", "failed to allocate header signature");
++            return -1;
++        }
++        want_name = "the -h header";
++    }
++
++    for (int i = 0; i < nfn; ++i) {
++        if (strcmp(fn[i], "-") == 0) {
++            print_error("cat", "PBGZ cat does not support reading from stdin");
++            goto done;
++        }
++        samFile *sf = sam_open(fn[i], "r");
++        if (sf == NULL) {
++            print_error_errno("cat", "failed to open \"%s\"", fn[i]);
++            goto done;
++        }
++        if (hts_get_format(sf)->format != pbgz) {
++            print_error("cat", "\"%s\" is not a PBGZ file", fn[i]);
++            sam_close(sf);
++            goto done;
++        }
++        sam_hdr_t *h = sam_hdr_read(sf);
++        if (h == NULL) {
++            print_error("cat", "failed to read the header from \"%s\"", fn[i]);
++            sam_close(sf);
++            goto done;
++        }
++        const int bad = pbgz_headers_match(fn[i], h, &want_sig, &want_name);
++        sam_hdr_destroy(h);
++        if (sam_close(sf) != 0) {
++            print_error_errno("cat", "failed to close \"%s\"", fn[i]);
++            goto done;
++        }
++        if (bad != 0) {
++            goto done;
++        }
++    }
++
++    hFILE *out = hopen(outfn ? outfn : "-", "w");
++    if (out == NULL) {
++        print_error_errno("cat", "failed to open output \"%s\"",
++                          outfn ? outfn : "-");
++        goto done;
++    }
++
++    char buf[1 << 20];
++    for (int i = 0; i < nfn; ++i) {
++        hFILE *in = hopen(fn[i], "r");
++        if (in == NULL) {
++            print_error_errno("cat", "failed to open \"%s\"", fn[i]);
++            hclose_abruptly(out);
++            goto done;
++        }
++        for (;;) {
++            ssize_t n = hread(in, buf, sizeof(buf));
++            if (n < 0) {
++                print_error_errno("cat", "failed to read \"%s\"", fn[i]);
++                hclose_abruptly(in);
++                hclose_abruptly(out);
++                goto done;
++            }
++            if (n == 0) {
++                break;
++            }
++            if (hwrite(out, buf, (size_t)n) != n) {
++                print_error_errno("cat", "failed to write output");
++                hclose_abruptly(in);
++                hclose_abruptly(out);
++                goto done;
++            }
++        }
++        if (hclose(in) != 0) {
++            print_error_errno("cat", "failed to close \"%s\"", fn[i]);
++            hclose_abruptly(out);
++            goto done;
++        }
++    }
++
++    if (hclose(out) != 0) {
++        print_error_errno("cat", "failed to close output");
++        goto done;
++    }
++    ret = 0;
++
++done:
++    free(want_sig);
++    return ret;
++}
++
++/* ----------------------------------------------------------------------
+  * CRAM cat
+  */
+ 
+@@ -956,6 +1123,16 @@
+             ret = 1;
+         break;
+ 
++    case pbgz:
++        if (query_ncont || reg || part > 0 || fast_mode) {
++            print_error("cat", "PBGZ cat does not support -r/-p/-q/-f");
++            ret = 1;
++        } else if (pbgz_cat(infns_size+nargv_fns, infns,
++                            outfn ? outfn : "-", h) < 0) {
++            ret = 1;
++        }
++        break;
++
+     case cram:
+         if (query_ncont) {
+             if (cram_query_ncont(infns_size+nargv_fns, infns, reg) < 0)
+diff -Nur -x htslib a/bam_index.c b/bam_index.c
+--- a/bam_index.c	2026-10-26 18:25:51.000000000 +0800
++++ b/bam_index.c	2026-12-02 10:27:22.678846166 +0800
+@@ -273,7 +273,8 @@
+         goto err;
+     }
+ 
+-    if (hts_get_format(fp)->format != bam) {
++    if (hts_get_format(fp)->format != bam &&
++        hts_get_format(fp)->format != pbgz) {
+     slow_method:
+         if (ga.nthreads)
+             hts_set_threads(fp, ga.nthreads);
+@@ -290,6 +291,12 @@
+             goto slow_method;
+         }
+ 
++        /* Older PBGZ indexes have no stats sidecar; fall back to the scan. */
++        if (hts_get_format(fp)->format == pbgz && !hts_idx_has_stats(idx)) {
++            hts_idx_destroy(idx);
++            goto slow_method;
++        }
++
+         int i;
+         for (i = 0; i < sam_hdr_nref(header); ++i) {
+             // Print out contig name and length
+diff -Nur -x htslib a/bam_reheader.c b/bam_reheader.c
+--- a/bam_reheader.c	2026-10-20 22:04:45.000000000 +0800
++++ b/bam_reheader.c	2026-12-02 10:27:22.678846166 +0800
+@@ -38,6 +38,7 @@
+ #include "htslib/sam.h"
+ #include "htslib/hfile.h"
+ #include "htslib/cram.h"
++#include "sam_opts.h"
+ #include "samtools.h"
+ 
+ #define BUF_SIZE 0x10000
+@@ -428,14 +429,17 @@
+     fprintf(fp,
+            "Usage: samtools reheader [-P] in.header.sam in.bam > out.bam\n"
+            "   or  samtools reheader [-P] -i in.header.sam file.cram\n"
++           "   or  samtools reheader [-P] in.header.sam in.pbgz > out.pbgz\n"
+            "   or  samtools reheader -c CMD in.bam\n"
+            "   or  samtools reheader -c CMD in.cram\n"
++           "   or  samtools reheader -c CMD in.pbgz\n"
+            "\n"
+            "Options:\n"
+            "    -P, --no-PG         Do not generate a @PG header line.\n"
+            "    -i, --in-place      Modify the CRAM file directly, if possible.\n"
+            "                        (Defaults to outputting to stdout.)\n"
+-           "    -c, --command CMD   Pass the header in SAM format to external program CMD.\n");
++           "    -c, --command CMD   Pass the header in SAM format to external program CMD.\n"
++           "    -T, --reference FILE  Reference FASTA for PBGZ files that need one.\n");
+     exit(ret);
+ }
+ 
+@@ -539,12 +543,125 @@
+     return h;
+ }
+ 
++/*
++ * PBGZ reheader: records are decoded and re-encoded against the new header.
++ * This is intentionally not an in-place/byte-level rewrite: the pbgz header is
++ * a compressed block and changing its size would invalidate block offsets.
++ */
++static int pbgz_reheader(samFile *in, sam_hdr_t *new_h, const char *arg_list,
++                         int no_pg, int have_old_header)
++{
++    sam_hdr_t *old_h = NULL;
++    samFile *out = NULL;
++    bam1_t *b = NULL;
++    int ret = -1;
++    int destroy_old = 0;
++
++    if (have_old_header) {
++        old_h = in->bam_header;
++    } else {
++        old_h = sam_hdr_read(in);
++        destroy_old = 1;
++    }
++    if (old_h == NULL) {
++        print_error("reheader", "failed to read the header from '%s'", in->fn);
++        goto done;
++    }
++
++    /* Re-encoding uses tid values, so every old contig must exist in the new
++       header. Extra contigs in the new header are harmless. */
++    for (int i = 0; i < sam_hdr_nref(old_h); ++i) {
++        const char *name = sam_hdr_tid2name(old_h, i);
++        if (name == NULL || sam_hdr_name2tid(new_h, name) < 0) {
++            print_error("reheader",
++                        "new header is missing reference '%s'; PBGZ reheader "
++                        "cannot drop or rename references",
++                        name != NULL ? name : "(null)");
++            goto done;
++        }
++    }
++
++    out = sam_open("-", "wP");
++    if (out == NULL) {
++        print_error_errno("reheader", "failed to open PBGZ output");
++        goto done;
++    }
++
++    if (!no_pg && sam_hdr_add_pg(new_h, "samtools",
++                                 "VN", samtools_version(),
++                                 arg_list ? "CL" : NULL,
++                                 arg_list ? arg_list : NULL,
++                                 NULL) != 0) {
++        print_error("reheader", "failed to add @PG line");
++        goto done;
++    }
++
++    if (sam_hdr_write(out, new_h) < 0) {
++        print_error_errno("reheader", "failed to write the PBGZ header");
++        goto done;
++    }
++
++    b = bam_init1();
++    if (b == NULL) {
++        print_error("reheader", "out of memory");
++        goto done;
++    }
++
++    int r;
++    while ((r = sam_read1(in, old_h, b)) >= 0) {
++        if (b->core.tid >= 0) {
++            const char *name = sam_hdr_tid2name(old_h, b->core.tid);
++            int tid = name != NULL ? sam_hdr_name2tid(new_h, name) : -1;
++            if (tid < 0) {
++                print_error("reheader", "record references unknown reference");
++                goto done;
++            }
++            b->core.tid = tid;
++        }
++        if (b->core.mtid >= 0) {
++            const char *name = sam_hdr_tid2name(old_h, b->core.mtid);
++            int mtid = name != NULL ? sam_hdr_name2tid(new_h, name) : -1;
++            if (mtid < 0) {
++                print_error("reheader", "record references unknown mate reference");
++                goto done;
++            }
++            b->core.mtid = mtid;
++        }
++        if (sam_write1(out, new_h, b) < 0) {
++            print_error_errno("reheader", "failed to write a PBGZ record");
++            goto done;
++        }
++    }
++    if (r < -1) {
++        print_error("reheader", "error reading records from '%s'", in->fn);
++        goto done;
++    }
++
++    if (sam_close(out) != 0) {
++        out = NULL;
++        print_error_errno("reheader", "failed to close PBGZ output");
++        goto done;
++    }
++    out = NULL;
++    ret = 0;
++
++done:
++    bam_destroy1(b);
++    if (out != NULL) {
++        sam_close(out);
++    }
++    if (destroy_old) {
++        sam_hdr_destroy(old_h);
++    }
++    return ret;
++}
++
+ int main_reheader(int argc, char *argv[])
+ {
+     int inplace = 0, r, no_pg = 0, c, skip_header = 0;
+     sam_hdr_t *h;
+     samFile *in;
+-    char *arg_list = NULL, *external = NULL;
++    char *arg_list = NULL, *external = NULL, *reference = NULL;
+ 
+     static const struct option lopts[] = {
+         {"help",     no_argument, NULL, 'h'},
+@@ -554,11 +671,12 @@
+         {NULL, 0, NULL, 0}
+     };
+ 
+-    while ((c = getopt_long(argc, argv, "hiPc:", lopts, NULL)) >= 0) {
++    while ((c = getopt_long(argc, argv, "hiPc:T:", lopts, NULL)) >= 0) {
+         switch (c) {
+         case 'P': no_pg = 1; break;
+         case 'i': inplace = 1; break;
+         case 'c': external = optarg; break;
++        case 'T': reference = optarg; break;
+         case 'h': usage(stdout, 0); break;
+         default:
+             fprintf(stderr, "Invalid option '%c'\n", c);
+@@ -581,6 +699,11 @@
+             print_error_errno("reheader", "fail to open file '%s'", argv[optind]);
+             return 1;
+         }
++        if (reference != NULL && hts_set_fai_filename(in, reference) != 0) {
++            print_error("reheader", "failed to load reference '%s'", reference);
++            sam_close(in);
++            return 1;
++        }
+ 
+         h = external_reheader(in, external);
+         if (h == NULL) {
+@@ -606,6 +729,12 @@
+             print_error_errno("reheader", "fail to open file '%s'", argv[optind+1]);
+             return 1;
+         }
++        if (reference != NULL && hts_set_fai_filename(in, reference) != 0) {
++            print_error("reheader", "failed to load reference '%s'", reference);
++            sam_close(in);
++            sam_hdr_destroy(h);
++            return 1;
++        }
+     }
+ 
+     if (hts_get_format(in)->format == bam) {
+@@ -620,8 +749,17 @@
+             r = cram_reheader_inplace(in->fp.cram, h, arg_list, no_pg);
+         else
+             r = cram_reheader(in->fp.cram, h, arg_list, no_pg);
++    } else if (hts_get_format(in)->format == pbgz) {
++        if (inplace) {
++            print_error("reheader", "cannot reheader PBGZ '%s' in-place",
++                        argv[optind+1]);
++            r = -1;
++        } else {
++            r = pbgz_reheader(in, h, arg_list, no_pg, skip_header);
++        }
+     } else {
+-        print_error("reheader", "input file '%s' must be BAM or CRAM", argv[optind+1]);
++        print_error("reheader", "input file '%s' must be BAM, CRAM or PBGZ",
++                    argv[optind+1]);
+         r = -1;
+     }
+ 
+diff -Nur -x htslib a/bamtk.c b/bamtk.c
+--- a/bamtk.c	2026-06-16 20:49:42.000000000 +0800
++++ b/bamtk.c	2026-12-02 10:27:22.678846166 +0800
+@@ -74,6 +74,7 @@
+ int main_reference(int argc, char *argv[]);
+ int main_reset(int argc, char *argv[]);
+ int main_cram_size(int argc, char *argv[]);
++int main_pbgz_size(int argc, char *argv[]);
+ int main_checksum(int argc, char *argv[]);
+ 
+ const char *samtools_version(void)
+@@ -193,6 +194,7 @@
+ "     flagstat       simple stats\n"
+ "     idxstats       BAM index stats\n"
+ "     cram-size      list CRAM Content-ID and Data-Series sizes\n"
++"     pbgz-size      list PBGZ data-series compression statistics\n"
+ "     phase          phase heterozygotes\n"
+ "     stats          generate stats (former bamcheck)\n"
+ "     ampliconstats  generate amplicon specific stats\n"
+@@ -294,6 +296,7 @@
+     else if (strcmp(argv[1], "consensus") == 0) ret = main_consensus(argc-1, argv+1);
+     else if (strcmp(argv[1], "reference") == 0) ret = main_reference(argc-1, argv+1);
+     else if (strcmp(argv[1], "cram-size") == 0) ret = main_cram_size(argc-1, argv+1);
++    else if (strcmp(argv[1], "pbgz-size") == 0) ret = main_pbgz_size(argc-1, argv+1);
+     else if (strcmp(argv[1], "checksum") == 0) ret = main_checksum(argc-1, argv+1);
+     else if (strcmp(argv[1], "version") == 0 || \
+              strcmp(argv[1], "--version") == 0)
+diff -Nur -x htslib a/cram_size.c b/cram_size.c
+--- a/cram_size.c	2026-02-04 23:26:07.000000000 +0800
++++ b/cram_size.c	2026-12-02 10:27:22.678846166 +0800
+@@ -658,6 +658,17 @@
+         goto err;
+     }
+ 
++    /* PBGZ has its own statistics command; keep cram-size CRAM-only. */
++    if (hts_get_format(in)->format == pbgz) {
++        print_error("cram_size",
++                    "'%s' is a pbgz file; use 'samtools pbgz-size' instead", fn);
++        sam_close(in);
++        in = NULL;
++        if (outfp != stdout)
++            fclose(outfp);
++        return 1;
++    }
++
+     if (!(h = sam_hdr_read(in)))
+         goto err;
+ 
+diff -Nur -x htslib a/pbgz_size.c b/pbgz_size.c
+--- a/pbgz_size.c	1970-01-01 08:00:00.000000000 +0800
++++ b/pbgz_size.c	2026-12-02 10:27:22.678846166 +0800
+@@ -0,0 +1,124 @@
++/*  pbgz_size.c -- PBGZ data-series and block compression statistics.
++
++    Reports the same tables as `pbgz stats`: uncompressed/compressed sizes,
++    ratios, and coders, aggregated by data series or shown per block.
++
++    The pbgz C ABI performs the actual work; this file only handles command
++    line parsing and pbgz format validation.
++*/
++
++#include <config.h>
++
++#include <getopt.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "htslib/hfile.h"
++#include "htslib/hts.h"
++#include "htslib/sam.h"
++#include "pbgz_glue.h"
++#include "samtools.h"
++
++static void pbgz_size_usage(FILE *fp)
++{
++    fprintf(fp, "Usage: samtools pbgz-size [-vB] [-o FILE] in.pbgz\n");
++    fprintf(fp, "\n");
++    fprintf(fp, "Report compression statistics for a PBGZ file.\n");
++    fprintf(fp, "\n");
++    fprintf(fp, "Options:\n");
++    fprintf(fp, "  -v, --verbose      expand statistics to individual coders\n");
++    fprintf(fp, "  -B, --blocks       show the per-block table\n");
++    fprintf(fp, "  -o, --output FILE  write the table to FILE [stdout]\n");
++    fprintf(fp, "  -h, --help         display this help and exit\n");
++}
++
++int main_pbgz_size(int argc, char *argv[])
++{
++    int c, verbose = 0, per_block = 0;
++    FILE *outfp = stdout;
++    hFILE *hf = NULL;
++    samFile *in = NULL;
++    const char *fn;
++    int ret = 1;
++
++    static const struct option lopts[] = {
++        {"verbose", no_argument,       NULL, 'v'},
++        {"blocks",  no_argument,       NULL, 'B'},
++        {"output",  required_argument, NULL, 'o'},
++        {"help",    no_argument,       NULL, 'h'},
++        {NULL, 0, NULL, 0}
++    };
++
++    while ((c = getopt_long(argc, argv, "vBo:h", lopts, NULL)) >= 0) {
++        switch (c) {
++        case 'v':
++            verbose = 1;
++            break;
++        case 'B':
++            per_block = 1;
++            break;
++        case 'o':
++            if (!(outfp = fopen(optarg, "w"))) {
++                print_error_errno("pbgz-size", "failed to open '%s' for writing",
++                                  optarg);
++                return 1;
++            }
++            break;
++        case 'h':
++            pbgz_size_usage(stdout);
++            return 0;
++        default:
++            pbgz_size_usage(stderr);
++            return 1;
++        }
++    }
++
++    if (argc - optind != 1) {
++        pbgz_size_usage(stderr);
++        return 1;
++    }
++    fn = argv[optind];
++
++    if (strcmp(fn, "-") == 0) {
++        print_error("pbgz-size",
++                    "statistics require a seekable pbgz file, not stdin");
++        return 1;
++    }
++
++    if (!(hf = hopen(fn, "r"))) {
++        print_error_errno("pbgz-size", "failed to open '%s'", fn);
++        return 1;
++    }
++    if (!(in = hts_hopen(hf, fn, "r"))) {
++        print_error_errno("pbgz-size", "failed to open '%s'", fn);
++        hclose_abruptly(hf);
++        return 1;
++    }
++    hf = NULL; /* owned by in */
++
++    if (hts_get_format(in) == NULL || hts_get_format(in)->format != pbgz) {
++        print_error("pbgz-size", "'%s' is not a pbgz file", fn);
++        goto err;
++    }
++
++    /* Statistics reopen the file through the pbgz ABI, so release this
++       handle first. */
++    sam_close(in);
++    in = NULL;
++
++    if (pbgz_glue_stats(fn, outfp, per_block, verbose) != 0) {
++        print_error("pbgz-size", "failed to read statistics from '%s'", fn);
++        goto err;
++    }
++    ret = 0;
++
++ err:
++    if (in)
++        sam_close(in);
++    if (hf)
++        hclose_abruptly(hf);
++    if (outfp != stdout && fclose(outfp) != 0)
++        ret = 1;
++    return ret;
++}
+diff -Nur -x htslib a/sam_utils.c b/sam_utils.c
+--- a/sam_utils.c	2026-07-28 21:19:29.000000000 +0800
++++ b/sam_utils.c	2026-12-02 10:27:22.678846166 +0800
+@@ -98,6 +98,9 @@
+     case cram:
+         return "crai";
+ 
++    case pbgz:
++        return "pbgzi";
++
+     default:
+         return NULL;
+     }
+@@ -135,7 +138,7 @@
+         if (!suffix)
+             return NULL;
+ 
+-        fn_idx = malloc(strlen(fn)+6);
++        fn_idx = malloc(strlen(fn)+16);
+         if (!fn_idx)
+             return NULL;
+ 

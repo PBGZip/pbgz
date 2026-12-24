@@ -28,6 +28,7 @@ typedef struct PbgzParameter{
     bool isDecToBam;  // Whether to decompress SAM to BAM format
     std::string outputFile;  // 
     std::string outputDir;   // 
+    std::string indexFile;   /* explicit .pbgzi path; empty = outputFile + ".pbgzi" */
     bool isOverwriteOutFile;         // Whether to force overwrite output file
     std::string referenceGenic;      // Reference genome
     std::string niIndexFile;         // Prebuilt index, an acceleration aid only
@@ -43,12 +44,26 @@ typedef struct PbgzParameter{
     bool showHelp;
     bool showStat;
     bool verbose;
+    bool statBlocks;   /* stats command: per-block table instead of data-series aggregation */
+
+    /* Library embedding. Core code must not terminate the host process or print
+       banners/statistics when these are set; CLI keeps the historical behaviour. */
+    bool libraryMode;
+    bool quiet;
+
+    /* Raw BAM byte stream output for library readers (no BGZF framing, no SAM text). */
+    bool rawBamOutput;
+
+    /* Explicit source format (BlockType value), 0 = detect from inputFile.
+       htslib/pipe callers have no file name to probe, so they set this. */
+    uint32_t srcFileType;
 
     PbgzParameter() {
         isDecToGZ = false;
         isDecToBam = false;
         isOverwriteOutFile = false;
         isUnpackRef = false;
+        mode = PBGZ_MODE_ARCHIVE;
         threadNum = sysconf(_SC_NPROCESSORS_ONLN);
         compressLevel = 5;
         isRemoveOriginFile = false;
@@ -57,6 +72,11 @@ typedef struct PbgzParameter{
         showHelp = false;
         showStat = false;
         verbose = false;
+        statBlocks = false;
+        libraryMode = false;
+        quiet = false;
+        rawBamOutput = false;
+        srcFileType = 0;
     }
 } PbgzParameter;
 

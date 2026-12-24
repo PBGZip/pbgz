@@ -377,21 +377,29 @@ int64_t SamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
 
     /* Empty buffer: read a chunk first so we can tell whether it starts with @ header lines. */
     if (totalLen == 0) {
-        if (totalLen + chunkSize > blockPtr->getBufferSize()) {
-            if (0 != blockPtr->ensureCapacity(totalLen + chunkSize)) {
+        for (;;) {
+            if (totalLen + chunkSize > blockPtr->getBufferSize()) {
+                if (0 != blockPtr->ensureCapacity(totalLen + chunkSize)) {
+                    return -1;
+                }
+                buffer = blockPtr->getBuffer();
+            }
+            const size_t readLen = ioReader->readIO(buffer, chunkSize);
+            if (readLen == (size_t)-1) {
+                reportInputStreamError("gzip or file read failed", "bgzf_read");
                 return -1;
             }
-            buffer = blockPtr->getBuffer();
+            if (readLen == 0) {
+                if (ioReader->isBoundary()) {
+                    /* A flush boundary with no bytes yet: not EOF, just wait. */
+                    ioReader->clearBoundary();
+                    continue;
+                }
+                return 0;   // EOF
+            }
+            totalLen = readLen;
+            break;
         }
-        const size_t readLen = ioReader->readIO(buffer, chunkSize);
-        if (readLen == (size_t)-1) {
-            reportInputStreamError("gzip or file read failed", "bgzf_read");
-            return -1;
-        }
-        if (readLen == 0) {
-            return 0;   // EOF
-        }
-        totalLen = readLen;
     }
 
     const bool startsWithHeader = (totalLen > 0 && buffer[0] == '@');
@@ -452,6 +460,13 @@ int64_t SamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
             return -1;
         }
         if (readLen == 0) {
+            if (ioReader->isBoundary()) {
+                ioReader->clearBoundary();
+                if (totalLen > 0 && buffer[totalLen - 1] == '\n') {
+                    break;      /* cut here on a complete-line boundary */
+                }
+                continue;       /* incomplete tail: wait for the rest of the record */
+            }
             eofReached = true;
             break; // EOF
         }
@@ -1885,10 +1900,23 @@ int64_t PbgzBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType __attribute
     
     blockPtr->setDataLen(pbgzDataBlock.getMetaData("datalen").asInt64());
     blockPtr->setMetaLen(pbgzDataBlock.getMetaData("metalen").asInt64());
-    blockPtr->setBlockId(pbgzDataBlock.getMetaData("blockid").asInt64());
+    /* Block ids restart at 0 in each concatenated package. Renumber them into a
+       single monotonic sequence so the decompression writer can order output
+       across packages. */
+    const int32_t packageIndex = pbgzFileReader->getCurrentFileIndex();
+    if (packageIndex != currentPackage) {
+        currentPackage = packageIndex;
+        blockIdBase = maxBlockId + 1;
+    }
+    const int64_t metaBlockId = pbgzDataBlock.getMetaData("blockid").asInt64();
+    const int64_t renumbered = blockIdBase + metaBlockId;
+    blockPtr->setBlockId(renumbered);
+    if (renumbered > maxBlockId) {
+        maxBlockId = renumbered;
+    }
     /* Package identity is intrinsic to the block and written by its producer, not at each call site. */
     blockPtr->setPackageStart((int64_t)pbgzFileReader->getCurrentFileStart());
-    blockPtr->setPackageIndex(pbgzFileReader->getCurrentFileIndex());
+    blockPtr->setPackageIndex(packageIndex);
     std::string blockType = pbgzDataBlock.getMetaData("blocktype").asString();
     if (blockType == "fastq_gen2" || blockType == "fastq_gen2_gzip") {
         /* In old files the *_gzip block type marks "the raw input was GZ"; uniformly treat it as the non-GZ type */
@@ -2337,6 +2365,32 @@ int32_t convertSamDataToBam(const uint8_t* buffer, size_t start, size_t end,
 }
 
 }  // namespace
+
+void SamToBamConverter::seedHeader(const uint8_t* data, size_t len)
+{
+    refIndex.clear();
+    size_t pos = 0;
+    while (data != nullptr && pos < len && data[pos] == '@') {
+        size_t nl = pos;
+        while (nl < len && data[nl] != '\n') {
+            ++nl;
+        }
+        size_t lineLen = nl - pos;
+        if (lineLen > 0 && data[pos + lineLen - 1] == '\r') {
+            --lineLen;
+        }
+        if (lineLen >= 3 && memcmp(data + pos, "@SQ", 3) == 0) {
+            const std::string line((const char*)data + pos, lineLen);
+            const std::string sn = sqFieldValue(line, "SN:");
+            if (!sn.empty()) {
+                refIndex[sn] = (int32_t)refIndex.size();
+            }
+        }
+        pos = nl + 1;
+    }
+    headerWritten = true;
+    passThrough = false;
+}
 
 int32_t SamToBamConverter::convert(RoughIOBlock* blockPtr)
 {

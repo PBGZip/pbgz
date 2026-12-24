@@ -113,6 +113,13 @@ public:
         bool full() const { return collectedBytes >= QUAL_PRIOR_TRAIN_MAX; }
     };
 
+    /* Fixed cost of the QUAL prior block versus the QUAL volume it must amortise.
+       PBGZ_QUAL_PRIOR_MIN_BYTES overrides the default for experiments and tests. */
+    static uint64_t qualPriorMinTotalBytes();
+
+    /* Whether an observed QUAL share over inputBytes already justifies the prior. */
+    static bool qualPriorPaysOffAt(double qualShare, uint64_t inputBytes);
+
     /* Append one block's QUAL records to the accumulator (capped at QUAL_PRIOR_TRAIN_MAX). */
     static void accumulateQualPrior(RoughIOBlock* block, QualPriorAccum& acc);
 

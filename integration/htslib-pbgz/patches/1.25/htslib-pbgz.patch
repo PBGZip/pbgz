@@ -1,0 +1,720 @@
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/Makefile b/htslib/Makefile
+--- a/htslib/Makefile	2026-10-27 15:56:41.000000000 +0800
++++ b/htslib/Makefile	2026-12-02 10:27:22.678846166 +0800
+@@ -219,6 +219,7 @@
+ 	header.o \
+ 	hfile.o \
+ 	hts.o \
++	pbgz_glue.o \
+ 	hts_expr.o \
+ 	hts_os.o\
+ 	md5.o \
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/hts.c b/htslib/hts.c
+--- a/htslib/hts.c	2026-10-27 03:20:56.000000000 +0800
++++ b/htslib/hts.c	2026-12-02 10:28:00.534765393 +0800
+@@ -50,6 +50,7 @@
+ #endif
+ 
+ #include "htslib/hts.h"
++#include "htslib/thread_pool.h"
+ #include "htslib/bgzf.h"
+ #include "cram/cram.h"
+ #include "htslib/hfile.h"
+@@ -61,6 +62,7 @@
+ #include "sam_internal.h"
+ #include "htslib/hts_alloc.h"
+ #include "htslib/hts_expr.h"
++#include "pbgz_glue.h"
+ #include "htslib/hts_os.h" // drand48
+ 
+ #include "htslib/khash.h"
+@@ -273,6 +275,7 @@
+     case bam:
+     case sam:
+     case cram:
++    case pbgz:
+     case fastq_format:
+     case fasta_format:
+         return sequence_data;
+@@ -638,6 +641,14 @@
+         fmt->compression = custom;
+         return 0;
+     }
++    else if (len >= 7 && memcmp(s, "PBGZ", 4) == 0) {
++        fmt->category = sequence_data;
++        fmt->format = pbgz;
++        fmt->version.major = s[4];
++        fmt->version.minor = s[5];
++        fmt->compression = custom;
++        return 0;
++    }
+     else if (len >= 4 && s[3] <= '\4') {
+         if (memcmp(s, "BAM\1", 4) == 0) {
+             fmt->category = sequence_data;
+@@ -781,6 +792,7 @@
+     case sam:   kputs("SAM", &str); break;
+     case bam:   kputs("BAM", &str); break;
+     case cram:  kputs("CRAM", &str); break;
++    case pbgz:  kputs("PBGZ", &str); break;
+     case fasta_format:  kputs("FASTA", &str); break;
+     case fastq_format:  kputs("FASTQ", &str); break;
+     case vcf:   kputs("VCF", &str); break;
+@@ -909,6 +921,8 @@
+             fmt_code = 'b';
+         else if (*cp == 'c')
+             fmt_code = 'c';
++        else if (*cp == 'P')
++            fmt_code = 'P';
+         else {
+             *cp2++ = *cp;
+             // Cache the uncompress flag 'u' pos if present
+@@ -922,7 +936,9 @@
+     *cp2++ = 0;
+ 
+     // Set or reset the format code if opts->format is used
+-    if (fmt && fmt->format > unknown_format
++    if (fmt && fmt->format == pbgz) {
++        *mode_c = 'P';
++    } else if (fmt && fmt->format > unknown_format
+         && fmt->format < sizeof(format_to_mode)) {
+         *mode_c = format_to_mode[fmt->format];
+     }
+@@ -932,6 +948,24 @@
+         *uncomp = '0';
+     }
+ 
++    /* pbgz fast mode is consumed before open: append 'Q' so hts_hopen can pass
++       it to pbgz_glue_writer_open(). */
++    int pbgz_fast = 0;
++    if (fmt && fmt->specific) {
++        for (hts_opt *o = (hts_opt *)fmt->specific; o; o = o->next) {
++            if (o->opt == HTS_OPT_PBGZ_FAST) {
++                pbgz_fast = o->val.i;
++                break;
++            }
++        }
++    }
++    if (pbgz_fast) {
++        /* mode_c points at the format char; append Q before the terminator. */
++        *mode_c = 'P';
++        mode_c[1] = 'Q';
++        mode_c[2] = '\0';
++    }
++
+     // If we really asked for a compressed text format then mode_c above will
+     // point to nul.  We set to 'z' to enable bgzf.
+     if (strchr(mode, 'w') && fmt && fmt->compression == bgzf) {
+@@ -1257,6 +1291,12 @@
+         if (get_int(val, 0, 1, &o->val.i) < 0)
+             goto err;
+ 
++    } else if (strcmp(o->arg, "mode") == 0 ||
++               strcmp(o->arg, "MODE") == 0 ||
++               strcmp(o->arg, "pbgz_mode") == 0) {
++        o->opt = HTS_OPT_PBGZ_FAST;
++        o->val.i = (strcmp(val, "fast") == 0 || strcmp(val, "FAST") == 0) ? 1 : 0;
++
+     } else if (strcmp(o->arg, "block_size") == 0 ||
+              strcmp(o->arg, "BLOCK_SIZE") == 0) {
+         o->opt = HTS_OPT_BLOCK_SIZE;
+@@ -1457,6 +1497,11 @@
+         format->format            = cram;
+         format->compression       = custom;
+         format->compression_level = -1;
++    } else if (strcmp(fmt, "pbgz") == 0) {
++        format->category          = sequence_data;
++        format->format            = pbgz;
++        format->compression       = custom;
++        format->compression_level = -1;
+     } else if (strcmp(fmt, "vcf") == 0) {
+         format->category          = variant_data;
+         format->format            = vcf;
+@@ -1637,6 +1682,7 @@
+ 
+         if (strchr(simple_mode, 'b')) fmt->format = binary_format;
+         else if (strchr(simple_mode, 'c')) fmt->format = cram;
++        else if (strchr(simple_mode, 'P')) fmt->format = pbgz;
+         else if (strchr(simple_mode, 'f')) fmt->format = fastq_format;
+         else if (strchr(simple_mode, 'F')) fmt->format = fasta_format;
+         else fmt->format = text_format;
+@@ -1649,6 +1695,7 @@
+             switch (fmt->format) {
+             case binary_format: fmt->compression = bgzf; break;
+             case cram: fmt->compression = custom; break;
++            case pbgz: fmt->compression = custom; break;
+             case fastq_format: fmt->compression = no_compression; break;
+             case fasta_format: fmt->compression = no_compression; break;
+             case text_format: fmt->compression = no_compression; break;
+@@ -1682,6 +1729,19 @@
+         fp->is_cram = 1;
+         break;
+ 
++    case pbgz:
++        fp->fp.hfile = hfile;
++        if (fp->is_write) {
++            fp->state = pbgz_glue_writer_open(hfile, fn,
++                                              fp->format.compression_level,
++                                              1,
++                                              strchr(simple_mode, 'Q') != NULL);
++        } else {
++            fp->state = pbgz_glue_reader_open(hfile, fn);
++        }
++        if (fp->state == NULL) goto error;
++        break;
++
+     case empty_format:
+     case text_format:
+     case bed:
+@@ -1748,6 +1808,13 @@
+         ret = bgzf_close(fp->fp.bgzf);
+         break;
+ 
++    case pbgz:
++        ret = fp->is_write ? pbgz_glue_writer_close(fp->state)
++                           : pbgz_glue_reader_close(fp->state);
++        fp->state = NULL;
++        ret |= hclose(fp->fp.hfile);
++        break;
++
+     case cram:
+         if (!fp->is_write) {
+             switch (cram_eof(fp->fp.cram)) {
+@@ -1819,6 +1886,9 @@
+     case cram:
+         return cram_flush(fp->fp.cram);
+ 
++    case pbgz:
++        return fp->is_write ? pbgz_glue_writer_flush(fp->state) : 0;
++
+     case empty_format:
+     case text_format:
+     case bed:
+@@ -1852,6 +1922,7 @@
+     case bam:  return "bam";
+     case bai:  return "bai";
+     case cram: return "cram";
++    case pbgz: return "pbgz";
+     case crai: return "crai";
+     case vcf:  return "vcf";
+     case bcf:  return "bcf";
+@@ -1874,6 +1945,7 @@
+     case bcf:          // fall through
+     case bam:          return bgzf_hfile(fp->fp.bgzf);
+     case cram:         return cram_hfile(fp->fp.cram);
++    case pbgz:         return fp->fp.hfile;
+     case text_format:  // fall through
+     case vcf:          // fall through
+     case fastq_format: // fall through
+@@ -1968,9 +2040,15 @@
+             fp->fp.bgzf->compress_level = level;
+         else if (fp->format.format == cram)
+             return cram_set_option(fp->fp.cram, opt, level);
++        else if (fp->format.format == pbgz && fp->is_write)
++            return pbgz_glue_writer_set_level(fp->state, level) == 0 ? 0 : -1;
+         return 0;
+     }
+ 
++    case HTS_OPT_PBGZ_FAST:
++        /* Consumed before open; the mode char has already selected the writer. */
++        return 0;
++
+     case HTS_OPT_FILTER: {
+         va_start(args, opt);
+         char *expr = va_arg(args, char *);
+@@ -2024,6 +2102,9 @@
+         return bgzf_mt(hts_get_bgzfp(fp), n, 256/*unused*/);
+     } else if (fp->format.format == cram) {
+         return hts_set_opt(fp, CRAM_OPT_NTHREADS, n);
++    } else if (fp->format.format == pbgz) {
++        return fp->is_write ? (pbgz_glue_writer_set_threads(fp->state, n) == 0 ? 0 : -1)
++                            : (pbgz_glue_reader_set_threads(fp->state, n) == 0 ? 0 : -1);
+     }
+     else return 0;
+ }
+@@ -2035,6 +2116,13 @@
+         return bgzf_thread_pool(hts_get_bgzfp(fp), p->pool, p->qsize);
+     } else if (fp->format.format == cram) {
+         return hts_set_opt(fp, CRAM_OPT_THREAD_POOL, p);
++    } else if (fp->format.format == pbgz) {
++        int n = (p != NULL && p->pool != NULL) ? hts_tpool_size(p->pool) : 0;
++        if (n <= 0) return 0;
++        (void)(fp->is_write ? pbgz_glue_writer_set_threads(fp->state, n)
++                            : pbgz_glue_reader_set_threads(fp->state, n));
++        /* Already started: keep the existing worker count. */
++        return 0;
+     }
+     else return 0;
+ }
+@@ -2057,6 +2145,11 @@
+     if (fp->format.format == cram)
+         if (cram_set_option(fp->fp.cram, CRAM_OPT_REFERENCE, fp->fn_aux))
+             return -1;
++    if (fp->format.format == pbgz && fp->state != NULL) {
++        int rc = fp->is_write ? pbgz_glue_writer_set_reference(fp->state, fp->fn_aux)
++                              : pbgz_glue_reader_set_reference(fp->state, fp->fn_aux);
++        if (rc != 0) return -1;
++    }
+ 
+     return 0;
+ }
+@@ -2305,12 +2398,91 @@
+     }
+ }
+ 
++#define PBGZ_META_MAGIC 0x000000EBu
++
++/* PBGZ is package based. New files always end with a dynamic-meta block; walk
++   concatenated packages and require each one's dynamic-meta block to land
++   exactly on the next package start (or EOF). */
++static int pbgz_check_EOF(htsFile *fp)
++{
++    hFILE *hf = fp->fp.hfile;
++    if (hf == NULL) return -1;
++
++    off_t saved = htell(hf);
++    if (saved < 0) return 2;
++    if (hseek(hf, 0, SEEK_END) < 0) return 2;
++    off_t end = htell(hf);
++    if (end < 0) {
++        (void)hseek(hf, saved, SEEK_SET);
++        return -1;
++    }
++
++    int ret = 3;
++    off_t pos = 0;
++    while (pos < end) {
++        if (end - pos < 19) { ret = 0; goto done; }
++        if (hseek(hf, pos, SEEK_SET) < 0) { ret = -1; goto done; }
++
++        uint8_t hdr[19];
++        if (hread(hf, hdr, sizeof hdr) != (ssize_t)sizeof hdr) {
++            ret = 0;
++            goto done;
++        }
++        if (memcmp(hdr, "PBGZ", 4) != 0) { ret = 0; goto done; }
++
++        uint64_t dyn;
++        memcpy(&dyn, hdr + 11, sizeof dyn);
++        if (dyn == 0) {
++            /* Older/small files omit the dynamic meta; no package end anchor. */
++            ret = 3;
++            goto done;
++        }
++
++        off_t meta_off = pos + (off_t)dyn;
++        if (dyn < 19 || meta_off < pos || meta_off > end - 16) {
++            ret = 0;
++            goto done;
++        }
++        if (hseek(hf, meta_off, SEEK_SET) < 0) { ret = -1; goto done; }
++
++        uint8_t mh[8];
++        if (hread(hf, mh, sizeof mh) != (ssize_t)sizeof mh) {
++            ret = 0;
++            goto done;
++        }
++        uint32_t magic, meta_len;
++        memcpy(&magic, mh, 4);
++        memcpy(&meta_len, mh + 4, 4);
++        if (magic != PBGZ_META_MAGIC) { ret = 0; goto done; }
++
++        off_t pkg_end = meta_off + 8 + (off_t)meta_len + 8;
++        if (pkg_end > end) { ret = 0; goto done; }
++        if (pkg_end == end) { ret = 1; goto done; }
++
++        /* A concatenated package must start with the file magic. */
++        if (hseek(hf, pkg_end, SEEK_SET) < 0) { ret = -1; goto done; }
++        uint8_t next[4];
++        if (hread(hf, next, sizeof next) != (ssize_t)sizeof next ||
++            memcmp(next, "PBGZ", 4) != 0) {
++            ret = 0;
++            goto done;
++        }
++        pos = pkg_end;
++    }
++
++done:
++    if (hseek(hf, saved, SEEK_SET) < 0) return -1;
++    return ret;
++}
++
+ int hts_check_EOF(htsFile *fp)
+ {
+     if (fp->format.compression == bgzf)
+         return bgzf_check_EOF(hts_get_bgzfp(fp));
+     else if (fp->format.format == cram)
+         return cram_check_EOF(fp->fp.cram);
++    else if (fp->format.format == pbgz)
++        return pbgz_check_EOF(fp);
+     else
+         return 3;
+ }
+@@ -2798,6 +2970,13 @@
+         free(cidx);
+         return;
+     }
++    if (idx->fmt == HTS_FMT_PBGZI) {
++        hts_pbgz_idx_t *pidx = (hts_pbgz_idx_t *) idx;
++        free(pidx->mapped);
++        free(pidx->unmapped);
++        free(pidx);
++        return;
++    }
+ 
+     for (i = 0; i < idx->m; ++i) {
+         bidx_t *bidx = idx->bidx[i];
+@@ -3221,6 +3400,16 @@
+         *mapped = 0; *unmapped = 0;
+         return -1;
+     }
++    if ( idx->fmt == HTS_FMT_PBGZI ) {
++        const hts_pbgz_idx_t *pidx = (const hts_pbgz_idx_t *) idx;
++        if (pidx->mapped == NULL || tid < 0 || tid >= pidx->nref) {
++            *mapped = 0; *unmapped = 0;
++            return -1;
++        }
++        *mapped = pidx->mapped[tid];
++        *unmapped = pidx->unmapped[tid];
++        return 0;
++    }
+ 
+     if (tid < 0 || tid >= idx->n)
+         return -1;
+@@ -3238,9 +3427,20 @@
+     }
+ }
+ 
++int hts_idx_has_stats(const hts_idx_t *idx)
++{
++    if (idx == NULL) return 0;
++    if (idx->fmt == HTS_FMT_PBGZI)
++        return ((const hts_pbgz_idx_t *) idx)->has_stats;
++    if (idx->fmt == HTS_FMT_CRAI) return 0;
++    return 1;
++}
++
+ uint64_t hts_idx_get_n_no_coor(const hts_idx_t* idx)
+ {
+     if (idx->fmt == HTS_FMT_CRAI) return 0;
++    if (idx->fmt == HTS_FMT_PBGZI)
++        return ((const hts_pbgz_idx_t *) idx)->no_coord;
+     return idx->n_no_coor;
+ }
+ 
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/hts_internal.h b/htslib/hts_internal.h
+--- a/htslib/hts_internal.h	2025-11-20 21:57:17.000000000 +0800
++++ b/htslib/hts_internal.h	2026-12-02 10:27:22.674846420 +0800
+@@ -101,6 +101,18 @@
+     struct cram_fd *cram;
+ } hts_cram_idx_t;
+ 
++/* PBGZ index wrapper: unlike CRAM this only carries the owning reader state. */
++typedef struct hts_pbgz_idx_t {
++    int fmt;
++    void *state;
++    /* idxstats sidecar (see pbgz_glue_index_read_stats); NULL when absent. */
++    uint64_t *mapped;
++    uint64_t *unmapped;
++    uint64_t no_coord;
++    int nref;
++    int has_stats;
++} hts_pbgz_idx_t;
++
+ // Determine whether the string's contents appear to be UTF-16-encoded text.
+ // Returns 1 if they are, 2 if there is also a BOM, or 0 otherwise.
+ int hts_is_utf16_text(const kstring_t *str);
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/htslib/hts.h b/htslib/htslib/hts.h
+--- a/htslib/htslib/hts.h	2026-10-27 15:56:41.000000000 +0800
++++ b/htslib/htslib/hts.h	2026-12-02 10:27:22.674846420 +0800
+@@ -206,6 +206,7 @@
+     fasta_format, fastq_format, fai_format, fqi_format,
+     hts_crypt4gh_format,
+     d4_format,
++    pbgz,          /* PBGZ compressed SAM/BAM */
+     format_maximum = 32767
+ };
+ 
+@@ -377,6 +378,9 @@
+     // Regex to use for matching read name.
+     // Def: "^[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:([^:#/]+)"
+     FASTQ_OPT_UMI_REGEX,
++
++    /* PBGZ: mode=fast|archive. Must be parsed before the file is opened. */
++    HTS_OPT_PBGZ_FAST = 2000,
+ };
+ 
+ // Profile options for encoding; primarily used at present in CRAM
+@@ -793,6 +797,7 @@
+ #define HTS_FMT_TBI 2
+ #define HTS_FMT_CRAI 3
+ #define HTS_FMT_FAI 4
++#define HTS_FMT_PBGZI 5
+ 
+ // Almost INT64_MAX, but when cast into a 32-bit int it's
+ // also INT_MAX instead of -1.  This avoids bugs with old code
+@@ -1118,6 +1123,10 @@
+ HTSLIB_EXPORT
+ uint64_t hts_idx_get_n_no_coor(const hts_idx_t* idx);
+ 
++/// Return non-zero when an index carries per-reference mapped/unmapped counts.
++HTSLIB_EXPORT
++int hts_idx_has_stats(const hts_idx_t *idx);
++
+ /// Return a list of target names from an index
+ /** @param      idx    Index
+     @param[out] n      Location to store the number of targets
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/htslib/sam.h b/htslib/htslib/sam.h
+--- a/htslib/htslib/sam.h	2026-10-27 03:20:56.000000000 +0800
++++ b/htslib/htslib/sam.h	2026-12-02 10:27:22.674846420 +0800
+@@ -1369,7 +1369,8 @@
+     @return >= 0 on success; -1 when there is no more data; < -1 on error
+  */
+ static inline int sam_itr_next(htsFile *htsfp, hts_itr_t *itr, bam1_t *r) {
+-    if (!htsfp->is_bgzf && !htsfp->is_cram) {
++    if (!htsfp->is_bgzf && !htsfp->is_cram &&
++        htsfp->format.format != pbgz) {
+         hts_log_error("%s not BGZF compressed", htsfp->fn ? htsfp->fn : "File");
+         return -2;
+     }
+diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/sam.c b/htslib/sam.c
+--- a/htslib/sam.c	2026-10-27 03:20:56.000000000 +0800
++++ b/htslib/sam.c	2026-12-02 10:27:53.382878089 +0800
+@@ -52,6 +52,7 @@
+ #include "cram/cram.h"
+ #include "hts_internal.h"
+ #include "sam_internal.h"
++#include "pbgz_glue.h"
+ #include "htslib/hfile.h"
+ #include "htslib/hts_alloc.h"
+ #include "htslib/hts_endian.h"
+@@ -1075,6 +1076,11 @@
+         ret = cram_index_build(fp->fp.cram, fn, fnidx);
+         break;
+ 
++    case pbgz:
++        ret = pbgz_glue_index_build(fn, fnidx, nthreads);
++        if (ret != 0) ret = -1;
++        break;
++
+     case bam:
+     case sam:
+         if (fp->format.compression != bgzf) {
+@@ -1143,6 +1149,10 @@
+         return fp->fp.cram->idxfp ? 0 : -1;
+     }
+ 
++    if (fp->format.format == pbgz) {
++        return pbgz_glue_writer_set_index(fp->state, fnidx) == 0 ? 0 : -1;
++    }
++
+     return -1;
+ }
+ 
+@@ -1167,6 +1177,8 @@
+ 
+     } else if (fp->format.format == cram) {
+         // flushed and closed by cram_close
++    } else if (fp->format.format == pbgz) {
++        // The pbgz writer builds .pbgzi while closing (see hts_close).
+     }
+ 
+     return 0;
+@@ -1673,6 +1685,36 @@
+         return (hts_idx_t *) idx;
+         }
+ 
++    case pbgz: {
++        hts_pbgz_idx_t *idx = calloc(1, sizeof (hts_pbgz_idx_t));
++        if (idx == NULL) return NULL;
++        idx->fmt = HTS_FMT_PBGZI;
++        idx->state = fp->state;
++
++        /* Opt-in idxstats acceleration: the sidecar is written by the index
++           builder. Older indexes have none, so stats stay unavailable. */
++        idx->nref = fp->bam_header != NULL ? sam_hdr_nref(fp->bam_header) : 0;
++        if (idx->nref > 0) {
++            idx->mapped = calloc(idx->nref, sizeof(uint64_t));
++            idx->unmapped = calloc(idx->nref, sizeof(uint64_t));
++        }
++        if ((idx->nref > 0 && idx->mapped != NULL && idx->unmapped != NULL) ||
++            idx->nref == 0) {
++            if (pbgz_glue_index_read_stats(fn, fnidx, idx->mapped, idx->unmapped,
++                                           idx->nref, &idx->no_coord) == 0) {
++                idx->has_stats = 1;
++            }
++        }
++        if (!idx->has_stats) {
++            free(idx->mapped);
++            free(idx->unmapped);
++            idx->mapped = idx->unmapped = NULL;
++            idx->nref = 0;
++            idx->no_coord = 0;
++        }
++        return (hts_idx_t *) idx;
++        }
++
+     default:
+         return NULL; // TODO Would use tbx_index_load if it returned hts_idx_t
+     }
+@@ -1749,6 +1791,29 @@
+     return iter;
+ }
+ 
++static hts_itr_t *pbgz_itr_query(const hts_idx_t *idx, int tid, hts_pos_t beg, hts_pos_t end,
++                                 hts_readrec_func *readrec)
++{
++    const hts_pbgz_idx_t *pidx = (const hts_pbgz_idx_t *) idx;
++    hts_itr_t *iter = (hts_itr_t *) calloc(1, sizeof(hts_itr_t));
++    if (iter == NULL) return NULL;
++
++    iter->read_rest = 1;
++    iter->off = NULL;
++    iter->bins.a = NULL;
++    iter->readrec = readrec;
++    iter->tid = tid;
++    iter->beg = beg;
++    iter->end = end;
++    iter->curr_off = 0;
++
++    if (pbgz_glue_reader_seek(pidx->state, tid, beg, end) != 0) {
++        free(iter);
++        return NULL;
++    }
++    return iter;
++}
++
+ hts_itr_t *sam_itr_queryi(const hts_idx_t *idx, int tid, hts_pos_t beg, hts_pos_t end)
+ {
+     const hts_cram_idx_t *cidx = (const hts_cram_idx_t *) idx;
+@@ -1756,6 +1821,8 @@
+         return hts_itr_query(NULL, tid, beg, end, sam_readrec_rest);
+     else if (cidx->fmt == HTS_FMT_CRAI)
+         return cram_itr_query(idx, tid, beg, end, sam_readrec);
++    else if (cidx->fmt == HTS_FMT_PBGZI)
++        return pbgz_itr_query(idx, tid, beg, end, sam_readrec);
+     else
+         return hts_itr_query(idx, tid, beg, end, sam_readrec);
+ }
+@@ -1770,7 +1837,8 @@
+ {
+     const hts_cram_idx_t *cidx = (const hts_cram_idx_t *) idx;
+     return hts_itr_querys(idx, region, bam_name2id_wrapper, hdr,
+-                          cidx->fmt == HTS_FMT_CRAI ? cram_itr_query : hts_itr_query,
++                          cidx && cidx->fmt == HTS_FMT_CRAI ? cram_itr_query
++                          : (cidx && cidx->fmt == HTS_FMT_PBGZI ? pbgz_itr_query : hts_itr_query),
+                           sam_readrec);
+ }
+ 
+@@ -1783,6 +1851,27 @@
+     if (!cidx || !hdr)
+         return NULL;
+ 
++    if (cidx->fmt == HTS_FMT_PBGZI) {
++        const hts_pbgz_idx_t *pidx = (const hts_pbgz_idx_t *) idx;
++        r_list = hts_reglist_create(regarray, regcount, &r_count, hdr,
++                                    (hts_name2id_f)(bam_name2id));
++        if (!r_list)
++            return NULL;
++        if (pbgz_glue_reader_set_regions(pidx->state, r_list, r_count) != 0) {
++            hts_reglist_free(r_list, r_count);
++            return NULL;
++        }
++        hts_itr_t *iter = (hts_itr_t *) calloc(1, sizeof(hts_itr_t));
++        if (iter == NULL) {
++            hts_reglist_free(r_list, r_count);
++            return NULL;
++        }
++        iter->read_rest = 1;
++        iter->readrec = sam_readrec;
++        hts_reglist_free(r_list, r_count);
++        return iter;
++    }
++
+     hts_itr_t *itr = NULL;
+     if (cidx->fmt == HTS_FMT_CRAI) {
+         r_list = hts_reglist_create(regarray, regcount, &r_count, cidx->cram, cram_name2id);
+@@ -1808,6 +1897,18 @@
+     if(!cidx || !hdr || !reglist)
+         return NULL;
+ 
++    if (cidx->fmt == HTS_FMT_PBGZI) {
++        const hts_pbgz_idx_t *pidx = (const hts_pbgz_idx_t *) idx;
++        if (pbgz_glue_reader_set_regions(pidx->state, reglist, regcount) != 0)
++            return NULL;
++        hts_itr_t *iter = (hts_itr_t *) calloc(1, sizeof(hts_itr_t));
++        if (iter == NULL)
++            return NULL;
++        iter->read_rest = 1;
++        iter->readrec = sam_readrec;
++        return iter;
++    }
++
+     if (cidx->fmt == HTS_FMT_CRAI)
+         return hts_itr_regions(idx, reglist, regcount, cram_name2id, cidx->cram,
+                    hts_itr_multi_cram, cram_readrec, cram_pseek, cram_ptell);
+@@ -1945,6 +2046,14 @@
+         h = sam_hdr_sanitise(sam_hdr_dup(fp->fp.cram->header));
+         break;
+ 
++    case pbgz:
++        h = pbgz_glue_reader_header(fp->state);
++        if (h == NULL) {
++            errno = EFTYPE;
++            return NULL;
++        }
++        break;
++
+     case sam:
+         h = sam_hdr_create(fp);
+         break;
+@@ -1995,6 +2104,10 @@
+         }
+         break;
+ 
++    case pbgz:
++        if (pbgz_glue_writer_header(fp->state, h) != 0) return -1;
++        break;
++
+     case text_format:
+         fp->format.category = sequence_data;
+         fp->format.format = sam;
+@@ -4296,6 +4409,12 @@
+             ret = sam_read1_cram(fp, h, &b);
+             break;
+ 
++        case pbgz:
++            ret = pbgz_glue_reader_read(fp->state, h, b);
++            if (ret == 0) ret = -1;   /* pbgz 0 = EOF; htslib -1 = EOF */
++            else if (ret < 0) ret = -2;
++            break;
++
+         case sam:
+             ret = sam_read1_sam(fp, h, b);
+             break;
+@@ -4581,6 +4700,9 @@
+     case cram:
+         return cram_put_bam_seq(fp->fp.cram, (bam1_t *)b);
+ 
++    case pbgz:
++        return pbgz_glue_writer_write(fp->state, h, b);
++
+     case text_format:
+         fp->format.category = sequence_data;
+         fp->format.format = sam;
+@@ -5207,6 +5329,7 @@
+     }
+     else if (strcasecmp(format, "bam") == 0) strcpy(mode, "b");
+     else if (strcasecmp(format, "cram") == 0) strcpy(mode, "c");
++    else if (strcasecmp(format, "pbgz") == 0) strcpy(mode, "P");
+     else if (strcasecmp(format, "sam") == 0) strcpy(mode, "");
+     else if (strcasecmp(format, "sam.gz") == 0) strcpy(mode, "z");
+     else if (strcasecmp(format, "fastq") == 0 ||
+@@ -5267,6 +5390,8 @@
+         *cp++ = 'b';
+     } else if (strncmp(format, "cram", format_len) == 0) {
+         *cp++ = 'c';
++    } else if (strncmp(format, "pbgz", format_len) == 0) {
++        *cp++ = 'P';
+     } else if (strncmp(format, "cram2", format_len) == 0) {
+         *cp++ = 'c';
+         strcpy(cp, ",VERSION=2.1");

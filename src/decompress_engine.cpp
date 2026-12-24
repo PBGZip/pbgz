@@ -21,6 +21,8 @@
 #include "pbgz_types.h"
 #include "codec_actuator_adapter.h"
 #include "sam_info.h"
+#include "pbgz_context.h"
+#include "sam_actuator.h"
 #include "utils/checksum.h"
 
 #include <bzlib.h>
@@ -106,11 +108,67 @@ BlockReader* DecompressEngine::createBlockReader() {
         }
     }
 
+    /* Region iterator: consume block 0 (header) to build SamInfo, then jump to the
+       indexed data block. The header block itself is not re-emitted to the caller. */
+    if (seekOffset != 0) {
+        if (!readHeaderForSeek(pbgzReader) || pbgzReader->seekToOffset(seekOffset) != 0) {
+            LOG_ERROR("Seek to block offset %llu failed", (unsigned long long)seekOffset);
+            MemoryUtil::safeDeleteClass(pbgzReader);
+            return nullptr;
+        }
+        /* The writer's reorder cache starts at this block id; block 0 (header) was
+           consumed for SamInfo and is not emitted to the caller. */
+        if (seekBlockId != 0) {
+            setBlockIdToWrite((int64_t)seekBlockId);
+        }
+    }
+
     return pbgzReader;
+}
+
+bool DecompressEngine::readHeaderForSeek(PbgzBlockReader* blockReader)
+{
+    if (blockReader == nullptr) {
+        return false;
+    }
+
+    RoughIOBlock headerIn(1u << 20);
+    RoughIOBlock headerOut(1u << 20);
+    const int64_t n = blockReader->readBlock(&headerIn);
+    if (n <= 0) {
+        LOG_ERROR("Seek: failed to read header block");
+        return false;
+    }
+    if (headerIn.getMetaLen() == 0) {
+        LOG_ERROR("Seek: first block has no metadata");
+        return false;
+    }
+
+    SamCodecActuator headerActuator(&headerIn, &headerOut, this, pRefGene);
+    headerActuator.initMetaInfo();
+    if (headerActuator.decompressHeader(&headerOut) != 0) {
+        LOG_ERROR("Seek: failed to decompress header block");
+        return false;
+    }
+    if (headerOut.getDataLen() > 0) {
+        seekHeaderText.assign(headerOut.getBuffer(),
+                              headerOut.getBuffer() + headerOut.getDataLen());
+    }
+    return true;
 }
 
 BlockWriter* DecompressEngine::createBlockWriter() {
     if (parameter.isDecToBam) {
+        if (parameter.rawBamOutput) {
+            /* Library raw-BAM stream: the output blocks already hold the BAM header
+               and records; write payload bytes without BGZF framing. */
+            BlockWriter* blockWriter = MemoryUtil::safeNewClass<BlockWriter>(ioWriter);
+            if (blockWriter == nullptr) {
+                LOG_ERROR("Failed to create raw bam writer.");
+                return nullptr;
+            }
+            return blockWriter;
+        }
         /* -b: write BAM. BGZF deflate workers are sized at one per three coding
            threads, rounded up (see bamDeflateThreadNum). */
         BlockWriter* blockWriter = MemoryUtil::safeNewClass<BamWriter>(
@@ -416,10 +474,12 @@ void DecompressEngine::drainOutputStage() {
 }
 
 void DecompressEngine::bamConvertWorker() {
+    pbgz_ctx::Scope scope(runtimeContext.get());
     pthread_setname_np(pthread_self(), "sam2bam");
     /* The per-block line conversion keeps its own small budget; the stage itself is the
        dedicated thread that decouples it from the writer. */
     SamToBamConverter converter(bamConvertThreadNum(parameter.threadNum));
+    bool seeded = false;
     std::map<int64_t, RoughIOBlock*> pending;
     bool headerDone = false;
 
@@ -443,6 +503,14 @@ void DecompressEngine::bamConvertWorker() {
             break;
         }
 
+        /* A region seek consumed the header block before any worker started;
+           seed the reference table from the reader-captured header now that it is
+           guaranteed to be published (the first data block carries the barrier). */
+        if (!seeded && !seekHeaderText.empty()) {
+            converter.seedHeader(seekHeaderText.data(), seekHeaderText.size());
+            seeded = true;
+            headerDone = true;
+        }
         if (!headerDone) {
             const bool alignment = BlockUtil::isSAMBlock(block->getBlockType()) ||
                                    BlockUtil::isBAMBlock(block->getBlockType());
@@ -476,6 +544,7 @@ void DecompressEngine::bamConvertWorker() {
 }
 
 void DecompressEngine::bamToSamWorker() {
+    pbgz_ctx::Scope scope(runtimeContext.get());
     pthread_setname_np(pthread_self(), "bam2sam");
     BamToSamConverter converter;
     while (true) {

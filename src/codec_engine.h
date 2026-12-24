@@ -38,10 +38,16 @@ protected:
     }
 
     virtual void printHeadInfo() override {
+        if (parameter.quiet) {
+            return;
+        }
         PbgzManager::getInstance().printHeadInfo(parameter);
     }
 
     virtual void fileDecisionProc(RoughIOBlock* firstBlock) override {
+        if (parameter.quiet) {
+            return;
+        }
         PbgzManager::getInstance().printFileType(firstBlock->getBlockType());
     }
 

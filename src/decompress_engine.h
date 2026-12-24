@@ -62,6 +62,16 @@ public:
         readHeadBlockFlag = flag;
     }
 
+    /* Region iteration: after reading/decompressing the header block, reposition
+       the reader to this absolute block offset. 0 keeps sequential reading. */
+    void setSeekOffset(uint64_t offset) {
+        seekOffset = offset;
+    }
+
+    void setSeekBlockId(uint32_t blockId) {
+        seekBlockId = blockId;
+    }
+
 protected:
     BlockReader* createBlockReader() override;
 
@@ -112,6 +122,9 @@ private:
 
     bool initRefGene(PbgzBlockReader* blockReader);
 
+    /* Decompress block 0 before seeking so SamInfo has the @SQ table. */
+    bool readHeaderForSeek(PbgzBlockReader* blockReader);
+
     bool initRefeIndex();
 
     int64_t readBlockByPostition(BlockReader* blockReader);
@@ -141,4 +154,11 @@ private:
     uint32_t refPosBegin = 0;
     uint32_t refPosEnd = 0;
     bool refPosRegionValid = true;
+
+    /* 0 = sequential; otherwise an absolute block offset from .pbgzi. */
+    uint64_t seekOffset = 0;
+    uint32_t seekBlockId = 0;
+    /* Decompressed SAM header text captured for a seek, used to seed the SAM->BAM
+       converter when converting a SAM archive after a region jump. */
+    std::vector<uint8_t> seekHeaderText;
 };

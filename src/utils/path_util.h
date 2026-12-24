@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace PathUtil {
@@ -101,6 +102,19 @@ namespace PathUtil {
     /// @param fileName Gzip file name
     /// @return Uncompressed size in bytes, or 0 when unknown
     int64_t getGzUncompressedSize(const std::string& fileName);
+
+    /// @brief Estimate the uncompressed size of a BGZF/gzip file from a head sample.
+    ///
+    /// BGZF members carry their uncompressed length (ISIZE) and total length (BSIZE)
+    /// in every member, so a small head sample gives the compression ratio without
+    /// reading the whole file. Single-member gzip is measured exactly.
+    ///
+    /// @param fileName Gzip/BGZF file name
+    /// @param sampleBytes Bytes of the file to inspect before extrapolating
+    /// @return Estimated uncompressed size in bytes, or 0 when the file is not a
+    ///         recognised BGZF/gzip stream
+    int64_t estimateGzUncompressedSize(const std::string& fileName,
+                                       uint64_t sampleBytes = 4ull << 20);
 
     /// @brief Extract original filename from gzip file header
     /// @param fileName Gzip file name
