@@ -13,5 +13,8 @@
 #define _BWT_H_
 
 int fc_transform(unsigned char * T, int n, unsigned char * num_indexes, int * indexes);
+/* Primary-index-only BWT (no auxiliary index samples).  Decoding uses fc_untransform
+   with num_indexes == 0, which is part of the existing stream format. */
+int fc_transform_single(unsigned char * T, int n, int * index);
 int fc_untransform(unsigned char * T, int n, int index, unsigned char num_indexes, int * indexes);
 #endif

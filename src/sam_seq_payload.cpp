@@ -680,10 +680,17 @@ CoderType seqDecideCoder(int64_t fcSize, int64_t ctxSize, int64_t akSize, uint64
     const double fcGain = 1.0 - (double)fcSize / (double)akSize;
     const double ctxGain = 1.0 - (double)ctxSize / (double)akSize;
     const bool large = (fileBytes >= (8ull << 30));
-    if (fcGain >= 0.03 && !(large && fcGain < 0.10)) {
+    /* Three tiers.  Small/medium files keep their historical thresholds.  On a
+       large file a smaller FC gain is still worth taking after the DNA FC path
+       (compact alphabet model, LZP probe, primary-index BWT), while a moderate
+       gain now falls to the faster order-2 context coder instead of jumping all
+       the way to the packed order-1 speed tier. */
+    const double fcGate = large ? 0.06 : 0.03;
+    if (fcGain >= fcGate) {
         return CoderType::FC;
     }
-    if (ctxGain >= 0.05) {
+    const double ctxGate = large ? 0.04 : 0.05;
+    if (ctxGain >= ctxGate) {
         return CoderType::ARITH_CTX;
     }
     return CoderType::ARITH_K;

@@ -3512,7 +3512,7 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
     bool wholeTried = false;
     auto attempt = [&](bool preferWholeSpan) -> bool {
         SeqConsensusOptions opt;
-        opt.maxWindowBases = (level >= 8) ? (32LL << 20) : (4LL << 20);
+        opt.maxWindowBases = (level >= 8) ? (256LL << 20) : (32LL << 20);
         opt.denseWindowBases = 16LL << 10;
         opt.maxWindows = 64;
         opt.minCoverageShift = 3;
@@ -3603,9 +3603,7 @@ bool bamBuildConsensus(const BamColumns& colsRef, uint8_t level,
                             if (readPos + n > len) {
                                 n = len - readPos;
                             }
-                            for (uint32_t k = 0; k < n; ++k) {
-                                builder.addBase(refPos + (int64_t)k, seq[readPos + k]);
-                            }
+                            builder.addBases(refPos, seq + readPos, n);
                             readPos += n;
                             refPos += n;
                         } else if (op == 1 || op == 4) {

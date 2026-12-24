@@ -69,6 +69,31 @@ int fc_transform(unsigned char * T, int n, unsigned char * num_indexes, int * in
     return FC_LACK_OF_MEMORY;
 }
 
+int fc_transform_single(unsigned char * T, int n, int * index)
+{
+    if ((T == nullptr) || (index == nullptr) || (n < 0))
+    {
+        return FC_BAD_ARGS;
+    }
+    if (n <= 1)
+    {
+        *index = n;
+        return n;
+    }
+    if (int * A = (int *)malloc(n * sizeof(int)))
+    {
+        int result = transform_primary(T, T, A, n);
+        free(A);
+        if (result < 0)
+        {
+            return (result == -2) ? FC_LACK_OF_MEMORY : FC_BAD_ARGS;
+        }
+        *index = result;
+        return result;
+    }
+    return FC_LACK_OF_MEMORY;
+}
+
 int fc_untransform(unsigned char * T, int n, int index, unsigned char num_indexes, int * indexes)
 {
     if ((T == NULL) || (n < 0) || (index <= 0) || (index > n))

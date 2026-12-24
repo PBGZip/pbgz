@@ -212,6 +212,43 @@ void SeqConsensusBuilder::addBase(int64_t globalRefPos, uint8_t base)
     }
 }
 
+void SeqConsensusBuilder::addBases(int64_t globalRefPos, const uint8_t* bases, uint32_t len)
+{
+    if (windows_.empty() || bases == nullptr || len == 0) {
+        return;
+    }
+    /* The common whole-span case (long-read self reference) has a single window:
+       avoid the per-base binary search and function call. */
+    if (windows_.size() == 1) {
+        const SeqConsensusWindow& w = windows_[0];
+        const int64_t rel0 = globalRefPos - w.windowStart;
+        if (rel0 >= 0 && rel0 + (int64_t)len <= w.windowBases) {
+            uint8_t* c0 = counters_[0].c[0].data();
+            uint8_t* c1 = counters_[0].c[1].data();
+            uint8_t* c2 = counters_[0].c[2].data();
+            uint8_t* c3 = counters_[0].c[3].data();
+            for (uint32_t i = 0; i < len; ++i) {
+                uint8_t* dst;
+                switch (bases[i]) {
+                    case 'A': dst = c0; break;
+                    case 'C': dst = c1; break;
+                    case 'T': dst = c2; break;
+                    case 'G': dst = c3; break;
+                    default: continue;
+                }
+                uint8_t& c = dst[(size_t)rel0 + i];
+                if (c < 255) {
+                    ++c;
+                }
+            }
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        addBase(globalRefPos + (int64_t)i, bases[i]);
+    }
+}
+
 bool SeqConsensusBuilder::finish()
 {
     std::vector<SeqConsensusWindow> kept;
