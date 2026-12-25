@@ -6,15 +6,16 @@ diff -Nur -x htslib a/Makefile b/Makefile
              bam_ampliconclip.o amplicon_stats.o bam_import.o bam_samples.o \
              bam_consensus.o consensus_pileup.o reference.o reset.o cram_size.o \
 -            bam_checksum.o
-+            pbgz_size.o bam_checksum.o
++            pbgz_size.o pbgz_makeref.o bam_checksum.o
  LZ4OBJS  =  $(LZ4DIR)/lz4.o
  
  prefix      = /usr/local
-@@ -208,6 +208,7 @@
+@@ -208,6 +208,8 @@
  bedidx.o: bedidx.c config.h $(bedidx_h) $(htslib_ksort_h) $(htslib_kseq_h) $(htslib_khash_h) $(sam_utils_h)
  consensus_pileup.o: consensus_pileup.c config.h $(htslib_sam_h) $(consensus_pileup_h)
  cram_size.o: cram_size.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_cram_h) $(htslib_kstring_h) $(htslib_khash_h) $(samtools_h) $(sam_opts_h) $(htslib_hfile_h)
 +pbgz_size.o: pbgz_size.c config.h $(htslib_hts_h) $(htslib_sam_h) $(htslib_hfile_h) $(samtools_h) $(HTSDIR)/pbgz_glue.h
++pbgz_makeref.o: pbgz_makeref.c config.h $(htslib_hts_h) $(htslib_sam_h) $(htslib_hfile_h) $(samtools_h) $(HTSDIR)/pbgz_glue.h
  cut_target.o: cut_target.c config.h $(htslib_hts_h) $(htslib_sam_h) $(htslib_faidx_h) $(htslib_hts_alloc_h) $(samtools_h) $(sam_opts_h)
  dict.o: dict.c config.h $(htslib_khash_h) $(htslib_kseq_h) $(htslib_hts_h) $(samtools_h)
  faidx.o: faidx.c config.h $(htslib_faidx_h) $(htslib_hts_h) $(htslib_hfile_h) $(htslib_kstring_h) $(htslib_bgzf_h) $(htslib_thread_pool_h) $(sam_opts_h) $(samtools_h)
@@ -456,27 +457,30 @@ diff -Nur -x htslib a/bam_reheader.c b/bam_reheader.c
 diff -Nur -x htslib a/bamtk.c b/bamtk.c
 --- a/bamtk.c	2026-06-16 20:49:42.000000000 +0800
 +++ b/bamtk.c	2026-12-02 10:27:22.678846166 +0800
-@@ -74,6 +74,7 @@
+@@ -74,6 +74,8 @@
  int main_reference(int argc, char *argv[]);
  int main_reset(int argc, char *argv[]);
  int main_cram_size(int argc, char *argv[]);
 +int main_pbgz_size(int argc, char *argv[]);
++int main_pbgz_makeref(int argc, char *argv[]);
  int main_checksum(int argc, char *argv[]);
  
  const char *samtools_version(void)
-@@ -193,6 +194,7 @@
+@@ -193,6 +194,8 @@
  "     flagstat       simple stats\n"
  "     idxstats       BAM index stats\n"
  "     cram-size      list CRAM Content-ID and Data-Series sizes\n"
 +"     pbgz-size      list PBGZ data-series compression statistics\n"
++"     makeref        build a PBGZ .ni reference index from FASTA\n"
  "     phase          phase heterozygotes\n"
  "     stats          generate stats (former bamcheck)\n"
  "     ampliconstats  generate amplicon specific stats\n"
-@@ -294,6 +296,7 @@
+@@ -294,6 +296,8 @@
      else if (strcmp(argv[1], "consensus") == 0) ret = main_consensus(argc-1, argv+1);
      else if (strcmp(argv[1], "reference") == 0) ret = main_reference(argc-1, argv+1);
      else if (strcmp(argv[1], "cram-size") == 0) ret = main_cram_size(argc-1, argv+1);
 +    else if (strcmp(argv[1], "pbgz-size") == 0) ret = main_pbgz_size(argc-1, argv+1);
++    else if (strcmp(argv[1], "makeref") == 0) ret = main_pbgz_makeref(argc-1, argv+1);
      else if (strcmp(argv[1], "checksum") == 0) ret = main_checksum(argc-1, argv+1);
      else if (strcmp(argv[1], "version") == 0 || \
               strcmp(argv[1], "--version") == 0)
@@ -501,6 +505,152 @@ diff -Nur -x htslib a/cram_size.c b/cram_size.c
      if (!(h = sam_hdr_read(in)))
          goto err;
  
+diff -Nur -x htslib a/pbgz_makeref.c b/pbgz_makeref.c
+--- a/pbgz_makeref.c
++++ b/pbgz_makeref.c
+@@ -0,0 +1,142 @@
++/*  pbgz_makeref.c -- build a PBGZ .ni reference index from FASTA.
++
++    Streams the input twice, matching `pbgz makeref`; the C ABI does the work.
++*/
++#include <config.h>
++
++#include <errno.h>
++#include <getopt.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "pbgz/pbgz.h"
++#include "pbgz_glue.h"
++#include "samtools.h"
++
++static void pbgz_makeref_usage(FILE *fp)
++{
++    fprintf(fp, "Usage: samtools makeref [options] <reference.fa>\n");
++    fprintf(fp, "\n");
++    fprintf(fp, "Build a reusable PBGZ reference index (.ni) from a FASTA file.\n");
++    fprintf(fp, "\n");
++    fprintf(fp, "Options:\n");
++    fprintf(fp, "  -o, --output FILE   output .ni path [<reference>.ni]\n");
++    fprintf(fp, "  -@, --threads INT   number of worker threads [1]\n");
++    fprintf(fp, "  -t INT              alias for --threads\n");
++    fprintf(fp, "  -f, --force         overwrite an existing .ni file\n");
++    fprintf(fp, "  -h, --help          display this help and exit\n");
++}
++
++int main_pbgz_makeref(int argc, char *argv[])
++{
++    int c;
++    int threads = 1;
++    int force = 0;
++    const char *out = NULL;
++    char *out_alloc = NULL;
++    const char *fn;
++    int ret = 1;
++
++    static const struct option lopts[] = {
++        {"output",  required_argument, NULL, 'o'},
++        {"threads", required_argument, NULL, '@'},
++        {"force",   no_argument,       NULL, 'f'},
++        {"help",    no_argument,       NULL, 'h'},
++        {NULL, 0, NULL, 0}
++    };
++
++    while ((c = getopt_long(argc, argv, "o:@:t:fh", lopts, NULL)) >= 0) {
++        switch (c) {
++        case 'o':
++            out = optarg;
++            break;
++        case '@':
++        case 't': {
++            char *end = NULL;
++            errno = 0;
++            long v = strtol(optarg, &end, 10);
++            if (errno != 0 || end == optarg || *end != '\0' || v < 1 || v > 1024) {
++                print_error("makeref", "invalid thread count '%s' (expected 1..1024)",
++                            optarg);
++                pbgz_makeref_usage(stderr);
++                return 1;
++            }
++            threads = (int)v;
++            break;
++        }
++        case 'f':
++            force = 1;
++            break;
++        case 'h':
++            pbgz_makeref_usage(stdout);
++            return 0;
++        default:
++            pbgz_makeref_usage(stderr);
++            return 1;
++        }
++    }
++
++    if (argc - optind != 1) {
++        pbgz_makeref_usage(stderr);
++        return 1;
++    }
++    fn = argv[optind];
++
++    if (strcmp(fn, "-") == 0) {
++        print_error("makeref", "reference must be a regular FASTA file, not stdin");
++        return 1;
++    }
++    struct stat st;
++    if (stat(fn, &st) != 0) {
++        print_error_errno("makeref", "failed to open '%s'", fn);
++        return 1;
++    }
++    if (!S_ISREG(st.st_mode)) {
++        print_error("makeref", "reference '%s' must be a regular file", fn);
++        return 1;
++    }
++
++    if (out == NULL) {
++        size_t len = strlen(fn) + sizeof(".ni");
++        out_alloc = (char *)malloc(len);
++        if (out_alloc == NULL) {
++            print_error("makeref", "out of memory");
++            return 1;
++        }
++        snprintf(out_alloc, len, "%s.ni", fn);
++        out = out_alloc;
++    }
++    if (strcmp(out, "-") == 0) {
++        print_error("makeref", "output index must be written to a file");
++        goto done;
++    }
++    if (strcmp(fn, out) == 0) {
++        print_error("makeref", "output path must differ from the reference FASTA");
++        goto done;
++    }
++    if (stat(out, &st) == 0 && !force) {
++        print_error("makeref", "'%s' already exists; use -f to overwrite", out);
++        goto done;
++    }
++
++    {
++        int rc = pbgz_glue_makeref(fn, out, threads);
++        if (rc == PBGZ_ERR_FORMAT) {
++            print_error("makeref", "'%s' is already a PBGZ reference index", fn);
++            goto done;
++        }
++        if (rc != PBGZ_OK) {
++            print_error("makeref", "failed to create reference index '%s'", out);
++            goto done;
++        }
++    }
++    ret = 0;
++
++done:
++    free(out_alloc);
++    return ret;
++}
 diff -Nur -x htslib a/pbgz_size.c b/pbgz_size.c
 --- a/pbgz_size.c	1970-01-01 08:00:00.000000000 +0800
 +++ b/pbgz_size.c	2026-12-02 10:27:22.678846166 +0800

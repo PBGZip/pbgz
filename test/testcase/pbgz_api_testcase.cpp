@@ -325,6 +325,40 @@ TEST(PbgzApiTest, NonseekableStreamRoundTrip)
     fclose(fp);
 }
 
+TEST(PbgzApiTest, MakeReferenceIndex)
+{
+    const std::string fasta = "pbgz_makeref_test.fa";
+    const std::string ni = fasta + ".ni";
+    const std::string ni2 = fasta + ".second.ni";
+    std::remove(fasta.c_str());
+    std::remove(ni.c_str());
+    std::remove(ni2.c_str());
+
+    FILE *fp = fopen(fasta.c_str(), "wb");
+    ASSERT_NE(nullptr, fp);
+    fputs(">chrA\nACGTACGTAC\n>chrB\nTTTT\n", fp);
+    fclose(fp);
+
+    EXPECT_EQ(PBGZ_OK, pbgz_makeref(fasta.c_str(), ni.c_str(), 2));
+    FILE *in = fopen(ni.c_str(), "rb");
+    ASSERT_NE(nullptr, in);
+    char magic[4] = {0};
+    ASSERT_EQ(4u, fread(magic, 1, 4, in));
+    EXPECT_EQ(0, memcmp(magic, "PBGZ", 4));
+    fseek(in, 0, SEEK_END);
+    EXPECT_GT(ftell(in), 4L);
+    fclose(in);
+
+    EXPECT_EQ(PBGZ_ERR_ARG, pbgz_makeref(fasta.c_str(), fasta.c_str(), 1));
+    EXPECT_EQ(PBGZ_ERR_ARG, pbgz_makeref(fasta.c_str(), ni.c_str(), 0));
+    EXPECT_EQ(PBGZ_ERR_FORMAT, pbgz_makeref(ni.c_str(), ni2.c_str(), 1));
+    EXPECT_EQ(PBGZ_ERR_IO, pbgz_makeref("pbgz_makeref_missing.fa", ni2.c_str(), 1));
+
+    std::remove(fasta.c_str());
+    std::remove(ni.c_str());
+    std::remove(ni2.c_str());
+}
+
 TEST(PbgzApiTest, ArgumentValidation)
 {
     pbgz_options opt;

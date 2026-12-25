@@ -10,6 +10,7 @@ This document records important changes to the PBGZ project.
 - Updated samtools/htslib adapter to stream pbgz input/output directly without temporary staging files.
 - `samtools quickcheck` now validates the new End Frame format only; legacy dynamic-meta archives are no longer accepted.
 - Added lazy external-reference loading and partial-field BAM decoding for htslib readers.
+- Added `samtools makeref` to build reusable `.ni` reference indexes from FASTA, matching `pbgz makeref`.
 
 ## [2.2.0] - 2026-12-16
 

@@ -227,6 +227,7 @@ $SAMTOOLS merge -O pbgz -o merged.pbgz a.pbgz b.pbgz
 $SAMTOOLS view -@ 8 -O pbgz -o out.pbgz in.bam
 $SAMTOOLS view -@ 8 -T ref.fa -O pbgz -o out.pbgz in.bam
 $SAMTOOLS view -T ref.fa out.pbgz
+$SAMTOOLS makeref ref.fa -o ref.fa.ni -@ 8   # 构建可复用参考索引
 $SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
 ```
 
@@ -308,6 +309,7 @@ $SAMTOOLS view cli.pbgz
 - 区域查询是块级 seek，块内仍需解码过滤。
 - 打补丁后的 samtools 构建硬依赖 libpbgz，没有 `--disable-pbgz` 开关。
 - 外部参考归档的 header/元数据与仅需 flag/坐标的命令不再要求 `-T`：`quickcheck`、`view -H`、`idxstats`（含索引 sidecar）和 `flagstat` 均可在不提供 FASTA 时工作；需要完整记录内容的命令（`view`、`mpileup`、`fastq` 等）仍需 `-T ref.fa`，因为必须解码 SEQ。
+- `samtools makeref [options] ref.fa` 可从 FASTA 构建可复用 PBGZ `.ni` 参考索引（默认输出 `ref.fa.ni`，支持 `-o`、`-@`/`-t`、`-f`），等价于 `pbgz makeref`。
 
 ### 基本用法
 
