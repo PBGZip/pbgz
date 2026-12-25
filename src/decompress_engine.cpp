@@ -33,7 +33,6 @@ BlockReader* DecompressEngine::createBlockReader() {
     if (baseFileMeta.getMetaData().isMember("block_size")) {
         fileBlockSize = baseFileMeta.getMetaData("block_size").asUInt();
     }
-    dynamicFileMeta = pbgzReader->getDynamicFileMeta();
     if (!parameter.refeGenePos.empty()) {
         auto srcTypeOf = [](const Json::Value& m) -> BlockType {
             if (m.isMember("srcFileType")) {
@@ -42,21 +41,15 @@ BlockReader* DecompressEngine::createBlockReader() {
             return TYPE_UNKNOW;
         };
         BlockType srcType = srcTypeOf(baseFileMeta.getMetaData());
-        if (srcType == TYPE_UNKNOW) {
-            srcType = srcTypeOf(dynamicFileMeta.getMetaData());
-        }
         if (srcType != SAM && srcType != BAM) {
             fprintf(stderr, "The -p (position) parameter is only valid for SAM/BAM files.\n");
             MemoryUtil::safeDeleteClass(pbgzReader);
             return nullptr;
         }
     }
-    if (dynamicFileMeta.getMetaData().isMember("qual_prior")) {
-        (void)unpackQualPrior(pbgzReader, dynamicFileMeta.getMetaData("qual_prior"));
-    }
-    /* POS delta prior: hex-encoded in the file meta, parsed once here. */
-    if (dynamicFileMeta.getMetaData().isMember("pos_prior")) {
-        const std::string& hex = dynamicFileMeta.getMetaData("pos_prior").asString();
+    /* POS delta prior: hex-encoded in base file meta, parsed once here. */
+    if (baseFileMeta.getMetaData().isMember("pos_prior")) {
+        const std::string& hex = baseFileMeta.getMetaData("pos_prior").asString();
         auto nib = [](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
             if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -145,65 +138,16 @@ void DecompressEngine::releaseBlockWriter(BlockWriter* &blockWriter) {
     MemoryUtil::safeDeleteClass(blockWriter);
 }
 
-/* Load the QUAL prior on demand for random access: seek to its package-relative offset,
-   read the block, and claim it. The read position is restored afterward. */
-bool DecompressEngine::unpackQualPrior(PbgzBlockReader* blockReader, Json::Value& priorMeta) {
-    if (blockReader == nullptr || !priorMeta.isMember("offset")) {
-        return false;
-    }
-
-    SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
-    if (fileReader == nullptr) {
-        LOG_DEBUG("Input is not seekable, qual prior stays on the streaming path");
-        return false;
-    }
-
-    const int64_t offset = priorMeta["offset"].asInt64();
-    const int64_t packageStart = (int64_t)blockReader->getCurrentFileStart();
-    const int64_t blockAddress = packageStart + offset;
-    const int64_t packageIndex = blockReader->getCurrentFileIndex();
-    /* The offset is only used to seek; registration and lookup use the package index. */
-    if (qualPriorConsumer.forPackage(packageIndex) != nullptr) {
-        return true;
-    }
-
-    const uint32_t dstLen = (uint32_t)priorMeta["dstlen"].asUInt();
-    RoughIOBlock* block = MemoryUtil::safeNewClass<RoughIOBlock>(dstLen + (1u << 16));
-    if (block == nullptr) {
-        return false;
-    }
-
-    const size_t readPos = fileReader->getCurrentPos();
-    fileReader->seekIO(blockAddress);
-    bool ok = (blockReader->readBlock(block) > 0) &&
-              qualPriorConsumer.claim(block, packageIndex);
-    fileReader->seekIO((int64_t)readPos);
-    MemoryUtil::safeDeleteClass(block);
-
-    if (!ok) {
-        LOG_ERROR("Read qual prior at offset %ld failed", (long)blockAddress);
-    }
-    return ok;
-}
-
 bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
     if (blockReader == nullptr) {
         return false;
     }
 
-    /* refe metadata may live in baseFileMeta or dynamicFileMeta. */
-    bool hasRefe = baseFileMeta.getMetaData("refe").isObject();
-    if (!hasRefe) {
-        hasRefe = dynamicFileMeta.getMetaData().isMember("refe");
-    }
-    if (!hasRefe) {
+    if (!baseFileMeta.getMetaData("refe").isObject()) {
         LOG_DEBUG("No reference");
         return true;
     }
-
-    Json::Value& metaRefe = dynamicFileMeta.getMetaData().isMember("refe")
-        ? dynamicFileMeta.getMetaData("refe")
-        : baseFileMeta.getMetaData("refe");
+    Json::Value& metaRefe = baseFileMeta.getMetaData("refe");
 
     std::string fastaName = metaRefe["fasta_name"].asString();
     int64_t fastaLength = metaRefe["fasta_len"].asInt64();
@@ -274,14 +218,9 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
        the type comes from srcFileType, defaulting conservatively to unknown. */
     BlockType srcType = TYPE_UNKNOW;
     {
-        const Json::Value* meta = nullptr;
-        if (baseFileMeta.getMetaData().isMember("srcFileType")) {
-            meta = &baseFileMeta.getMetaData();
-        } else if (dynamicFileMeta.getMetaData().isMember("srcFileType")) {
-            meta = &dynamicFileMeta.getMetaData();
-        }
-        if (meta != nullptr) {
-            const uint32_t v = (*meta)["srcFileType"].asUInt();
+        const Json::Value& meta = baseFileMeta.getMetaData();
+        if (meta.isMember("srcFileType")) {
+            const uint32_t v = meta["srcFileType"].asUInt();
             if (v == (uint32_t)SAM || v == (uint32_t)BAM || v == (uint32_t)FASTQ_GEN2 ||
                 v == (uint32_t)FASTQ_GEN3 || v == (uint32_t)BINARY) {
                 srcType = (BlockType)v;
@@ -359,16 +298,6 @@ bool DecompressEngine::archiveIsBamArchive() {
     const Json::Value& base = baseFileMeta.getMetaData();
     if (base.isMember("srcFileType")) {
         const uint32_t v = base["srcFileType"].asUInt();
-        if (v == (uint32_t)BAM) {
-            return true;
-        }
-        if (v == (uint32_t)SAM) {
-            return false;
-        }
-    }
-    const Json::Value& dyn = dynamicFileMeta.getMetaData();
-    if (dyn.isMember("srcFileType")) {
-        const uint32_t v = dyn["srcFileType"].asUInt();
         if (v == (uint32_t)BAM) {
             return true;
         }

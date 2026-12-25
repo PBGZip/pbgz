@@ -503,11 +503,17 @@ void PbgzEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockP
 }
 
 void PbgzEngine::completeSyncAuxBlock(BlockWriter* blockWriter, RoughIOBlock* block) {
-    /* Capture the write position before writeBlock: it is the container-header offset. */
-    SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
-    const int64_t offset = (fileWriter != nullptr) ? (int64_t)fileWriter->getCurrentPos() : -1;
+    /* Capture the logical write position before writeBlock; works on pipes too. */
+    int64_t offset = -1;
+    if (PbgzBlockWriter* pbgzWriter = dynamic_cast<PbgzBlockWriter*>(blockWriter)) {
+        offset = (int64_t)pbgzWriter->getCurrentPos();
+    } else if (SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter)) {
+        offset = (int64_t)fileWriter->getCurrentPos();
+    }
 
-    blockWriter->writeBlock(block);
+    if (blockWriter->writeBlock(block) < 0) {
+        taskFailed.store(true);
+    }
     updateOutputStatics(block);
     /* Return to the free pool before waking the emitter. */
     freeOutputPool->push(block);

@@ -2109,14 +2109,37 @@ int32_t FastqCodecActuator::decompress() {
         idSplitSymbols.push_back(idSplit.c_str()[i]);
     }
 
-    /* Pre-allocate block_size*2 before initDecoder: coder_fc writes SEQ at the buffer end, which would dangle after a realloc. */
+    /* Pre-allocate before initDecoder: coder_fc writes SEQ at the buffer end, which would dangle after a realloc.
+       Legacy 2.1 archives do not carry block_size in base meta and may hold much larger FASTQ blocks. */
     {
         size_t bs = pbgzEngine->getFileBlockSize();
         if (bs == 0) {
             bs = ConfigManager::getInstance().getBlockSizeByCompressLevel(pbgzEngine->getParameter().compressLevel);
         }
-        if (outBlockPtr->ensureCapacity(bs * 2) != 0) {
-            LOG_ERROR("preallocate output buffer failed, block_size=%zu", bs);
+        size_t need = bs * 2;
+        auto streamSourceLen = [this](const char* section) -> uint64_t {
+            if (!meta.isMember(section) || !meta[section].isObject()) return 0;
+            const Json::Value& sec = meta[section];
+            if (sec.isMember("totalsrclen") && sec["totalsrclen"].isIntegral()) {
+                return sec["totalsrclen"].asUInt64();
+            }
+            if (sec.isMember("srclen") && sec["srclen"].isIntegral()) {
+                return sec["srclen"].asUInt64();
+            }
+            return 0;
+        };
+        const uint64_t baseSrcLen = streamSourceLen("base");
+        uint64_t estimated = streamSourceLen("id") + baseSrcLen +
+                             streamSourceLen("comment") + streamSourceLen("quality");
+        if (estimated > 0) {
+            const uint64_t idlines = meta.isMember("idlines") ? meta["idlines"].asUInt64() : 0;
+            /* Decoded FASTQ text occupies the buffer start; coder_fc writes SEQ at the
+               buffer end. Leave room for both so they can never overlap. */
+            estimated += baseSrcLen + idlines * 8 + 65536;
+            if (estimated > need) need = (size_t)estimated;
+        }
+        if (outBlockPtr->ensureCapacity(need) != 0) {
+            LOG_ERROR("preallocate output buffer failed, block_size=%zu", need);
             return -1;
         }
     }

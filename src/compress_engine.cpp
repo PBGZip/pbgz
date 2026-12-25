@@ -173,6 +173,15 @@ void CompressEngine::startSamOptionPlan(RoughIOBlock* blockPtr)
 }
 
 CompressEngine::~CompressEngine() {
+    if (prefetchedReader != nullptr) {
+        releaseBlockReader(prefetchedReader);
+        prefetchedReader = nullptr;
+    }
+    while (!prefetchedBlocks.empty()) {
+        RoughIOBlock* ptr = prefetchedBlocks.front();
+        prefetchedBlocks.pop_front();
+        MemoryUtil::safeDeleteClass(ptr);
+    }
     if (optionPlanThread.joinable()) {
         optionPlanThread.join();
     }
@@ -990,18 +999,16 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
         fprintf(stderr, "\n");
     }
 
-    /* Piped input has no source type in baseFileMeta; record the first block's type in
-       the dynamic metadata instead. */
-    if (parameter.inputFile == STDIN) {
+    /* Piped input has no source type in baseFileMeta; record the first block's type
+       before the writer emits base meta (fileDecisionProc runs in prefetch). */
+    if (parameter.inputFile == STDIN || !baseFileMeta.getMetaData().isMember("srcFileType")) {
         const BlockType t = preprocessInfo.fileType;
         if (t == SAM || t == BAM || t == FASTQ_GEN2 || t == FASTQ_GEN3 || t == BINARY) {
-            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-            dynamicFileMeta.setMetaData("srcFileType", (Json::Value::UInt)t);
+            baseFileMeta.setMetaData("srcFileType", (Json::Value::UInt)t);
         }
     }
 
-    /* POS delta prior: produced by analyze, written hex-encoded into the file meta
-       (only ~512 bytes, so no auxiliary block needed). */
+    /* POS delta prior: produced by analyze, written hex-encoded into base meta. */
     {
         const std::vector<uint8_t>& posPrior = preprocessInfo.posPrior();
         if (!posPrior.empty()) {
@@ -1012,8 +1019,7 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
                 hex.push_back(hexd[b >> 4]);
                 hex.push_back(hexd[b & 0xf]);
             }
-            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-            dynamicFileMeta.setMetaData("pos_prior", hex);
+            baseFileMeta.setMetaData("pos_prior", hex);
             if (parameter.verbose) {
                 fprintf(stderr, "  POS prior: %zu bytes written to file meta\n",
                         posPrior.size());
@@ -1022,11 +1028,18 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     }
 
     /* Prior is worth training: enter cross-block pretraining; finalizePretrain later
-       trains and publishes it and releases the coder threads. */
+       trains and publishes it. For unknown input size (pipe), do not block workers
+       until the prior is trained: blocks before publication simply omit the prior,
+       and the prior block is emitted inline before any block that uses it. */
     if (preprocessInfo.wantQualPrior()) {
         pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
         pretraining = true;
         pretrainBlockCount = 0;
+        if (inputTotalBytes == 0) {
+            priorDeferred = true;
+            preprocessInfo.markDone();
+            signalPriorSettled();
+        }
         return;
     }
 
@@ -1049,18 +1062,28 @@ void CompressEngine::pretrainBlockProc(RoughIOBlock* blockPtr) {
     ++pretrainBlockCount;
     CodecSelector::accumulateQualPrior(blockPtr, qualPriorAccum);
     if (pretrainBlockCount >= pretrainTarget || qualPriorAccum.full()) {
-        finalizePretrain();
+        finalizePretrain(false);
     }
 }
 
 /* Train on the accumulated QUAL, publish the prior, and notify waiting coder threads.
    Runs from the read loop or readLoopPostProc; publication completes synchronously. */
-void CompressEngine::finalizePretrain() {
+void CompressEngine::finalizePretrain(bool atEof) {
     PBGZ_PROF_SCOPE(pbgzprof::READ_PRETRAIN_TRAIN);
     if (!pretraining) {
         return;
     }
     pretraining = false;
+    if (priorDeferred && atEof) {
+        /* The input ended before the pretrain window filled: the prior would never
+           be referenced by a later block, so do not emit a dead aux block. */
+        qualPriorAccum = {};
+        priorDeferred = false;
+        preprocessInfo.markDone();
+        signalPriorSettled();
+        return;
+    }
+    priorDeferred = false;
 
     uint64_t trainedBytes = 0;
     QualFcv2Params qualParams;
@@ -1098,7 +1121,7 @@ void CompressEngine::finalizePretrain() {
 /* End-of-read fallback: finalize incomplete pretraining, then release coder threads. */
 void CompressEngine::readLoopPostProc() {
     if (pretraining) {
-        finalizePretrain();
+        finalizePretrain(true);
     }
     if (optionPlanThread.joinable()) {
         optionPlanThread.join();
@@ -1131,12 +1154,6 @@ void CompressEngine::abortWorkStart() {
 void CompressEngine::emitQualPrior() {
     const std::vector<uint8_t>& prior = preprocessInfo.qualPrior();
     if (prior.empty()) {
-        return;
-    }
-
-    /* Piped output is not seekable, so the prior could never be retrieved. */
-    SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
-    if (fileWriter == nullptr) {
         return;
     }
 
@@ -1187,18 +1204,12 @@ void CompressEngine::emitQualPrior() {
         LOG_ERROR("Emit qual prior block failed");
         return;
     }
-    /* Publish content before address; consumers acquire-load the address as the barrier. */
-    qualPriorBlob = std::make_shared<const std::vector<uint8_t> >(prior);
-    qualPriorOffset.store(offset, std::memory_order_release);
-
-    Json::Value priorMeta;
-    priorMeta["offset"] = (Json::Value::Int64)offset;
-    priorMeta["srclen"] = (Json::Value::UInt64)prior.size();
-    priorMeta["dstlen"] = (Json::Value::UInt)dstLen;
-    priorMeta["trained_bytes"] = (Json::Value::UInt64)preprocessInfo.qualPriorTrainedBytes();
+    /* Publish content before address; consumers acquire-load the address as the barrier.
+       The prior block is already in the sequential output stream before publication. */
     {
-        std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-        dynamicFileMeta.setMetaData("qual_prior", priorMeta);
+        std::lock_guard<std::mutex> lock(qualPriorBlobMutex);
+        qualPriorBlob = std::make_shared<const std::vector<uint8_t> >(prior);
+        qualPriorOffset.store(offset, std::memory_order_release);
     }
 
     LOG_INFO("Qual prior packed: %zu -> %u bytes (%.2f%%) at offset %ld",
@@ -1439,48 +1450,8 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
 }
 
 int32_t CompressEngine::startEnginePostProc() {
-    bool isPackRefeInTail = pRefGene && !parameter.isUnpackRef && parameter.outputFile != STDOUT;
-    if (isPackRefeInTail) {
-        int64_t maxRefLen = 0;
-        int64_t totolEncLen = 0;
-        Json::Value refeMeta;
-        refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
-        refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
-        refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
-        const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
-        refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
-        if (refeHashType == ChecksumType::FarmHash128) {
-            refeMeta["fasta_hash"] = pRefGene->getFastaChecksum();
-        } else {
-            refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
-        }
-        refeMeta["ni_name"] = "";
-        refeMeta["offset"]= 0;
-        {
-            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-            dynamicFileMeta.setMetaData("refe", refeMeta);
-        }
-        SeekableWriter* fileWriter = dynamic_cast<SeekableWriter*>(ioWriter);
-        if (fileWriter != nullptr) {
-            int64_t refBlockCount = packReference(maxRefLen, totolEncLen);
-            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-            dynamicFileMeta.getMetaData("refe")["max_block_len"] = maxRefLen;
-            dynamicFileMeta.getMetaData("refe")["blocks"] = refBlockCount;
-        }
-    }
-
-    if (pRefGene != nullptr) {
-        /* Publish whether the encoder actually needed the reference. With --refunpack (-n)
-           no reference blocks are packed, so a false verdict lets decompression skip -r. */
-        std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-        Json::Value refeMeta = dynamicFileMeta.getMetaData("refe");
-        if (!refeMeta.isObject()) {
-            refeMeta = baseFileMeta.getMetaData("refe");
-        }
-        refeMeta["required"] = isReferenceUsed();
-        dynamicFileMeta.setMetaData("refe", refeMeta);
-    }
-
+    /* The reference is always packed as a prefix (or external via -n); all metadata
+       needed by the decoder is already in base meta. */
     return CodecEngine::engineStartAfterProc();
 }
 
@@ -1508,45 +1479,139 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
             srcType == SAM || srcType == BAM) {
             baseFileMeta.setMetaData("srcFileType", (Json::Value::UInt)srcType);
         }
-        /* FASTQ uses the reference to build its read-mapping index; SAM/BAM mark the flag
-           from the encoder only when reference-coded SEQ or derived MD/NM is actually used. */
-        if (pRefGene != nullptr &&
-            (srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3)) {
+    }
+
+    if (pRefGene != nullptr) {
+        Json::Value refeMeta;
+        refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
+        refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
+        refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
+        const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
+        refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
+        if (refeHashType == ChecksumType::FarmHash128) {
+            refeMeta["fasta_hash"] = pRefGene->getFastaChecksum();
+        } else {
+            refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
+        }
+        refeMeta["ni_name"] = "";
+        refeMeta["max_block_len"] = 16 << 20;
+        refeMeta["required"] = true;
+        refeMeta["blocks"] = isPackRefeInHeader() ? calcPackRefeBlockSize() : 0;
+        baseFileMeta.setMetaData("refe", refeMeta);
+    }
+
+    /* Prefetch through the first data block before the writer emits base meta, so
+       file-global fields (srcFileType/pos_prior) are available up front. */
+    if (prefetchFirstBlockForMeta() != 0) {
+        return -1;
+    }
+
+    if (pRefGene != nullptr) {
+        const BlockType srcType = preprocessInfo.fileType;
+        if (srcType == FASTQ_GEN2 || srcType == FASTQ_GEN3) {
             markReferenceUsed();
         }
     }
+    return 0;
+ }
 
-    if (pRefGene == nullptr) {
-        return 0;
+int32_t CompressEngine::prefetchFirstBlockForMeta() {
+    prefetchedReader = createBlockReader();
+    if (prefetchedReader == nullptr) {
+        return -1;
+    }
+    BlockType fileType = TYPE_UNKNOW;
+    while (!fileDecisionInvoked) {
+        RoughIOBlock* blockPtr = freeInputPool->get();
+        if (blockPtr == nullptr) {
+            LOG_ERROR("Get free block failed during prefetch.");
+            return -1;
+        }
+        blockPtr->reset();
+        int64_t ret = prefetchedReader->readBlock(blockPtr, fileType);
+        if (ret <= 0) {
+            freeInputPool->push(blockPtr);
+            if (ret < 0) {
+                LOG_ERROR("Read prefetch block failed.");
+                return -1;
+            }
+            prefetchedEof = true;
+            break;
+        }
+        if (BlockUtil::isAuxiliaryBlock(blockPtr->getBlockType())) {
+            PbgzBlockReader* pbgzReader = dynamic_cast<PbgzBlockReader*>(prefetchedReader);
+            (void)offerAuxBlock(blockPtr, pbgzReader ? pbgzReader->getCurrentFileIndex() : 0);
+            freeInputPool->push(blockPtr);
+            continue;
+        }
+        const BlockIntake intake = intakeBlock(prefetchedReader, blockPtr);
+        if (intake != BlockIntake::DISPATCH) {
+            freeInputPool->push(blockPtr);
+            if (intake == BlockIntake::SKIP) {
+                continue;
+            }
+            return -1;
+        }
+        if (blockPtr->getBlockId() == 0 && blockPtr->getTotalDataLen() > 0) {
+            fileType = blockPtr->getBlockType();
+            prefetchFileType = fileType;
+        }
+        if (!fileDecisionInvoked && prefetchedReader->blockHasData(blockPtr)) {
+            fileDecisionInvoked = true;
+            PBGZ_PROF_SCOPE(pbgzprof::READ_DECISION);
+            fileDecisionProc(blockPtr);
+        }
+        if (prefetchFileType == TYPE_UNKNOW) {
+            prefetchFileType = blockPtr->getBlockType();
+        }
+        prefetchedBlocks.push_back(blockPtr);
+    }
+    return 0;
+ }
+
+int32_t CompressEngine::startReadTask() {
+    PBGZ_PROF_SCOPE(pbgzprof::READ_TOTAL);
+    BlockReader* blockReader = prefetchedReader;
+    prefetchedReader = nullptr;
+    if (blockReader == nullptr) {
+        blockReader = createBlockReader();
+    }
+    if (blockReader == nullptr) {
+        return -1;
+    }
+    engineReaderReady(blockReader);
+
+    BlockType fileType = prefetchFileType;
+    while (!prefetchedBlocks.empty()) {
+        RoughIOBlock* blockPtr = prefetchedBlocks.front();
+        prefetchedBlocks.pop_front();
+        if (blockPtr == nullptr) {
+            continue;
+        }
+        pretrainBlockProc(blockPtr);
+        preDispatchBlock(blockPtr);
+        updateInputStatics(blockPtr);
+        dispatchInputBlock(blockPtr);
+        blockCount++;
     }
 
-    Json::Value refeMeta;
-    refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
-    refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
-    refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
-    /* The FASTA checksum pass runs in the background against the squash build. When the archive's
-       refe meta is written to the end-of-file dynamic meta (file output, not --refunpack) it is
-       filled in there after compression, so the load need not block on it; otherwise (stdout, or
-       --refunpack) the header must carry it and this waits for the pass. */
-    const bool deferFastaMd5 = !parameter.isUnpackRef && parameter.outputFile != STDOUT;
-    const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
-    refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
-    if (refeHashType == ChecksumType::FarmHash128) {
-        refeMeta["fasta_hash"] = deferFastaMd5 ? "" : pRefGene->getFastaChecksum();
-    } else {
-        refeMeta["fasta_md5"] = deferFastaMd5 ? "" : pRefGene->getFastaChecksum();
+    int64_t readRet = 0;
+    if (!prefetchedEof) {
+        readRet = 1;
+        while (readRet > 0 || readRet == -2) {
+            readRet = readOneBlock(blockReader, fileType);
+        }
     }
-    refeMeta["ni_name"] = "";
-    refeMeta["max_block_len"] = 16 << 20;
-    /* Conservative default; startEnginePostProc publishes the actual verdict. */
-    refeMeta["required"] = true;
-    if (isPackRefeInHeader()) {
-        refeMeta["blocks"] = calcPackRefeBlockSize();
-    } else {
-        refeMeta["blocks"] = 0;
+    readLoopPostProc();
+    renderStageDrain();
+    for (uint32_t i = 0; i < parameter.threadNum; ++i) {
+        inputDataPool->push(nullptr);
     }
-    baseFileMeta.setMetaData("refe", refeMeta);
-
+    releaseBlockReader(blockReader);
+    if (readRet < 0 && readRet != -2) {
+        LOG_ERROR("Read task ended with an IO error: %ld", readRet);
+        return -1;
+    }
     return 0;
  }
 

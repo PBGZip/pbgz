@@ -29,7 +29,8 @@ public:
 
     PbgzFileMeta& getBaseFileMeta();
 
-    PbgzFileMeta& getDynamicFileMeta();
+    /* True when the most recent readDataBlock() parsed a data block (not EOF/end frame). */
+    bool lastReadWasDataBlock() const { return lastReadWasData; }
 
     /* Prefetched format-probing bytes, consumed in order before regular reads. */
     void setPreReadData(const uint8_t* data, size_t len);
@@ -51,6 +52,7 @@ public:
         currentBlockStart = 0;
         preReadSize = 0;
         preReadPos = 0;
+        lastReadWasData = false;
     }
 
     void close();
@@ -72,10 +74,11 @@ private:
 private:
     std::map<int32_t, PbgzFileHeader> fileHeaderMap;  // File headers; a file may hold several concatenated packages
     std::map<int32_t, PbgzFileMeta> baseFileMetaMap;      // Base file metadata
-    std::map<int32_t, PbgzFileMeta> dynamicFileMetaMap;   // Dynamic file metadata (reader side only)
     std::map<int32_t, uint64_t> fileStartMap;             // Start position of each concatenated package, for offset translation
+    std::map<int32_t, bool> endFrameSeenMap;              // Whether the current package ended with an END frame
     int32_t currentFileIndex; // Current file sequence number
     IOReader* ioReader;
+    bool lastReadWasData = false;
 
     /* Prefetched format-probing bytes, consumed in order first when reading back */
     uint8_t preReadBuf[BLOCK_TYPE_DETECT_SIZE];
@@ -89,6 +92,7 @@ class PbgzFileWriter {
 public:
     int32_t open();
 
+    /* Writes the fixed-size stream end frame once. */
     int32_t close();
 
     int32_t writeFileMeta(PbgzFileMeta& fileMeta);
@@ -97,19 +101,10 @@ public:
         return writeFileMeta(baseFileMeta);
     }
 
-    int32_t writeDynamicFileMeta() {
-        return writeFileMeta(dynamicFileMeta);
-    }
-
     int32_t writeBlockData(PbgzDataBlock& dataBlock);
 
     int32_t setBaseFileMeta(const PbgzFileMeta& metaInfo) {
         baseFileMeta = metaInfo;
-        return 0;
-    }
-
-     int32_t setDynamicFileMeta(const PbgzFileMeta& metaInfo) {
-        dynamicFileMeta = metaInfo;
         return 0;
     }
 
@@ -127,11 +122,10 @@ public:
         return baseFileMeta;
     }
 
-    PbgzFileMeta& getDynamicFileMeta() {
-        return dynamicFileMeta;
-    }
+    /* Logical stream offset from package start; works for non-seekable writers too. */
+    uint64_t getCurrentPos() const { return bytesWritten; }
 
-    void updateMetaOffset(uint64_t dynamicMetaOffset);
+    bool isEndWritten() const { return endWritten; }
 
 private:
     static uint8_t* getFileWriteBuffer();
@@ -141,6 +135,9 @@ private:
 private:
     PbgzFileHeader fileHeader; // File header
     PbgzFileMeta baseFileMeta; // Base file meta
-    PbgzFileMeta dynamicFileMeta; // Dynamic file meta 
     IOWriter* ioWriter;
+    uint64_t bytesWritten = 0;
+    uint64_t blocksWritten = 0;
+    bool opened = false;
+    bool endWritten = false;
 };

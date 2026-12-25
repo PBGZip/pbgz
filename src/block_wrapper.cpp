@@ -1866,8 +1866,12 @@ int64_t PbgzBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType __attribute
 
     PbgzDataBlock pbgzDataBlock;
     pbgzDataBlock.setDataPtr(blockPtr->getBuffer());
-    if (0 != pbgzFileReader->readDataBlock(pbgzDataBlock, blockPtr)) {        LOG_ERROR("Read Pbgz data block failed.");
+    if (0 != pbgzFileReader->readDataBlock(pbgzDataBlock, blockPtr)) {
+        LOG_ERROR("Read Pbgz data block failed.");
         return -1;
+    }
+    if (!pbgzFileReader->lastReadWasDataBlock()) {
+        return 0;
     }
 
     /* Pre-Fingerprint64 files stored CPU-specific container checksums; skip
@@ -1956,25 +1960,11 @@ int32_t PbgzBlockWriter::writeBaseFileMeta() {
     return 0;
 }
 
-int32_t PbgzBlockWriter::writeDynamicFileMeta() {
+int32_t PbgzBlockWriter::finish() {
     if (ioWriter == nullptr || pbgzFileWriter == nullptr) {
         return -1;
     }
-    pbgzFileWriter->writeDynamicFileMeta();
-    return 0;
-}
-
-void PbgzBlockWriter::updateHeadExt(){ 
-    if (ioWriter == nullptr || pbgzFileWriter == nullptr) {
-        return;
-    }
-
-    SeekableWriter* pFileWrite = dynamic_cast<SeekableWriter*>(ioWriter);
-    if (pFileWrite == nullptr) {
-        return;
-    }
-
-    pbgzFileWriter->updateMetaOffset(pFileWrite->getCurrentPos());
+    return pbgzFileWriter->close();
 }
 
 int32_t PbgzBlockWriter::writeBlock(RoughIOBlock* blockPtr) {

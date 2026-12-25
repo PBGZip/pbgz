@@ -15,6 +15,7 @@
 #include "pbgz_file_wrapper.h"
 #include "utils/memory_util.h"
 #include "utils/path_util.h"
+#include <unistd.h>
 
 class PbgzFileWriteTest : public ::testing::Test {
 public:
@@ -215,5 +216,140 @@ TEST_F(PbgzFileReadTest, ReadBlockData) {
     delete ioreader;
     
     // Clean up test generated files
+    PathUtil::removeFile(fileName);
+}
+TEST_F(PbgzFileWriteTest, NewFormatEndFrameAndTruncation) {
+    const std::string fileName = "pbgz_stream_endframe_test.pbgz";
+    (void)remove(fileName.c_str());
+
+    {
+        FileWriter iowriter(fileName);
+        ASSERT_EQ(iowriter.openIO(), 0);
+        PbgzFileWriter writer(&iowriter);
+        ASSERT_EQ(writer.open(), 0);
+
+        PbgzFileMeta meta;
+        meta.setMetaData("block_size", (Json::Value::UInt64)(4u << 20));
+        writer.setBaseFileMeta(meta);
+        ASSERT_EQ(writer.writeBaseFileMeta(), 0);
+
+        PbgzDataBlock block;
+        const char payload[] = "streaming-payload";
+        ASSERT_EQ(block.setBlockData((uint8_t*)payload, (uint32_t)strlen(payload)), 0);
+        block.setMetaData("datalen", (Json::Value::UInt64)strlen(payload));
+        block.calcChecksum();
+        ASSERT_EQ(writer.writeBlockData(block), 0);
+        ASSERT_EQ(writer.close(), 0);
+        EXPECT_EQ(writer.close(), 0);  // idempotent
+        iowriter.closeIO();
+    }
+
+    FILE* f = fopen(fileName.c_str(), "rb");
+    ASSERT_NE(f, nullptr);
+    ASSERT_EQ(fseek(f, -(long)PBGZ_END_FRAME_SIZE, SEEK_END), 0);
+    uint8_t tail[PBGZ_END_FRAME_SIZE];
+    ASSERT_EQ(fread(tail, 1, sizeof(tail), f), sizeof(tail));
+    uint32_t magic = 0;
+    memcpy(&magic, tail, sizeof(magic));
+    EXPECT_EQ(magic, PBGZ_END_FRAME_MAGIC);
+    ASSERT_EQ(fseek(f, 0, SEEK_END), 0);
+    const long fullSize = ftell(f);
+    fclose(f);
+
+    {
+        FileReader ioreader(fileName);
+        ASSERT_EQ(ioreader.openIO(), 0);
+        PbgzFileReader reader(&ioreader);
+        ASSERT_EQ(reader.open(), 0);
+        PbgzDataBlock rd;
+        uint8_t buf[64];
+        rd.setDataPtr(buf);
+        ASSERT_EQ(reader.readDataBlock(rd), 0);
+        EXPECT_TRUE(reader.lastReadWasDataBlock());
+        PbgzDataBlock eofBlock;
+        uint8_t eofBuf[8];
+        eofBlock.setDataPtr(eofBuf);
+        ASSERT_EQ(reader.readDataBlock(eofBlock), 0);
+        EXPECT_FALSE(reader.lastReadWasDataBlock());
+        reader.close();
+        ioreader.closeIO();
+    }
+
+    // Removing the end frame makes a new-format stream truncated.
+    ASSERT_EQ(truncate(fileName.c_str(), (off_t)(fullSize - PBGZ_END_FRAME_SIZE)), 0);
+    {
+        FileReader ioreader(fileName);
+        ASSERT_EQ(ioreader.openIO(), 0);
+        PbgzFileReader reader(&ioreader);
+        ASSERT_EQ(reader.open(), 0);
+        PbgzDataBlock rd;
+        uint8_t buf[64];
+        rd.setDataPtr(buf);
+        ASSERT_EQ(reader.readDataBlock(rd), 0);
+        EXPECT_TRUE(reader.lastReadWasDataBlock());
+        PbgzDataBlock eofBlock;
+        uint8_t eofBuf[8];
+        eofBlock.setDataPtr(eofBuf);
+        EXPECT_NE(reader.readDataBlock(eofBlock), 0);
+        reader.close();
+        ioreader.closeIO();
+    }
+    PathUtil::removeFile(fileName);
+}
+
+TEST_F(PbgzFileWriteTest, LegacyV21TrailingMetaIsIgnored) {
+    const std::string fileName = "pbgz_legacy_v21_test.pbgz";
+    (void)remove(fileName.c_str());
+
+    {
+        FileWriter iowriter(fileName);
+        ASSERT_EQ(iowriter.openIO(), 0);
+        PbgzFileWriter writer(&iowriter);
+        /* Mark the header as legacy 2.1 (the parser must not require an end frame). */
+        writer.getFileHeader().getVerion()[1] = 1;
+        ASSERT_EQ(writer.open(), 0);
+
+        PbgzFileMeta meta;
+        meta.setMetaData("legacy", true);
+        writer.setBaseFileMeta(meta);
+        ASSERT_EQ(writer.writeBaseFileMeta(), 0);
+
+        PbgzDataBlock block;
+        const char payload[] = "legacy-fastq-payload";
+        ASSERT_EQ(block.setBlockData((uint8_t*)payload, (uint32_t)strlen(payload)), 0);
+        block.setMetaData("datalen", (Json::Value::UInt64)strlen(payload));
+        block.calcChecksum();
+        ASSERT_EQ(writer.writeBlockData(block), 0);
+
+        /* Old 2.1 writers could append an empty dynamic-meta frame at EOF. */
+        PbgzFileMeta trailing;
+        trailing.setMetaData("legacy_tail", 1);
+        ASSERT_EQ(writer.writeFileMeta(trailing), 0);
+        iowriter.closeIO();
+    }
+
+    {
+        FileReader ioreader(fileName);
+        ASSERT_EQ(ioreader.openIO(), 0);
+        PbgzFileReader reader(&ioreader);
+        ASSERT_EQ(reader.open(), 0);
+        EXPECT_EQ(reader.getFileHeader().getMinorVersion(), 1);
+
+        PbgzDataBlock rd;
+        uint8_t buf[64];
+        rd.setDataPtr(buf);
+        ASSERT_EQ(reader.readDataBlock(rd), 0);
+        EXPECT_TRUE(reader.lastReadWasDataBlock());
+        std::string got((const char*)rd.getDataPtr(), rd.getDataLength());
+        EXPECT_EQ(got, "legacy-fastq-payload");
+
+        PbgzDataBlock eofBlock;
+        uint8_t eofBuf[8];
+        eofBlock.setDataPtr(eofBuf);
+        ASSERT_EQ(reader.readDataBlock(eofBlock), 0);
+        EXPECT_FALSE(reader.lastReadWasDataBlock());
+        reader.close();
+        ioreader.closeIO();
+    }
     PathUtil::removeFile(fileName);
 }

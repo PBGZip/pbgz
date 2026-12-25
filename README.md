@@ -432,15 +432,23 @@ pbgz compress input.fastq -o output.pbgz -g 1
 
 #### Streaming Compression
 
-PBGZ supports streaming compression, suitable for processing large files or pipeline operations:
+PBGZ supports true streaming compression and decompression for pipeline operations. New archives keep all
+decode-global metadata in the base metadata, embed reference/QUAL-prior blocks in stream order, and finish with
+a fixed end frame; neither input nor output needs seek or temporary staging files.
 
 ```bash
-# Compress from pipeline
+# Compress from a pipeline and write to a file
 cat large_file.fastq | pbgz compress -o compressed.pbgz
 
-# Decompress to pipeline
-pbgz decompress compressed.pbgz -o - | grep "sequence"
+# Stream compressed data through a pipeline
+cat large_file.fastq | pbgz compress -o - | pbgz decompress -o - | grep "sequence"
+
+# Decompress an archive arriving on stdin
+cat compressed.pbgz | pbgz decompress -o restored.fastq
 ```
+
+Archives written by the 2.1 FASTQ-only format remain readable; older 2.2 archives produced before this layout
+change are not supported and should be recompressed.
 
 ## Contributing Guide
 
