@@ -2060,39 +2060,31 @@ bool CodecSelector::confirmBamQnameLayout(RoughIOBlock* block, PreprocessInfo& i
     if (off > len) {
         return false;
     }
-    const uint8_t* recordStream = block->getBuffer() + off;
-    const size_t streamLen = len - off;
-    if (recordStream == nullptr || streamLen == 0) {
-        return false;
-    }
 
     RoughIOBlock qnameSample((size_t)16 << 20);
     uint8_t* out = qnameSample.getBuffer();
     const size_t cap = qnameSample.getBufferSize();
-    size_t pos = 0;
     size_t outLen = 0;
     uint32_t n = 0;
     uint32_t maxLine = 0;
     const uint32_t maxRecords = 20000;
-    while (pos + 4 <= streamLen && n < maxRecords) {
-        int32_t recSize = 0;
-        memcpy(&recSize, recordStream + pos, sizeof(recSize));
-        if (recSize <= 0 || pos + 4 + (size_t)recSize > streamLen) {
-            break;
-        }
-        const uint8_t* rec = recordStream + pos + 4;
-        if (recSize < 33) {
-            pos += 4 + (size_t)recSize;
-            continue;
-        }
-        const uint8_t lReadName = rec[8];
-        if (lReadName > 1 && (size_t)lReadName <= (size_t)recSize - 32) {
-            const size_t qn = (size_t)lReadName - 1;   /* strip the trailing NUL */
+    if (cols != nullptr && cols->columnsBuilt) {
+        /* Direct htslib writer path: the columns are already parsed; do not touch
+           the block's lazy raw-record buffer. */
+        size_t qOff = 0;
+        for (uint32_t r = 0; r < cols->nRecords && n < maxRecords; ++r) {
+            const uint32_t qn = cols->qnameLen[r];
+            if (qOff + qn > cols->qname.size()) {
+                break;
+            }
             if (outLen + qn + 2 > cap) {
                 break;
             }
-            memcpy(out + outLen, rec + 32, qn);
-            outLen += qn;
+            if (qn > 0) {
+                memcpy(out + outLen, cols->qname.data() + qOff, qn);
+                outLen += qn;
+            }
+            qOff += qn;
             out[outLen++] = '\t';
             qnameSample.getNpos().push_back(outLen);
             out[outLen++] = '\n';
@@ -2101,7 +2093,42 @@ bool CodecSelector::confirmBamQnameLayout(RoughIOBlock* block, PreprocessInfo& i
             }
             ++n;
         }
-        pos += 4 + (size_t)recSize;
+    } else {
+        const uint8_t* recordStream = block->getBuffer() + off;
+        const size_t streamLen = len - off;
+        if (recordStream == nullptr || streamLen == 0) {
+            return false;
+        }
+        size_t pos = 0;
+        while (pos + 4 <= streamLen && n < maxRecords) {
+            int32_t recSize = 0;
+            memcpy(&recSize, recordStream + pos, sizeof(recSize));
+            if (recSize <= 0 || pos + 4 + (size_t)recSize > streamLen) {
+                break;
+            }
+            const uint8_t* rec = recordStream + pos + 4;
+            if (recSize < 33) {
+                pos += 4 + (size_t)recSize;
+                continue;
+            }
+            const uint8_t lReadName = rec[8];
+            if (lReadName > 1 && (size_t)lReadName <= (size_t)recSize - 32) {
+                const size_t qn = (size_t)lReadName - 1;   /* strip the trailing NUL */
+                if (outLen + qn + 2 > cap) {
+                    break;
+                }
+                memcpy(out + outLen, rec + 32, qn);
+                outLen += qn;
+                out[outLen++] = '\t';
+                qnameSample.getNpos().push_back(outLen);
+                out[outLen++] = '\n';
+                if (qn + 1 > maxLine) {
+                    maxLine = (uint32_t)qn + 1;
+                }
+                ++n;
+            }
+            pos += 4 + (size_t)recSize;
+        }
     }
     if (outLen == 0) {
         return false;

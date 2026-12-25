@@ -57,6 +57,15 @@ static void bamStructuredBlockMissingCounts(const RoughIOBlock* blockPtr,
     if (cols == nullptr) {
         return;
     }
+    if (cols->columnsBuilt) {
+        records = cols->nRecords;
+        for (uint32_t r = 0; r < cols->nRecords; ++r) {
+            if (r < cols->lSeq.size() && cols->lSeq[r] == 0) {
+                ++missing;
+            }
+        }
+        return;
+    }
     const size_t off = (size_t)cols->recordStreamOffset;
     const size_t len = (size_t)blockPtr->getDataLen();
     if (off > len) {
@@ -176,6 +185,9 @@ void CompressEngine::startSamOptionPlan(RoughIOBlock* blockPtr)
 }
 
 CompressEngine::~CompressEngine() {
+    if (injectedBlockReader != nullptr) {
+        releaseBlockReader(injectedBlockReader);
+    }
     if (prefetchedReader != nullptr) {
         releaseBlockReader(prefetchedReader);
         prefetchedReader = nullptr;
@@ -200,6 +212,11 @@ CompressEngine::~CompressEngine() {
 }
 
 BlockReader* CompressEngine::createBlockReader() {
+    if (injectedBlockReader != nullptr) {
+        BlockReader* reader = injectedBlockReader;
+        injectedBlockReader = nullptr;
+        return reader;
+    }
     /* BAM always uses the structured column reader, for both -m archive and
        -m fast.  The mode now selects the encoder profile inside BamActuator;
        SAM files continue to use the text reader and SamActuator. */
@@ -289,7 +306,7 @@ Actuator* CompressEngine::actuatorPreProc(Actuator* actuator, RoughIOBlock* inBl
             (uint64_t)scanMissing * 100 >=
                 (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
         if (!(scanMissing > 0 && scanHighMissing)) {
-            if (parameter.isMakeIndex) {
+            if (parameter.isMakeIndex && inBlockPtr->ensureBamRawStream()) {
                 const auto cols = inBlockPtr->getBamColumns();
                 const size_t offset = (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
                 const size_t dataLen = (size_t)inBlockPtr->getDataLen();
@@ -653,7 +670,7 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
                 (uint64_t)scanMissing * 100 >=
                     (uint64_t)scanRecords * bamFallbackMissingPct(parameter.compressLevel);
             if (!(scanMissing > 0 && scanHighMissing)) {
-                if (parameter.isMakeIndex) {
+                if (parameter.isMakeIndex && inBlockPtr->ensureBamRawStream()) {
                     const auto cols = inBlockPtr->getBamColumns();
                     const size_t offset =
                         (cols != nullptr) ? (size_t)cols->recordStreamOffset : 0;
@@ -749,7 +766,7 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
     if (!BlockUtil::isSAMBlock(type) && !BlockUtil::isFastqBlock(type) && type != BINARY) {
         return;
     }
-    if (BlockUtil::isSAMBlock(type)) {
+    if (BlockUtil::isSAMBlock(type) && blockPtr->getBamColumns() == nullptr) {
         /* Build the chromosome table on the reader thread before the block is queued,
            so coder threads find it ready (see SamUtil::prefetchHeaderChromosomes). */
         PBGZ_PROF_SCOPE(pbgzprof::READ_HEADER);
@@ -970,6 +987,16 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     /* Reference is passed down so SEQ is trialled on the payload it will be written as
        (see CodecSelector::selectSeqReferenceCoder). */
 
+    /* Embedded file-like writers (the htslib bridge) have no seekable input size,
+       so analysis marks the QUAL prior as deferred. Compressing early blocks without
+       it and training on the reader thread mid-stream costs both ratio and wall time.
+       Prefer the normal pre-worker pretraining barrier instead: sample the first
+       block, train and publish the prior, then release compression workers. */
+    if (0 == analyzeRet && parameter.eagerQualPrior && inputTotalBytes == 0 &&
+        preprocessInfo.isQualPriorDeferred()) {
+        preprocessInfo.setQualPriorDeferred(false);
+    }
+
     if (0 != analyzeRet) {
         LOG_INFO("File preprocessing (codec selection) failed, using default coders");
     } else if (parameter.verbose) {
@@ -1070,7 +1097,13 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
             }
             return;
         }
-        pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
+        /* Eager embedded writers (the htslib bridge) train on the first block only:
+           enough for a stable prior, and it keeps the pre-worker barrier short. */
+        if (parameter.eagerQualPrior && inputTotalBytes == 0) {
+            pretrainTarget = 1;
+        } else {
+            pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
+        }
         return;
     }
 

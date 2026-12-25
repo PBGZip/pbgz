@@ -69,6 +69,9 @@ typedef struct PbgzParameter{
        banners/statistics when these are set; CLI keeps the historical behaviour. */
     bool libraryMode;
     bool quiet;
+    /* Embedded file-like writers (htslib bridge): when the input length is unknown,
+       train and publish the QUAL prior before compression instead of deferring it. */
+    bool eagerQualPrior;
 
     /* Raw BAM byte stream output for library readers (no BGZF framing, no SAM text). */
     bool rawBamOutput;
@@ -98,6 +101,7 @@ typedef struct PbgzParameter{
         statBlocks = false;
         libraryMode = false;
         quiet = false;
+        eagerQualPrior = false;
         rawBamOutput = false;
         srcFileType = 0;
         requiredFields = PBGZ_FIELD_ALL;

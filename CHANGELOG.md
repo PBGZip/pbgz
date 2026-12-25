@@ -11,6 +11,8 @@ This document records important changes to the PBGZ project.
 - `samtools quickcheck` now validates the new End Frame format only; legacy dynamic-meta archives are no longer accepted.
 - Added lazy external-reference loading and partial-field BAM decoding for htslib readers.
 - Added `samtools makeref` to build reusable `.ni` reference indexes from FASTA, matching `pbgz makeref`.
+- Improved htslib/samtools writer performance by pre-training and publishing the QUAL prior before compression when the stream length is unknown, avoiding the mid-stream reader-thread training stall and early prior-less blocks.
+- The htslib writer bridge now fills structured BAM column blocks directly from `bam1_t` records, removing the raw-BAM serialization/re-parse loop; malformed records fall back to the raw record stream.
 
 ## [2.2.0] - 2026-12-16
 

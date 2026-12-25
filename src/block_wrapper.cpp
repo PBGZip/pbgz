@@ -1452,6 +1452,7 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
         colsCur->nRecords = reads;   /* payload parsed later, by the worker */
         colsCur->columnsBuilt = false;
         blockPtr->setBamColumns(colsCur);
+        blockPtr->setBamRawReady(true);
     }
     return (int64_t)outLen;
 }

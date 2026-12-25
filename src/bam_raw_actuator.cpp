@@ -288,6 +288,10 @@ bool BamRawBinaryCodecActuator::blockHasBamXform(RoughIOBlock* block, Json::Valu
 }
 
 int32_t BamRawBinaryCodecActuator::compress() {
+    if (!inBlockPtr->ensureBamRawStream()) {
+        LOG_ERROR("BAM raw binary compress: failed to materialize raw record stream");
+        return -1;
+    }
     const uint8_t* srcPtr = inBlockPtr->getBuffer();
     const int64_t rawLen = inBlockPtr->getDataLen();
     if (rawLen < 0 || rawLen > (int64_t)UINT32_MAX) {

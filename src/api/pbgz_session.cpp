@@ -22,17 +22,221 @@
 #include "coder_json.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "hts/pbgz_direct.h"
 #include "utils/path_util.h"
+
+/* Shared state between the htslib writer thread (producer of BamColumns) and the
+   CompressEngine reader thread (consumer). */
+class StructuredBamDirectState {
+public:
+    struct Block {
+        bool raw = false;
+        std::shared_ptr<BamColumns> cols;
+        std::vector<uint8_t> rawData;
+        uint64_t rawLen = 0;
+    };
+
+    void setHeader(const char *text, size_t len, int32_t refCount)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        headerText_.assign(text != nullptr ? text : "", text != nullptr ? len : 0);
+        refCount_ = refCount;
+    }
+
+    void getHeader(std::string &out, int32_t &refCount) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out = headerText_;
+        refCount = refCount_;
+    }
+
+    int32_t getRefCount() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return refCount_;
+    }
+
+    bool push(Block &&block)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        notFull_.wait(lock, [this] {
+            return blocks_.size() < kMaxQueuedBlocks || closed_ || failed_;
+        });
+        if (closed_ || failed_) {
+            return false;
+        }
+        blocks_.push_back(std::move(block));
+        notEmpty_.notify_one();
+        return true;
+    }
+
+    bool pop(Block &out)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        notEmpty_.wait(lock, [this] {
+            return !blocks_.empty() || closed_ || failed_;
+        });
+        if (failed_) {
+            return false;
+        }
+        if (blocks_.empty()) {
+            return false;   /* closed and drained */
+        }
+        out = std::move(blocks_.front());
+        blocks_.pop_front();
+        notFull_.notify_one();
+        return true;
+    }
+
+    void closeInput()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        notEmpty_.notify_all();
+        notFull_.notify_all();
+    }
+
+    void setError(const std::string &message)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!failed_) {
+            failed_ = true;
+            errorText_ = message;
+        }
+        notEmpty_.notify_all();
+        notFull_.notify_all();
+    }
+
+    bool failed() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return failed_;
+    }
+
+private:
+    static constexpr size_t kMaxQueuedBlocks = 4;
+    mutable std::mutex mutex_;
+    std::condition_variable notEmpty_;
+    std::condition_variable notFull_;
+    std::deque<Block> blocks_;
+    std::string headerText_;
+    int32_t refCount_ = -1;
+    bool closed_ = false;
+    bool failed_ = false;
+    std::string errorText_;
+};
+
+/* BlockReader that serves a pre-built header block followed by already-parsed BAM
+   column blocks (or rare raw fallback blocks) from StructuredBamDirectState. */
+class StructuredBamBlockReader : public BlockReader {
+public:
+    explicit StructuredBamBlockReader(std::shared_ptr<StructuredBamDirectState> state)
+        : BlockReader(nullptr), state_(std::move(state)) {}
+
+    int64_t readBlock(RoughIOBlock *blockPtr, BlockType /*fileType*/ = TYPE_UNKNOW) override
+    {
+        if (blockPtr == nullptr || state_ == nullptr) {
+            return -1;
+        }
+        blockPtr->reset();
+        if (!headerSent_) {
+            headerSent_ = true;
+            std::string header;
+            int32_t refCount = -1;
+            state_->getHeader(header, refCount);
+            if (header.empty()) {
+                header = "@HD\tVN:1.6\n";
+            }
+            if (header.back() != '\n') {
+                header.push_back('\n');
+            }
+            if (blockPtr->ensureCapacity(header.size()) != 0) {
+                readError_ = true;
+                return -1;
+            }
+            memcpy(blockPtr->getBuffer(), header.data(), header.size());
+            for (size_t i = 0; i < header.size(); ++i) {
+                if (header[i] == '\n') {
+                    blockPtr->getNpos().push_back(i);
+                }
+            }
+            blockPtr->setDataLen((int64_t)header.size());
+            blockPtr->setBlockId(blockId++);
+            blockPtr->setBlockType(BAM);
+            lastBlockHasData_ = false;
+            return (int64_t)header.size();
+        }
+
+        StructuredBamDirectState::Block block;
+        if (!state_->pop(block)) {
+            lastBlockHasData_ = false;
+            if (state_->failed()) {
+                readError_ = true;
+                return -1;
+            }
+            return 0;
+        }
+        blockPtr->setBlockId(blockId++);
+        if (block.raw) {
+            if (blockPtr->ensureCapacity(block.rawData.size()) != 0) {
+                readError_ = true;
+                state_->setError("failed to size raw BAM fallback block");
+                return -1;
+            }
+            if (!block.rawData.empty()) {
+                memcpy(blockPtr->getBuffer(), block.rawData.data(), block.rawData.size());
+            }
+            blockPtr->setDataLen((int64_t)block.rawData.size());
+            blockPtr->setBlockType(BINARY);
+            lastBlockHasData_ = true;
+            return (int64_t)block.rawData.size();
+        }
+        if (block.cols == nullptr || block.cols->lSeq.empty()) {
+            readError_ = true;
+            state_->setError("empty structured BAM block");
+            return -1;
+        }
+        block.cols->columnsBuilt = true;
+        block.cols->nRecords = (uint32_t)block.cols->lSeq.size();
+        block.cols->recordStreamOffset = 0;
+        block.cols->refCount = state_->getRefCount();
+        blockPtr->setBlockType(BAM);
+        blockPtr->setBamColumns(block.cols);
+        blockPtr->setBamRawReady(false);
+        blockPtr->setDataLen((int64_t)block.rawLen);
+        lastBlockHasData_ = true;
+        return (int64_t)block.rawLen;
+    }
+
+    bool blockHasData(const RoughIOBlock * /*blockPtr*/) const override
+    {
+        return lastBlockHasData_;
+    }
+
+    bool hasReadError() const override
+    {
+        return readError_ || state_->failed();
+    }
+
+private:
+    std::shared_ptr<StructuredBamDirectState> state_;
+    bool headerSent_ = false;
+    bool lastBlockHasData_ = false;
+    bool readError_ = false;
+};
 
 struct pbgz_session {
     bool writer = false;
@@ -53,6 +257,7 @@ struct pbgz_session {
     QueueIOWriter *queueWriter = nullptr;
     CallbackIOReader *callbackReader = nullptr;
     CallbackIOWriter *callbackWriter = nullptr;
+    std::shared_ptr<StructuredBamDirectState> bamDirect;
 
     std::unique_ptr<CompressEngine> compressor;
     std::unique_ptr<DecompressEngine> decompressor;
@@ -131,6 +336,7 @@ void fillParameter(pbgz_session *s, const pbgz_options *opt)
     p.mode = (opt != nullptr && opt->mode == PBGZ_COMPRESS_MODE_FAST) ? PBGZ_MODE_FAST : PBGZ_MODE_ARCHIVE;
     p.libraryMode = true;
     p.quiet = (opt == nullptr) || opt->quiet != 0;
+    p.eagerQualPrior = (opt != nullptr && opt->eager_qual_prior != 0);
     p.showStat = false;
     p.verbose = false;
     p.logLevel = (uint8_t)((opt != nullptr && opt->log_level >= 0 && opt->log_level <= 6)
@@ -166,9 +372,13 @@ void startEngine(pbgz_session *s)
         }
         s->engineResult.store(rc);
         s->engineDone.store(true);
-        if (rc != 0 && s->queue) {
+        if (rc != 0) {
             /* Wake a host thread blocked in pbgz_reader_header/read or writer push. */
-            s->queue->closeInput();
+            if (s->bamDirect) {
+                s->bamDirect->setError("pbgz engine failed");
+            } else if (s->queue) {
+                s->queue->closeInput();
+            }
         }
     });
 }
@@ -857,6 +1067,110 @@ extern "C" int pbgz_reader_seek(pbgz_session *s, int tid, int64_t beg, int64_t e
     return restartReader(s, offset, blockId, false) ? PBGZ_OK : PBGZ_ERR_IO;
 }
 
+int pbgz_session_enable_bam_direct(pbgz_session *s)
+{
+    if (s == nullptr || !s->writer || s->started || s->initialized || s->bamDirect ||
+        s->compressor == nullptr) {
+        return PBGZ_ERR_STATE;
+    }
+    auto state = std::make_shared<StructuredBamDirectState>();
+    StructuredBamBlockReader *reader = new (std::nothrow) StructuredBamBlockReader(state);
+    if (reader == nullptr) {
+        return PBGZ_ERR_MEMORY;
+    }
+    s->bamDirect = std::move(state);
+    s->compressor->setExternalBlockReader(reader);
+    s->para.srcFileType = (uint32_t)BAM;
+    s->compressor->parameter.srcFileType = (uint32_t)BAM;
+    return PBGZ_OK;
+}
+
+int pbgz_session_bam_direct_header(pbgz_session *s, const char *text, size_t len,
+                                   int32_t ref_count)
+{
+    if (s == nullptr || !s->writer || !s->bamDirect || (text == nullptr && len != 0)) {
+        return PBGZ_ERR_ARG;
+    }
+    if (s->started || s->headerDone) {
+        return PBGZ_ERR_STATE;
+    }
+    s->bamDirect->setHeader(text, len, ref_count);
+    s->para.srcFileType = (uint32_t)BAM;
+    if (s->compressor != nullptr) {
+        s->compressor->parameter.srcFileType = (uint32_t)BAM;
+    }
+    s->headerDone = true;
+    return PBGZ_OK;
+}
+
+int pbgz_session_bam_direct_push(pbgz_session *s, BamColumns &&cols, uint64_t raw_len)
+{
+    if (s == nullptr || !s->writer || !s->bamDirect || cols.lSeq.empty()) {
+        return PBGZ_ERR_ARG;
+    }
+    if (!s->headerDone) {
+        return PBGZ_ERR_STATE;
+    }
+    if (!ensureStarted(s)) {
+        return PBGZ_ERR_IO;
+    }
+    if (s->engineDone.load() && s->engineResult.load() != 0) {
+        return PBGZ_ERR_IO;
+    }
+    cols.columnsBuilt = true;
+    cols.nRecords = (uint32_t)cols.lSeq.size();
+    cols.recordStreamOffset = 0;
+    auto shared = std::make_shared<BamColumns>(std::move(cols));
+    StructuredBamDirectState::Block block;
+    block.raw = false;
+    block.cols = shared;
+    block.rawLen = raw_len;
+    if (!s->bamDirect->push(std::move(block))) {
+        s->bamDirect->setError("pbgz structured BAM queue closed");
+        setError(s, "pbgz structured BAM queue closed");
+        return PBGZ_ERR_IO;
+    }
+    return PBGZ_OK;
+}
+
+int pbgz_session_bam_direct_push_raw(pbgz_session *s, const void *data, size_t len)
+{
+    if (s == nullptr || !s->writer || !s->bamDirect || data == nullptr || len == 0) {
+        return PBGZ_ERR_ARG;
+    }
+    if (!s->headerDone) {
+        return PBGZ_ERR_STATE;
+    }
+    if (!ensureStarted(s)) {
+        return PBGZ_ERR_IO;
+    }
+    if (s->engineDone.load() && s->engineResult.load() != 0) {
+        return PBGZ_ERR_IO;
+    }
+    StructuredBamDirectState::Block block;
+    block.raw = true;
+    block.rawLen = len;
+    block.rawData.assign((const uint8_t *)data, (const uint8_t *)data + len);
+    if (!s->bamDirect->push(std::move(block))) {
+        s->bamDirect->setError("pbgz structured BAM queue closed");
+        setError(s, "pbgz structured BAM queue closed");
+        return PBGZ_ERR_IO;
+    }
+    return PBGZ_OK;
+}
+
+uint32_t pbgz_bam_direct_reads_per_block(int level)
+{
+    const uint32_t reads = BlockFactory::samReadsPerBlockOfLevel(
+        (uint8_t)((level >= 1 && level <= 9) ? level : 5));
+    return reads > 0 ? reads : 10000u;
+}
+
+size_t pbgz_bam_direct_block_max_bases(uint32_t reads_per_block)
+{
+    return (size_t)reads_per_block * 500u;
+}
+
 extern "C" int pbgz_writer_bam_header(pbgz_session *s, const void *hdr, size_t len)
 {
     if (s == nullptr || !s->writer || hdr == nullptr || len == 0) {
@@ -981,6 +1295,9 @@ extern "C" int pbgz_writer_flush(pbgz_session *s)
     }
     if (!ensureStarted(s)) {
         return PBGZ_ERR_IO;
+    }
+    if (s->bamDirect) {
+        return PBGZ_OK;
     }
     s->queueReader->requestBoundary();
     return PBGZ_OK;
@@ -1146,7 +1463,11 @@ extern "C" int pbgz_writer_close(pbgz_session *s)
         delete s;
         return PBGZ_ERR_IO;
     }
-    s->queueReader->closeInput();
+    if (s->bamDirect) {
+        s->bamDirect->closeInput();
+    } else {
+        s->queueReader->closeInput();
+    }
     if (s->engineThread.joinable()) {
         s->engineThread.join();
     }

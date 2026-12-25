@@ -99,6 +99,9 @@ static void fill_options(pbgz_options *opt, const char *fn, int level, int threa
     opt->filename = fn;
     opt->quiet = 1;
     opt->src_file_type = PBGZ_SRC_SAM;
+    /* htslib writers receive a complete record stream; avoid the deferred QUAL
+       prior path that stalls the reader thread mid-compression. */
+    opt->eager_qual_prior = 1;
 }
 
 /* Opaque handle: session + the hFILE-backed io context. */
