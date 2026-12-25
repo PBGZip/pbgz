@@ -11,7 +11,7 @@
 #include "pbgz/pbgz.h"
 #include "pbgz_types.h"
 
-TEST(PbgzEngineTest, StdoutCompressDisablesIndexAndUsesStagedWriter)
+TEST(PbgzEngineTest, StdoutCompressUsesStreamingWriterAndDisablesIndex)
 {
     const std::string input = "/tmp/pbgz_engine_stdout.sam";
     {

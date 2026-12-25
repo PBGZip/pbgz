@@ -468,6 +468,9 @@ extern "C" pbgz_session *pbgz_reader_open(const pbgz_io *io, const pbgz_options 
     fillParameter(s, opt);
     s->embedRefRequested = (opt != nullptr && opt->embed_ref != 0);
     s->hostIo = *io;
+    if (io->seek == nullptr || io->tell == nullptr) {
+        s->para.inputFile = STDIN;
+    }
     s->indexPath = (opt != nullptr && opt->index_path != nullptr)
                        ? opt->index_path
                        : (s->para.inputFile != STDIN

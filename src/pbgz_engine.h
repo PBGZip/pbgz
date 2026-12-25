@@ -212,8 +212,8 @@ public:
 
     virtual Reference* getReference() { return nullptr; }
 
-    /* True for engines whose output is a pbgz container (needs a seekable sink
-       so the dynamic-meta offset can be patched at close). */
+    /* True for engines whose output is a pbgz container (index writing is
+       disabled when the container is written to stdout). */
     virtual bool writesPbgzContainer() const { return false; }
 
     /* Block size upper bound from the file header; 0 if not yet read. */

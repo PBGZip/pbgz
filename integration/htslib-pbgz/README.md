@@ -155,7 +155,7 @@ samtools pbgz-size -B out.pbgz     # per-block view
 samtools cat -o cat.pbgz a.pbgz b.pbgz  # requires matching headers
 samtools reheader new.hdr.sam in.pbgz > out.pbgz  # record-level rewrite
 samtools reheader -T ref.fa new.hdr.sam in.pbgz > out.pbgz
-samtools view -O pbgz -o - in.bam > out.pbgz   # stdout/pipe output (staged in a temp file)
+samtools view -O pbgz -o - in.bam > out.pbgz   # stdout/pipe output (streamed directly)
 samtools view --write-index -O pbgz -o out.pbgz in.bam  # build index during compression
 samtools view out.pbgz chr1:1000-2000
 
@@ -169,8 +169,8 @@ samtools view $(pbgz compress x.bam -o cli.pbgz -r ref.fa)
 - Both archive and `-O pbgz,mode=fast` are supported for reading and writing; BAM uses structured columns in both modes, and neither direction converts BAM to SAM text.
 - `samtools cat` performs native byte-level concatenation of multiple pbgz inputs; all input headers must match (ignoring `@PG`/`@CO`, and `@SQ` order must match too), otherwise it errors and suggests `samtools merge`. The output header comes from the first file and no `@PG` line is added.
 - `samtools reheader` uses **record-level re-encoding** for pbgz: output is archive mode, `-i` is unsupported, and the new header must contain all reference names from the old header (adding references is allowed). Use `-T ref.fa` when an external reference is required.
-- Newly written pbgz files always end with a dynamic-meta anchor (`pbgz_end`), allowing `samtools quickcheck` to detect truncation. Older pbgz files without the anchor report "cannot be checked" but remain readable/writable.
-- When writing to stdout/pipes, the pbgz writer first stages to a temporary file under `TMPDIR` (default `/tmp`) and copies it to the target stream on close, so the dynamic-meta offset can still be patched and the `quickcheck` marker preserved. Reserve temporary space equal to the output size.
+- Newly written pbgz files end with a fixed 32-byte End Frame, allowing `samtools quickcheck` to detect truncation. Older dynamic-meta archives are not accepted by quickcheck.
+- Writing to stdout/pipes and reading from stdin are streamed directly without temporary files or seeking. File-output archives with an embedded reference store that reference at the tail and therefore require seekable file input for decompression.
 - `-@` thread counts and `-T` reference paths are forwarded to pbgz options via deferred startup. Compression level uses `-O pbgz,level=N` (`samtools view -l` is library filtering, not compression level).
 - `hts_set_thread_pool()` shared pools are mapped to pbgz internal thread counts (effective while the writer/reader has not started yet).
 - `samtools view --write-index` is supported and generates `.pbgzi` on close.
@@ -178,4 +178,4 @@ samtools view $(pbgz compress x.bam -o cli.pbgz -r ref.fa)
 - `sam_itr_regions()` / `-M` multi-region iterators are supported: seek to the lowest `(tid,beg)` region, then filter/deduplicate subsequent regions.
 - `samtools index` / `--write-index` write a `.pbgzi.stats` sidecar next to `.pbgzi` (mapped/unmapped counts per reference plus `*`), which `samtools idxstats` reads directly instead of scanning records. Older indexes without the sidecar fall back to scanning.
 - `-T` is forwarded to pbgz reference loading (external reference, not embedded); embedding/checksum behavior remains in the pbgz core.
-- pbgz input must be seekable; `samtools view - < file.pbgz` works, but non-seekable pipes such as `cat file.pbgz | samtools view -` are not currently supported.
+- pbgz input from stdin and output to stdout/pipes are streamed directly. Only file-output archives with an embedded tail reference require seekable file input; reading those from a pipe returns an error.

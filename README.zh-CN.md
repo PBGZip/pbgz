@@ -288,7 +288,7 @@ $SAMTOOLS reheader -T ref.fa new.header.sam in.pbgz > out.pbgz
 # cat：原生字节级拼接；各输入 header 必须一致（忽略 @PG/@CO）
 $SAMTOOLS cat -o combined.pbgz a.pbgz b.pbgz
 
-# stdin 是普通可 seek 文件；stdout/管道输出先落 TMPDIR 临时文件
+# stdin 输入和 stdout/管道输出直接流式传输
 $SAMTOOLS view -c - < in.pbgz
 $SAMTOOLS view -O pbgz -o - in.bam > out.pbgz
 
@@ -301,10 +301,10 @@ $SAMTOOLS view cli.pbgz
 
 注意事项：
 
-- pbgz 输入必须可 seek；不支持 `cat in.pbgz | samtools view -`，请使用文件或 `samtools view - < in.pbgz`。
-- 输出到 stdout/管道时会先在 `TMPDIR`（默认 `/tmp`）写临时文件，close 时再复制到目标流，需要预留与输出等量的临时空间。
+- 支持 `cat in.pbgz | samtools view -` 等 stdin 流式输入，也支持 stdout/管道流式输出；只有输出到普通文件且内嵌尾部参考的归档解压时需要可 seek 的文件输入，从管道读取会报错。
+- 支持 stdin 输入和 stdout/管道输出直接流式传输，不使用临时文件。输出到普通文件且内嵌参考基因的归档把参考放在尾部，因此解压时需要可 seek 的文件输入。
 - pbgz 不支持 `samtools reheader -i`；`samtools cat` 只接受 header 一致的文件，否则请使用 `samtools merge`。
-- `samtools index` 要求输入坐标有序。新文件会写入 `pbgz_end` 动态 meta 锚点，供 `samtools quickcheck` 检测截断；旧归档可能提示无法检查 EOF。
+- `samtools index` 要求输入坐标有序。新格式以固定 32 字节 End Frame 结尾，`samtools quickcheck` 据此检查包的完整性；旧的动态 meta 格式不再由 quickcheck 支持。
 - 区域查询是块级 seek，块内仍需解码过滤。
 - 打补丁后的 samtools 构建硬依赖 libpbgz，没有 `--disable-pbgz` 开关。
 - 外部参考归档的 header/元数据与仅需 flag/坐标的命令不再要求 `-T`：`quickcheck`、`view -H`、`idxstats`（含索引 sidecar）和 `flagstat` 均可在不提供 FASTA 时工作；需要完整记录内容的命令（`view`、`mpileup`、`fastq` 等）仍需 `-T ref.fa`，因为必须解码 SEQ。
