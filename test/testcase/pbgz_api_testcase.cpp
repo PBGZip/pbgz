@@ -265,6 +265,66 @@ TEST(PbgzApiTest, SessionRoundTrip)
     fclose(fp);
 }
 
+TEST(PbgzApiTest, NonseekableStreamRoundTrip)
+{
+    FILE *fp = tmpfile();
+    ASSERT_NE(nullptr, fp);
+
+    pbgz_io io;
+    std::memset(&io, 0, sizeof(io));
+    FileCtx ctx{fp};
+    io.ctx = &ctx;
+    io.write = fileWrite;
+    io.read = fileRead;
+    io.seek = nullptr;    /* stdin/stdout-style pipe stream */
+    io.tell = nullptr;
+    io.flush = fileFlush;
+    io.close = nullptr;
+
+    pbgz_options opt;
+    ASSERT_EQ(PBGZ_OK, pbgz_options_init(&opt));
+    opt.level = 1;
+    opt.threads = 2;
+    opt.src_file_type = PBGZ_SRC_SAM;
+    opt.filename = nullptr;
+
+    pbgz_session *writer = pbgz_writer_open(&io, &opt);
+    ASSERT_NE(nullptr, writer);
+    const char *header = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n";
+    ASSERT_EQ(PBGZ_OK, pbgz_writer_header(writer, header, std::strlen(header)));
+    const char *records[] = {
+        "r1\t0\tchr1\t1\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII",
+        "r2\t0\tchr1\t20\t60\t10M\t*\t0\t0\tTGCATGCATG\tJJJJJJJJJJ",
+    };
+    for (const char *record : records) {
+        ASSERT_EQ(PBGZ_OK, pbgz_writer_write(writer, record, std::strlen(record)));
+    }
+    ASSERT_EQ(PBGZ_OK, pbgz_writer_close(writer));
+
+    ASSERT_EQ(0, fseeko(fp, 0, SEEK_SET));
+    pbgz_session *reader = pbgz_reader_open(&io, &opt);
+    ASSERT_NE(nullptr, reader);
+    char *text = nullptr;
+    size_t textLen = 0;
+    ASSERT_EQ(PBGZ_OK, pbgz_reader_header(reader, &text, &textLen));
+    ASSERT_NE(nullptr, text);
+    EXPECT_NE(std::string::npos, std::string(text, textLen).find("@SQ\tSN:chr1"));
+    pbgz_free(text);
+
+    for (const char *expected : records) {
+        char *line = nullptr;
+        size_t lineLen = 0;
+        ASSERT_EQ(1, pbgz_reader_read(reader, &line, &lineLen));
+        EXPECT_EQ(std::string(expected), std::string(line, lineLen));
+        pbgz_free(line);
+    }
+    char *line = nullptr;
+    size_t lineLen = 0;
+    EXPECT_EQ(0, pbgz_reader_read(reader, &line, &lineLen));
+    ASSERT_EQ(PBGZ_OK, pbgz_reader_close(reader));
+    fclose(fp);
+}
+
 TEST(PbgzApiTest, ArgumentValidation)
 {
     pbgz_options opt;

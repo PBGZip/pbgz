@@ -137,9 +137,7 @@ int32_t CallbackSeekableIOWriter::seekToEnd()
 
 int32_t CallbackSeekableIOWriter::writeIOAt(size_t seekOffset, const void *pBuffer, size_t writeLen)
 {
-    /* Patch an earlier header field without moving the logical append position:
-       writeFilePostProc() patches the dynamic-meta offset and then appends the
-       dynamic meta at the end of the stream. */
+    /* Patch an earlier header field without moving the logical append position. */
     const int64_t saved = (io_.tell != nullptr) ? io_.tell(io_.ctx) : -1;
     if (seekIO(seekOffset, IOWhence::IO_WHENCE_SET) != 0) {
         return -1;

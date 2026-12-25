@@ -182,9 +182,9 @@ using DefaultFileWriter = BufferedFileWriter;
 
 #if !defined(_WIN32)
 /*
- * STDOUT/pipe writer for pbgz containers. The container needs a seekable
- * target to patch its dynamic-meta offset, so writes go to a temporary file and
- * are copied to stdout by closeIO().
+ * Legacy staged stdout writer (kept for API/tests that require seekable stdout).
+ * The current pbgz container format writes an End Frame sequentially and no
+ * longer uses this class.
  */
 class StagedPipeWriter : public IOWriter, public SeekableWriter {
 public:

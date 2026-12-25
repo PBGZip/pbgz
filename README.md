@@ -288,7 +288,7 @@ $SAMTOOLS reheader -T ref.fa new.header.sam in.pbgz > out.pbgz
 # cat: native byte-level concatenation; input headers must match (ignoring @PG/@CO)
 $SAMTOOLS cat -o combined.pbgz a.pbgz b.pbgz
 
-# stdin as a regular seekable file; stdout/pipe output stages through TMPDIR
+# stdin input and stdout/pipe output are streamed directly
 $SAMTOOLS view -c - < in.pbgz
 $SAMTOOLS view -O pbgz -o - in.bam > out.pbgz
 
@@ -301,10 +301,10 @@ $SAMTOOLS view cli.pbgz
 
 Important limits:
 
-- pbgz input must be seekable; `cat in.pbgz | samtools view -` is not supported. Use a file or `samtools view - < in.pbgz`.
-- Output to stdout/pipes stages in a temporary file under `TMPDIR` (default `/tmp`) and copies it on close; reserve temporary space equal to the output size.
+- pbgz input from stdin and output to stdout/pipes are streamed directly; only file-output archives with an embedded tail reference require seekable file input (reading those from a pipe returns an error).
+- Input from stdin and output to stdout/pipes are streamed directly without temporary files; archives written to a regular file with an embedded reference store that reference at the tail and require seekable file input for decompression.
 - `samtools reheader -i` is not supported for pbgz. `samtools cat` requires matching headers; use `samtools merge` otherwise.
-- `samtools index` requires coordinate-sorted input. New files write the `pbgz_end` dynamic-meta anchor so `samtools quickcheck` can detect truncation; old archives may report that EOF cannot be checked.
+- `samtools index` requires coordinate-sorted input. New files end with a fixed 32-byte End Frame, which `samtools quickcheck` validates for completeness; old dynamic-meta archives are not supported by quickcheck.
 - Region queries seek at block granularity and still decode/filter inside the selected block(s).
 - The patched samtools build hard-depends on libpbgz (no `--disable-pbgz` option).
 - External-reference archives no longer require `-T` for header/metadata or flag-only commands: `quickcheck`, `view -H`, `idxstats` (including its index sidecar), and `flagstat` work without the FASTA; full record output (`view`, `mpileup`, `fastq`, etc.) still requires `-T ref.fa` because SEQ must be decoded.

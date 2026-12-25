@@ -11,6 +11,7 @@
 #include "pbgz/pbgz.h"
 #include "pbgz/pbgz_hts.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,15 +53,39 @@ static int pbgz_hflush(void *ctx)
     return hflush(c->fp);
 }
 
-static pbgz_io make_io(pbgz_hfile_ctx *ctx)
+static int pbgz_hfile_seekable(hFILE *fp)
+{
+    if (fp == NULL) {
+        return 0;
+    }
+    off_t saved = htell(fp);
+    errno = 0;
+    if (hseek(fp, 0, SEEK_END) < 0) {
+        /* A failed probe sets hFILE::has_errno; clear it so the later
+           hclose() does not report an error on a healthy pipe. */
+        fp->has_errno = 0;
+        errno = 0;
+        return 0;
+    }
+    if (hseek(fp, saved >= 0 ? saved : 0, SEEK_SET) < 0) {
+        fp->has_errno = 0;
+        errno = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static pbgz_io make_io(pbgz_hfile_ctx *ctx, int seekable)
 {
     pbgz_io io;
     memset(&io, 0, sizeof(io));
     io.ctx = ctx;
     io.read = pbgz_hread;
     io.write = pbgz_hwrite;
-    io.seek = pbgz_hseek;
-    io.tell = pbgz_htell;
+    if (seekable) {
+        io.seek = pbgz_hseek;
+        io.tell = pbgz_htell;
+    }
     io.flush = pbgz_hflush;
     io.close = NULL;   /* htslib owns the hFILE and closes it in hts_close */
     return io;
@@ -94,8 +119,6 @@ typedef struct {
 typedef struct {
     pbgz_hfile_ctx io;
     pbgz_hts_writer *writer;
-    hFILE *sink;   /* original host stream (non-seekable case) */
-    hFILE *work;   /* temporary seekable file used for that case */
 } pbgz_glue_writer;
 
 int pbgz_glue_reader_seek(void *handle, int tid, int64_t beg, int64_t end);
@@ -108,7 +131,7 @@ void *pbgz_glue_reader_open(hFILE *fp, const char *fn)
         return NULL;
     }
     g->io.fp = fp;
-    pbgz_io io = make_io(&g->io);
+    pbgz_io io = make_io(&g->io, pbgz_hfile_seekable(fp));
     pbgz_options opt;
     fill_options(&opt, fn, 5, 1);
     opt.src_file_type = PBGZ_SRC_UNKNOWN;
@@ -270,57 +293,10 @@ void *pbgz_glue_writer_open(hFILE *fp, const char *fn, int level, int threads,
         return NULL;
     }
 
-    /* The PBGZ writer patches the dynamic-meta offset in the file header at
-       close. Stdout/pipe targets cannot seek, so stage those in a temp file and
-       copy the finished package out on close. */
-    hFILE *target = fp;
-    off_t saved = htell(fp);
-    errno = 0;
-    int seekable = hseek(fp, 0, SEEK_END) >= 0;
-    if (!seekable) {
-        /* A failed probe sets hFILE::has_errno, which would otherwise make the
-           later hclose() report an error on an otherwise healthy pipe. */
-        fp->has_errno = 0;
-        errno = 0;
-    } else if (hseek(fp, saved >= 0 ? saved : 0, SEEK_SET) < 0) {
-        seekable = 0;
-        fp->has_errno = 0;
-        errno = 0;
-    }
-    if (!seekable) {
-        const char *tmpdir = getenv("TMPDIR");
-        if (tmpdir == NULL || *tmpdir == '\0') {
-            tmpdir = "/tmp";
-        }
-        size_t tlen = strlen(tmpdir) + sizeof("/pbgz-XXXXXX");
-        char *tmpl = (char *)malloc(tlen);
-        if (tmpl == NULL) {
-            free(g);
-            return NULL;
-        }
-        snprintf(tmpl, tlen, "%s/pbgz-XXXXXX", tmpdir);
-        int fd = mkstemp(tmpl);
-        if (fd >= 0) {
-            (void)unlink(tmpl);
-        }
-        free(tmpl);
-        if (fd < 0) {
-            free(g);
-            return NULL;
-        }
-        hFILE *tmp = hdopen(fd, "w+");
-        if (tmp == NULL) {
-            close(fd);
-            free(g);
-            return NULL;
-        }
-        g->sink = fp;
-        g->work = tmp;
-        target = tmp;
-    }
-
-    g->io.fp = target;
-    pbgz_io io = make_io(&g->io);
+    /* The pbgz container writes sequentially and ends with a fixed End Frame,
+       so stdout/pipes stream directly without temp-file staging or seeking. */
+    g->io.fp = fp;
+    pbgz_io io = make_io(&g->io, pbgz_hfile_seekable(fp));
     pbgz_options opt;
     fill_options(&opt, fn, level, threads);
     if (fast) {
@@ -329,10 +305,6 @@ void *pbgz_glue_writer_open(hFILE *fp, const char *fn, int level, int threads,
     }
     g->writer = pbgz_hts_writer_open(&io, &opt);
     if (g->writer == NULL) {
-        if (g->work != NULL) {
-            int close_rc = hclose(g->work);
-            (void)close_rc;
-        }
         free(g);
         return NULL;
     }
@@ -460,33 +432,6 @@ int pbgz_glue_writer_close(void *handle)
         return 0;
     }
     int rc = pbgz_hts_writer_close(g->writer);
-
-    if (g->work != NULL) {
-        if (rc == 0) {
-            if (hseek(g->work, 0, SEEK_SET) != 0) {
-                rc = PBGZ_ERR_IO;
-            } else {
-                char buf[1 << 16];
-                ssize_t n;
-                while ((n = hread(g->work, buf, sizeof(buf))) > 0) {
-                    if (hwrite(g->sink, buf, (size_t)n) != n) {
-                        rc = PBGZ_ERR_IO;
-                        break;
-                    }
-                }
-                if (n < 0) {
-                    rc = PBGZ_ERR_IO;
-                }
-                if (rc == 0 && hflush(g->sink) != 0) {
-                    rc = PBGZ_ERR_IO;
-                }
-            }
-        }
-        if (hclose(g->work) != 0 && rc == 0) {
-            rc = PBGZ_ERR_IO;
-        }
-    }
-
     free(g);
     return rc;
 }
