@@ -146,11 +146,168 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ## 使用指南
 
-### samtools 支持
+### samtools 支持与用法
 
-打过补丁的 samtools/htslib（1.23.1、1.24.1 或 1.25）可以直接读写 `.pbgz`；构建脚本会按版本自动选择补丁。使用 `integration/htslib-pbgz/build-samtools-pbgz.sh` 构建，完整命令说明见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md)。
+打过补丁的 samtools/htslib（1.23.1、1.24.1 或 1.25）可以直接读写 `.pbgz`。读写两端都使用原生 BAM 记录与结构化 BAM 列，不经过 SAM 文本转换。
 
-查看压缩统计可使用 `pbgz stats file.pbgz`，或打过补丁的 `samtools pbgz-size file.pbgz`，详见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) 第 6 节。
+#### 构建带补丁的 samtools
+
+准备对应版本的 samtools 源码（需要 `htslib/` 目录；若 htslib 单独发布，可设置 `HTSLIB_SRC`）：
+
+```bash
+cd /path/to/samtools-adapter
+./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.24.1
+```
+
+脚本会从 `version.sh` 读取版本，自动选择 `integration/htslib-pbgz/patches/<version>/`，把源码复制到 `build-samtools-pbgz/`，应用 htslib/samtools 补丁，并构建 pbgz 的 `pbgz_core`/`pbgz_api`/`pbgz_hts` 以及 samtools 可执行文件：
+
+```text
+build-samtools-pbgz/samtools
+```
+
+常用环境变量：
+
+```bash
+WORK=/tmp/samtools-pbgz JOBS=16 \
+  ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.24.1
+
+# 没有 ncurses 时
+CONFIGURE_ARGS="--without-curses" \
+  ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.25
+```
+
+仓库自带的 libdeflate 同时用于 `pbgz decompress -b` 的 BGZF 输出和构建出的 htslib（`--with-libdeflate`）。BAM 内容不变，输出大小可能和 zlib 略有差异。
+
+下面的示例假设：
+
+```bash
+SAMTOOLS=/path/to/samtools-adapter/build-samtools-pbgz/samtools
+```
+
+#### 快速开始
+
+```bash
+# BAM -> pbgz
+$SAMTOOLS view -O pbgz -o out.pbgz in.bam
+
+# 读取 pbgz
+$SAMTOOLS view out.pbgz
+
+# 检查完整性
+$SAMTOOLS quickcheck out.pbgz
+
+# 建索引并做区域查询
+$SAMTOOLS index out.pbgz
+$SAMTOOLS view out.pbgz chr1:1000-2000
+
+# 统计
+$SAMTOOLS flagstat out.pbgz
+$SAMTOOLS idxstats out.pbgz
+```
+
+#### 写 pbgz
+
+```bash
+# 默认 archive 模式：压缩率最高；BAM 使用结构化 BAM 列
+$SAMTOOLS view -O pbgz -o out.pbgz in.bam
+
+# fast 模式：更快档位；BAM 同样使用结构化 BAM 列
+$SAMTOOLS view -O pbgz,mode=fast -o fast.pbgz in.bam
+
+# 压缩级别（1-9）；注意 samtools view -l 是 library 过滤
+$SAMTOOLS view -O pbgz,level=9 -o best.pbgz in.bam
+
+# 排序 / 合并
+$SAMTOOLS sort -O pbgz -o sorted.pbgz in.bam
+$SAMTOOLS index sorted.pbgz
+$SAMTOOLS merge -O pbgz -o merged.pbgz a.bam b.bam
+$SAMTOOLS merge -O pbgz -o merged.pbgz a.pbgz b.pbgz
+
+# 线程、参考基因组、压缩时建索引
+$SAMTOOLS view -@ 8 -O pbgz -o out.pbgz in.bam
+$SAMTOOLS view -@ 8 -T ref.fa -O pbgz -o out.pbgz in.bam
+$SAMTOOLS view -T ref.fa out.pbgz
+$SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
+```
+
+当 pbgz 归档使用了参考编码且未打包参考序列时，读取必须提供 `-T ref.fa`。`-@ N` 对读写都生效；对可 seek 输入，pbgz reader 会在读完 header 后以 N 个 worker 重启。开始消费记录后再修改线程数会返回 `PBGZ_ERR_STATE`；不可 seek 的 stdin 保持单线程。
+
+#### 读 pbgz、索引与区域查询
+
+```bash
+$SAMTOOLS view out.pbgz                  # SAM 文本
+$SAMTOOLS view -b -o out.bam out.pbgz    # BAM
+$SAMTOOLS view -H out.pbgz               # 仅 header
+$SAMTOOLS view -c out.pbgz               # 计数
+$SAMTOOLS view -q 30 -f 2 out.pbgz       # 条件过滤
+$SAMTOOLS view -L regions.bed out.pbgz   # BED 过滤
+$SAMTOOLS view -M out.pbgz chr1:1-1000 chr1:5000-6000
+$SAMTOOLS view --region-file regions.txt out.pbgz
+
+$SAMTOOLS index out.pbgz
+# 生成 out.pbgz.pbgzi 和 out.pbgz.pbgzi.stats
+$SAMTOOLS idxstats out.pbgz
+```
+
+区域查询通过 `.pbgzi` 定位候选块，解码后在块内过滤记录。`-M` 多区间会先 seek 到最小区间，再对后续区间过滤/去重。`idxstats` 直接读取 `.pbgzi.stats` sidecar；旧索引没有该文件时会回退到扫描。
+
+#### 压缩统计
+
+`pbgz stats` 只读取容器元数据（不解码记录），按数据系列/字段汇总压缩前/后大小、压缩率和编码器；打过补丁的 samtools 用 `pbgz-size` 提供相同输出：
+
+```bash
+pbgz stats file.pbgz
+pbgz stats file.pbgz -v          # 按编码器展开
+pbgz stats file.pbgz -B          # 按块显示
+pbgz stats file.pbgz -o stats.txt
+
+$SAMTOOLS pbgz-size out.pbgz
+$SAMTOOLS pbgz-size -v out.pbgz
+$SAMTOOLS pbgz-size -B out.pbgz
+$SAMTOOLS pbgz-size -o stats.txt out.pbgz
+```
+
+默认列为 `Content_ID`、`Uncomp.size`、`Comp.size`、`Ratio`、`Method`、`Data_series`、`SAM_FIELD`，末尾输出 package/block/record/file-size 汇总。统计需要可 seek 的 pbgz 文件，不支持 stdin。`samtools cram-size` 仍然只处理 CRAM，遇到 pbgz 会提示使用 `samtools pbgz-size`。
+
+#### 其他命令、管道与互通
+
+```bash
+$SAMTOOLS flagstat out.pbgz
+$SAMTOOLS stats out.pbgz
+$SAMTOOLS depth out.pbgz
+$SAMTOOLS coverage out.pbgz
+$SAMTOOLS mpileup out.pbgz
+$SAMTOOLS fastq -0 reads.fq out.pbgz
+$SAMTOOLS fasta -0 reads.fa out.pbgz
+$SAMTOOLS bedcov regions.bed out.pbgz
+
+# reheader：记录级重编码；新 header 必须保留旧 header 的全部参考名
+$SAMTOOLS reheader new.header.sam in.pbgz > out.pbgz
+$SAMTOOLS reheader -T ref.fa new.header.sam in.pbgz > out.pbgz
+
+# cat：原生字节级拼接；各输入 header 必须一致（忽略 @PG/@CO）
+$SAMTOOLS cat -o combined.pbgz a.pbgz b.pbgz
+
+# stdin 是普通可 seek 文件；stdout/管道输出先落 TMPDIR 临时文件
+$SAMTOOLS view -c - < in.pbgz
+$SAMTOOLS view -O pbgz -o - in.bam > out.pbgz
+
+# 与 pbgz CLI 互通
+pbgz decompress out.pbgz -o roundtrip.sam
+pbgz decompress out.pbgz -b -o roundtrip.bam
+pbgz compress in.bam -o cli.pbgz
+$SAMTOOLS view cli.pbgz
+```
+
+注意事项：
+
+- pbgz 输入必须可 seek；不支持 `cat in.pbgz | samtools view -`，请使用文件或 `samtools view - < in.pbgz`。
+- 输出到 stdout/管道时会先在 `TMPDIR`（默认 `/tmp`）写临时文件，close 时再复制到目标流，需要预留与输出等量的临时空间。
+- pbgz 不支持 `samtools reheader -i`；`samtools cat` 只接受 header 一致的文件，否则请使用 `samtools merge`。
+- `samtools index` 要求输入坐标有序。新文件会写入 `pbgz_end` 动态 meta 锚点，供 `samtools quickcheck` 检测截断；旧归档可能提示无法检查 EOF。
+- 区域查询是块级 seek，块内仍需解码过滤。
+- 打补丁后的 samtools 构建硬依赖 libpbgz，没有 `--disable-pbgz` 开关。
+- 外部参考归档的 header/元数据与仅需 flag/坐标的命令不再要求 `-T`：`quickcheck`、`view -H`、`idxstats`（含索引 sidecar）和 `flagstat` 均可在不提供 FASTA 时工作；需要完整记录内容的命令（`view`、`mpileup`、`fastq` 等）仍需 `-T ref.fa`，因为必须解码 SEQ。
 
 ### 基本用法
 
@@ -293,7 +450,7 @@ samtools pbgz-size input.pbgz
 samtools pbgz-size -v input.pbgz
 ```
 
-列定义和示例见 [`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) 第 6 节。
+列定义和输出格式见上文「samtools 支持与用法」中的压缩统计说明；`pbgz stats` 与 `samtools pbgz-size` 输出一致。
 
 ### 命令行参数说明
 

@@ -27,6 +27,44 @@
 
 #include <bzlib.h>
 
+namespace {
+
+bool isBamSeqStream(const std::string& name)
+{
+    return name == "SEQR" || name == "SEQR_M" || name == "SEQR_RUN" ||
+           name == "SEQR_VAL";
+}
+
+bool bamBlockNeedsReference(const Json::Value& blockMeta, uint32_t requiredFields)
+{
+    if (!blockMeta.isMember("bam") || !blockMeta["bam"].isObject()) {
+        return false;
+    }
+    const Json::Value& bamMeta = blockMeta["bam"];
+    if (!bamMeta.isMember("streams") || !bamMeta["streams"].isArray()) {
+        return false;
+    }
+    const bool partial = (requiredFields & PBGZ_FIELD_ALL) != PBGZ_FIELD_ALL;
+    const bool needSeq = !partial ||
+                         (requiredFields & (PBGZ_FIELD_SEQ | PBGZ_FIELD_QUAL)) != 0;
+    const bool needAux = !partial || (requiredFields & PBGZ_FIELD_AUX) != 0;
+    for (const auto& sm : bamMeta["streams"]) {
+        if (!sm.isObject() || !sm.isMember("name")) {
+            continue;
+        }
+        const std::string name = sm["name"].asString();
+        if (needSeq && isBamSeqStream(name)) {
+            return true;
+        }
+        if (needAux && name.rfind("TAGD_", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 BlockReader* DecompressEngine::createBlockReader() {
     PbgzBlockReader* pbgzReader = MemoryUtil::safeNewClass<PbgzBlockReader>(ioReader);
     if (pbgzReader->init() != 0) {
@@ -209,13 +247,52 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         LOG_DEBUG("No reference");
         return true;
     }
-    Json::Value& metaRefe = baseFileMeta.getMetaData("refe");
+    refeMeta = baseFileMeta.getMetaData("refe");
+    hasRefeMeta = true;
 
-    std::string fastaName = metaRefe["fasta_name"].asString();
-    int64_t fastaLength = metaRefe["fasta_len"].asInt64();
+    const int64_t refeBlocks = refeMeta["blocks"].asInt64();
+    LOG_DEBUG("Reference blocks = %lld", (long long)refeBlocks);
 
-    /* Reference checksum algorithm: new files mark it explicitly; old files
-       without a marker keep the legacy MD5 behavior. */
+    /* New archives record whether the encoder actually used the reference. An external
+       reference (-n / --refunpack) is then optional when it was never needed. Older
+       archives have no flag and keep the historical mandatory-reference behaviour. */
+    refeRequired = !refeMeta.isMember("required") ||
+                   refeMeta["required"].asBool();
+    if (refeBlocks == 0 && !refeRequired) {
+        LOG_INFO("Reference was not used by the encoder; no external reference needed");
+        return true;
+    }
+
+    if (refeBlocks > 0) {
+        /*  There is pack reference in compression package, directly unpack */
+        if (unpackReference(blockReader, refeMeta)) {
+            return true;
+        }
+    }
+
+    /* External reference archive. If a reference was supplied, validate it now;
+       otherwise defer loading until a block actually needs reference data. */
+    if (!parameter.referenceGenic.empty()) {
+        return loadExternalReference();
+    }
+    LOG_INFO("External reference deferred until a block needs reference data");
+    return true;
+}
+
+bool DecompressEngine::loadExternalReference() {
+    if (pRefGene != nullptr) {
+        return true;
+    }
+    if (!hasRefeMeta) {
+        return true;
+    }
+    if (refeLoadFailed) {
+        return false;
+    }
+    const Json::Value& metaRefe = refeMeta;
+    const std::string fastaName = metaRefe["fasta_name"].asString();
+    const int64_t fastaLength = metaRefe["fasta_len"].asInt64();
+
     const std::string refeHashName =
         metaRefe.isMember(kChecksumMethodKey)
             ? metaRefe[kChecksumMethodKey].asString()
@@ -229,29 +306,11 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
                                              ? metaRefe[refeHashKey].asString()
                                              : std::string();
 
-    LOG_DEBUG("Reference blocks = %d", metaRefe["blocks"].asInt64());
-
-    /* New archives record whether the encoder actually used the reference. An external
-       reference (-n / --refunpack) is then optional when it was never needed. Older
-       archives have no flag and keep the historical mandatory-reference behaviour. */
-    const bool refeRequired = !metaRefe.isMember("required") ||
-                              metaRefe["required"].asBool();
-    if (metaRefe["blocks"].asInt64() == 0 && !refeRequired) {
-        LOG_INFO("Reference was not used by the encoder; no external reference needed");
-        return true;
-    }
-
-    if (metaRefe["blocks"].asInt64() > 0) {
-        /*  There is pack reference in compression package, directly unpack */
-        if(unpackReference(blockReader, metaRefe)) {
-            return true;
-        }
-    }
-
     std::string fastaNameInput = parameter.referenceGenic;
-    if (fastaNameInput.empty()) { /* No reference file specified */
+    if (fastaNameInput.empty()) {
         printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("reference file needs to be specified to complete decompression");
+        refeLoadFailed = true;
         return false;
     }
 
@@ -262,17 +321,20 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         fastaNameInput = PathUtil::getAbsPath(fastaNameInput);
         printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("initialize reference failed: used fasta %s, should be %s", fastaNameInput.c_str(), fastaName.c_str());
+        refeLoadFailed = true;
         return false;
     }
     if (fastaLength != fastqFileLenInput) {
         printFastqFileNotMatchInfo(metaRefe);
         LOG_ERROR("initialize reference failed: used fasta file len %ld, should be %ld", fastqFileLenInput, fastaLength);
+        refeLoadFailed = true;
         return false;
     }
 
     pRefGene = MemoryUtil::safeNewClass<Reference>(parameter.referenceGenic, parameter.threadNum,
                                                    refeChecksumType);
     if (pRefGene == nullptr) {
+        refeLoadFailed = true;
         return false;
     }
     pRefGene->setNiFile(parameter.niIndexFile);
@@ -297,6 +359,7 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         LOG_ERROR("initialize reference failed");
         MemoryUtil::safeDeleteClass(pRefGene);
         pRefGene = nullptr;
+        refeLoadFailed = true;
         return false;
     }
 
@@ -311,11 +374,22 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
                       actualRefeHash.c_str());
             MemoryUtil::safeDeleteClass(pRefGene);
             pRefGene = nullptr;
+            refeLoadFailed = true;
             return false;
         }
     }
-
     return true;
+}
+
+bool DecompressEngine::ensureReferenceLoaded() {
+    if (pRefGene != nullptr || !hasRefeMeta || !refeRequired) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(refLoadMutex);
+    if (pRefGene != nullptr) {
+        return true;
+    }
+    return loadExternalReference();
 }
 
 void DecompressEngine::printFastqFileNotMatchInfo(const Json::Value& metaRefe) {
@@ -900,6 +974,20 @@ Actuator* DecompressEngine::createActuator(RoughIOBlock* inBlockPtr, RoughIOBloc
             coder_json metaCoder;
             metaCoder.decoder(inBlockPtr->getMetaBuffer(), (int32_t)inBlockPtr->getMetaLen(),
                               blockMeta);
+        }
+        bool needsRef = false;
+        if (blockMeta.isMember("bam")) {
+            needsRef = bamBlockNeedsReference(blockMeta, parameter.requiredFields);
+        } else if (!blockMeta.isMember("header") && refeRequired) {
+            /* Legacy SAM-text data blocks still decode their whole line; keep the
+               strict reference requirement for those unless new-style partial BAM
+               columns are in use. */
+            needsRef = true;
+        }
+        if (needsRef && !ensureReferenceLoaded()) {
+            LOG_ERROR("External reference is required to decode block %ld",
+                      (long)inBlockPtr->getBlockId());
+            return nullptr;
         }
         if (blockMeta.isMember("bam")) {
             auto* bam = MemoryUtil::safeNewClass<BamDecompressActuator>(

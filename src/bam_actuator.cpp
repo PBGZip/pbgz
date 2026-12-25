@@ -4779,7 +4779,21 @@ public:
           qnameSegs(qnameNseg),
           qname(nRec), flag(nRec), refId(nRec), pos(nRec), mapq(nRec),
           nextRefId(nRec), nextPos(nRec), tlen(nRec), lSeq(nRec), cigar(nRec),
-          tagsLen(nRec), seqOff(nRec + 1, 0), qualMissing(nRec, 0) {}
+          tagsLen(nRec), seqOff(nRec + 1, 0), qualMissing(nRec, 0) {
+        requiredFields = (pbgzEngine != nullptr)
+                             ? pbgzEngine->getParameter().requiredFields
+                             : PBGZ_FIELD_ALL;
+        partialMode = (requiredFields & PBGZ_FIELD_ALL) != PBGZ_FIELD_ALL;
+        needQname = !partialMode || (requiredFields & PBGZ_FIELD_QNAME) != 0;
+        needCigar = !partialMode || (requiredFields & PBGZ_FIELD_CIGAR) != 0;
+        needPnext = !partialMode || (requiredFields & PBGZ_FIELD_PNEXT) != 0;
+        needTlen = !partialMode || (requiredFields & PBGZ_FIELD_TLEN) != 0;
+        needQual = !partialMode || (requiredFields & PBGZ_FIELD_QUAL) != 0;
+        /* coder_qual using SEQ as context also needs the sequence column. */
+        needSeq = !partialMode ||
+                  (requiredFields & (PBGZ_FIELD_SEQ | PBGZ_FIELD_QUAL)) != 0;
+        needAux = !partialMode || (requiredFields & PBGZ_FIELD_AUX) != 0;
+    }
 
     static void putSvarint(std::vector<uint8_t>& out, int64_t v) {
         uint64_t zz = (v < 0) ? (~((uint64_t)v) << 1) | 1u : ((uint64_t)v << 1);
@@ -4793,10 +4807,17 @@ public:
     int32_t run() {
         initRegionFilter();
         if (decodeStreams() != 0) return -1;
-        if (verifyColumnChecksum() != 0) return -1;
-        if (rebuildTags() != 0) return -1;
-        if (rebuildSplitQname() != 0) return -1;
-        rebuildTlen();
+        if (!skippedAny && verifyColumnChecksum() != 0) return -1;
+        if (needAux && rebuildTags() != 0) return -1;
+        if (needQname && rebuildSplitQname() != 0) return -1;
+        if (needTlen) {
+            rebuildTlen();
+        } else {
+            std::fill(tlen.begin(), tlen.end(), 0);
+        }
+        if (!needPnext) {
+            std::fill(nextPos.begin(), nextPos.end(), -1);
+        }
         return emitBamRecords();
     }
 
@@ -4809,6 +4830,16 @@ private:
     const Json::Value& bamMeta;
     const Json::Value& streams;
     const uint32_t nRec;
+    uint32_t requiredFields = PBGZ_FIELD_ALL;
+    bool partialMode = false;
+    bool needQname = true;
+    bool needCigar = true;
+    bool needPnext = true;
+    bool needTlen = true;
+    bool needSeq = true;
+    bool needQual = true;
+    bool needAux = true;
+    bool skippedAny = false;
     const size_t refCount;
     const uint8_t* dataBase;
     std::string columnChecksums;
@@ -6122,6 +6153,35 @@ private:
         return 1;
     }
 
+    bool shouldSkipStream(const std::string& name) const {
+        if (!partialMode) {
+            return false;
+        }
+        if (name == "QNAME" || name.rfind("QSEG", 0) == 0) {
+            return !needQname;
+        }
+        if (name == "CIGAR" || name == "CIGAR_N") {
+            return !needCigar;
+        }
+        if (name == "PNEXT") {
+            return !needPnext;
+        }
+        if (name == "TLEN" || name == "TLEN_R") {
+            return !needTlen;
+        }
+        if (name == "L_SEQ" || name == "SEQ" || name == "SEQ_SELFREF" ||
+            name == "SEQ_NPOS" || name == "SEQ_EXC" || name.rfind("SEQR", 0) == 0) {
+            return !needSeq;
+        }
+        if (name == "QUAL" || name == "Q_MISS") {
+            return !needQual;
+        }
+        if (name.rfind("TAG", 0) == 0) {
+            return !needAux;
+        }
+        return false;
+    }
+
     int32_t decodeStreams() {
         size_t off = 0;
         for (Json::ArrayIndex si = 0; si < streams.size(); ++si) {
@@ -6132,6 +6192,13 @@ private:
             const std::string magic = sm["coder"]["magic"].asString();
             LOG_DEBUG("DECSTREAM name=%s src=%u dst=%u", name.c_str(), (unsigned)src,
                       (unsigned)dst);
+            if (shouldSkipStream(name)) {
+                /* Partial-field decode: the payload bytes still occupy dst bytes;
+                   advance past them without invoking the coder. */
+                off += dst;
+                skippedAny = true;
+                continue;
+            }
             if (name == "PNEXT" && sm["mode"].asString() == "pnext_qname_rebuild") {
                 if (decodePnextQnameRebuild(sm, dst, off) != 0) {
                     return -1;
@@ -6677,7 +6744,9 @@ private:
 
     int32_t appendOneBamRecord(uint32_t r, std::vector<uint8_t>& rec,
                                size_t& tagOff, size_t& qualReadOff) {
-        const std::string& qn = qname[r];
+        static const std::string kPlaceholderName = "*";
+        const std::string& qn = (!needQname && qname[r].empty()) ? kPlaceholderName
+                                                                  : qname[r];
         if (qn.empty()) {
             return 0;   /* invalid record: the textual path drops it too */
         }

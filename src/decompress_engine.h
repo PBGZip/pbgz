@@ -122,6 +122,11 @@ private:
 
     bool initRefGene(PbgzBlockReader* blockReader);
 
+    /* Lazily load the external FASTA when a block actually needs it. Header-only
+       and required-fields-only commands never hit this path. */
+    bool ensureReferenceLoaded();
+    bool loadExternalReference();
+
     /* Decompress block 0 before seeking so SamInfo has the @SQ table. */
     bool readHeaderForSeek(PbgzBlockReader* blockReader);
 
@@ -161,4 +166,11 @@ private:
     /* Decompressed SAM header text captured for a seek, used to seed the SAM->BAM
        converter when converting a SAM archive after a region jump. */
     std::vector<uint8_t> seekHeaderText;
+
+    /* Reference metadata retained for lazy external-reference loading. */
+    Json::Value refeMeta;
+    bool hasRefeMeta = false;
+    bool refeRequired = true;
+    bool refeLoadFailed = false;
+    std::mutex refLoadMutex;
 };

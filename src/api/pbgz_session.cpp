@@ -17,6 +17,9 @@
 #include "io_block.h"
 #include "pbgz_index.h"
 #include "pbgz_types.h"
+#include "block_wrapper.h"
+#include "sam_actuator.h"
+#include "coder_json.h"
 
 #include <atomic>
 #include <cstdio>
@@ -366,6 +369,55 @@ bool selectOutputMode(pbgz_session *s, bool wantBam)
     return s->bamMode == wantBam;
 }
 
+/* Header-only read straight from block 0. Header blocks are independently
+   compressed SAM text, so this needs neither the decompression pipeline nor a
+   reference genome. The host stream position is restored before returning. */
+bool readHeaderDirect(pbgz_session *s, std::string &headerText)
+{
+    if (s == nullptr || s->hostIo.read == nullptr || s->hostIo.seek == nullptr ||
+        s->hostIo.tell == nullptr) {
+        return false;
+    }
+    const int64_t saved = s->hostIo.tell(s->hostIo.ctx);
+    if (saved < 0) {
+        return false;
+    }
+    pbgz_io host = hostWithoutClose(s);
+    IOReader *io = makeCallbackReader(host);
+    if (io == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    PbgzBlockReader *reader = new (std::nothrow) PbgzBlockReader(io);
+    if (reader != nullptr && reader->init() == 0) {
+        RoughIOBlock inBlock(1u << 20);
+        RoughIOBlock outBlock(1u << 20);
+        const int64_t n = reader->readBlock(&inBlock);
+        if (n > 0 && inBlock.getMetaLen() > 0) {
+            Json::Value meta;
+            coder_json metaCoder;
+            metaCoder.decoder(inBlock.getMetaBuffer(), (int32_t)inBlock.getMetaLen(), meta);
+            if (meta.isMember("header")) {
+                SamCodecActuator headerActuator(&inBlock, &outBlock, nullptr, nullptr);
+                headerActuator.initMetaInfo();
+                if (headerActuator.getHeadLineNumber() > 0 &&
+                    headerActuator.decompressHeader(&outBlock) == 0 &&
+                    outBlock.getDataLen() > 0) {
+                    headerText.assign((const char *)outBlock.getBuffer(),
+                                      (size_t)outBlock.getDataLen());
+                    ok = true;
+                }
+            }
+        }
+    }
+    delete reader;
+    delete io;
+    if (s->hostIo.seek(s->hostIo.ctx, saved, SEEK_SET) < 0) {
+        return false;
+    }
+    return ok;
+}
+
 }  // namespace
 
 extern "C" pbgz_session *pbgz_writer_open(const pbgz_io *io, const pbgz_options *opt)
@@ -444,24 +496,29 @@ static bool restartReader(pbgz_session *s, uint64_t offset, uint32_t blockId,
         return false;
     }
 
-    if (s->decompressor && s->started) {
-        s->decompressor->requestStop();
-        char buf[65536];
-        while (!s->engineDone.load() || !s->queue->isEof()) {
-            const size_t n = s->queue->pop(buf, sizeof(buf));
-            if (n == 0) {
-                if (s->queue->isBoundary()) {
-                    s->queue->clearBoundary();
-                    continue;
-                }
-                if (s->queue->isEof()) {
-                    break;
+    if (s->decompressor) {
+        if (s->started) {
+            s->decompressor->requestStop();
+            char buf[65536];
+            while (!s->engineDone.load() || !s->queue->isEof()) {
+                const size_t n = s->queue->pop(buf, sizeof(buf));
+                if (n == 0) {
+                    if (s->queue->isBoundary()) {
+                        s->queue->clearBoundary();
+                        continue;
+                    }
+                    if (s->queue->isEof()) {
+                        break;
+                    }
                 }
             }
+            if (s->engineThread.joinable()) {
+                s->engineThread.join();
+            }
         }
-        if (s->engineThread.joinable()) {
-            s->engineThread.join();
-        }
+        /* Destroy the old engine (and its QueueIOWriter) before replacing the
+           queue it references. This also covers the header-only path where the
+           engine was never started. */
         s->decompressor.reset();
     }
 
@@ -497,6 +554,22 @@ static bool restartReader(pbgz_session *s, uint64_t offset, uint32_t blockId,
     return ensureStarted(s);
 }
 
+static int copyHeaderText(pbgz_session *s, char **text, size_t *len)
+{
+    *text = nullptr;
+    *len = 0;
+    if (!s->headerText.empty()) {
+        *text = static_cast<char *>(std::malloc(s->headerText.size() + 1));
+        if (*text == nullptr) {
+            return PBGZ_ERR_MEMORY;
+        }
+        std::memcpy(*text, s->headerText.data(), s->headerText.size());
+        (*text)[s->headerText.size()] = '\0';
+        *len = s->headerText.size();
+    }
+    return PBGZ_OK;
+}
+
 extern "C" int pbgz_reader_header(pbgz_session *s, char **text, size_t *len)
 {
     if (s == nullptr || text == nullptr || len == nullptr || s->writer) {
@@ -505,22 +578,27 @@ extern "C" int pbgz_reader_header(pbgz_session *s, char **text, size_t *len)
     if (!selectOutputMode(s, false)) {
         return PBGZ_ERR_STATE;
     }
-    if (!ensureStarted(s)) {
-        return PBGZ_ERR_IO;
-    }
     *text = nullptr;
     *len = 0;
     if (s->headerCached) {
-        if (!s->headerText.empty()) {
-            *text = static_cast<char *>(std::malloc(s->headerText.size() + 1));
-            if (*text == nullptr) {
-                return PBGZ_ERR_MEMORY;
+        return copyHeaderText(s, text, len);
+    }
+    if (!s->started) {
+        std::string direct;
+        if (readHeaderDirect(s, direct)) {
+            if (!direct.empty() && direct.back() != '\n') {
+                direct.push_back('\n');
             }
-            std::memcpy(*text, s->headerText.data(), s->headerText.size());
-            (*text)[s->headerText.size()] = '\0';
-            *len = s->headerText.size();
+            s->headerText = std::move(direct);
+            s->headerCached = true;
+            s->headerDone = true;
+            s->skipHeaderOnRead = true;
+            s->pendingValid = false;
+            return copyHeaderText(s, text, len);
         }
-        return PBGZ_OK;
+    }
+    if (!ensureStarted(s)) {
+        return PBGZ_ERR_IO;
     }
 
     for (;;) {
@@ -613,6 +691,23 @@ extern "C" int pbgz_reader_read(pbgz_session *s, char **line, size_t *len)
     return 1;
 }
 
+static int copyBamHeader(pbgz_session *s, void **hdr, size_t *len)
+{
+    *hdr = nullptr;
+    *len = 0;
+    if (s->bamHeaderBytes.empty()) {
+        return PBGZ_ERR_FORMAT;
+    }
+    void *out = std::malloc(s->bamHeaderBytes.size());
+    if (out == nullptr) {
+        return PBGZ_ERR_MEMORY;
+    }
+    std::memcpy(out, s->bamHeaderBytes.data(), s->bamHeaderBytes.size());
+    *hdr = out;
+    *len = s->bamHeaderBytes.size();
+    return PBGZ_OK;
+}
+
 extern "C" int pbgz_reader_bam_header(pbgz_session *s, void **hdr, size_t *len)
 {
     if (s == nullptr || hdr == nullptr || len == nullptr || s->writer) {
@@ -622,6 +717,25 @@ extern "C" int pbgz_reader_bam_header(pbgz_session *s, void **hdr, size_t *len)
     *len = 0;
     if (!selectOutputMode(s, true)) {
         return PBGZ_ERR_STATE;
+    }
+    if (s->bamHeaderCached) {
+        return copyBamHeader(s, hdr, len);
+    }
+    if (!s->started) {
+        std::string direct;
+        if (readHeaderDirect(s, direct)) {
+            std::vector<uint8_t> bamHeader;
+            if (buildBamHeaderFromSamText((const uint8_t *)direct.data(), direct.size(),
+                                          bamHeader) == 0 && !bamHeader.empty()) {
+                s->bamHeaderBytes.swap(bamHeader);
+                s->bamHeaderCached = true;
+                s->headerCached = true;
+                s->headerDone = true;
+                /* bamHeaderParsed stays false: when records are requested the
+                   engine starts from block 0 and its raw BAM header is skipped. */
+                return copyBamHeader(s, hdr, len);
+            }
+        }
     }
     if (!ensureStarted(s)) {
         return PBGZ_ERR_IO;
@@ -641,17 +755,7 @@ extern "C" int pbgz_reader_bam_header(pbgz_session *s, void **hdr, size_t *len)
             }
         }
     }
-    if (s->bamHeaderBytes.empty()) {
-        return PBGZ_ERR_FORMAT;
-    }
-    void *out = std::malloc(s->bamHeaderBytes.size());
-    if (out == nullptr) {
-        return PBGZ_ERR_MEMORY;
-    }
-    std::memcpy(out, s->bamHeaderBytes.data(), s->bamHeaderBytes.size());
-    *hdr = out;
-    *len = s->bamHeaderBytes.size();
-    return PBGZ_OK;
+    return copyBamHeader(s, hdr, len);
 }
 
 extern "C" int pbgz_reader_read_bam(pbgz_session *s, void **record, size_t *len)
@@ -988,6 +1092,24 @@ extern "C" int pbgz_session_set_reference(pbgz_session *s, const char *fasta,
     if (s->decompressor) {
         s->decompressor->parameter.referenceGenic = ref;
         s->decompressor->parameter.niIndexFile = niPath;
+    }
+    return PBGZ_OK;
+}
+
+extern "C" int pbgz_session_set_required_fields(pbgz_session *s, uint32_t fields)
+{
+    if (s == nullptr || s->writer) {
+        return PBGZ_ERR_ARG;
+    }
+    if (fields == 0 || (fields & ~PBGZ_FIELD_ALL) != 0) {
+        return PBGZ_ERR_ARG;
+    }
+    if (s->started) {
+        return PBGZ_ERR_STATE;
+    }
+    s->para.requiredFields = fields;
+    if (s->decompressor) {
+        s->decompressor->parameter.requiredFields = fields;
     }
     return PBGZ_OK;
 }

@@ -22,6 +22,25 @@ enum {
     PBGZ_MODE_FAST    = 1
 };
 
+/* Required record fields bitmask (same bit values as htslib's enum sam_fields).
+   Used by library readers to skip reference-dependent columns for commands that
+   only need flags/coordinates (quickcheck/idxstats/flagstat). */
+#ifndef PBGZ_FIELD_QNAME
+#define PBGZ_FIELD_QNAME 0x00000001u
+#define PBGZ_FIELD_FLAG  0x00000002u
+#define PBGZ_FIELD_RNAME 0x00000004u
+#define PBGZ_FIELD_POS   0x00000008u
+#define PBGZ_FIELD_MAPQ  0x00000010u
+#define PBGZ_FIELD_CIGAR 0x00000020u
+#define PBGZ_FIELD_RNEXT 0x00000040u
+#define PBGZ_FIELD_PNEXT 0x00000080u
+#define PBGZ_FIELD_TLEN  0x00000100u
+#define PBGZ_FIELD_SEQ   0x00000200u
+#define PBGZ_FIELD_QUAL  0x00000400u
+#define PBGZ_FIELD_AUX   0x00000800u
+#define PBGZ_FIELD_ALL   0x00000fffu
+#endif
+
 typedef struct PbgzParameter{
     std::string inputFile;
     bool isDecToGZ;   // Whether to decompress to GZ format
@@ -58,6 +77,10 @@ typedef struct PbgzParameter{
        htslib/pipe callers have no file name to probe, so they set this. */
     uint32_t srcFileType;
 
+    /* Fields needed by a library reader; default all. Partial masks allow
+       header/flags-only commands to decode without an external reference. */
+    uint32_t requiredFields;
+
     PbgzParameter() {
         isDecToGZ = false;
         isDecToBam = false;
@@ -77,6 +100,7 @@ typedef struct PbgzParameter{
         quiet = false;
         rawBamOutput = false;
         srcFileType = 0;
+        requiredFields = PBGZ_FIELD_ALL;
     }
 } PbgzParameter;
 

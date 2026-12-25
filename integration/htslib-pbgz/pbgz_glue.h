@@ -26,6 +26,7 @@ int pbgz_glue_writer_flush(void *handle);
 int pbgz_glue_writer_close(void *handle);
 int pbgz_glue_reader_set_threads(void *handle, int n);
 int pbgz_glue_reader_set_reference(void *handle, const char *fn);
+int pbgz_glue_reader_set_required_fields(void *handle, int fields);
 int pbgz_glue_writer_set_threads(void *handle, int n);
 int pbgz_glue_writer_set_level(void *handle, int level);
 int pbgz_glue_writer_set_reference(void *handle, const char *fn);
