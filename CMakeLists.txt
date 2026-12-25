@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(pbgz_main VERSION 2.2.0 LANGUAGES C CXX)
+project(pbgz_main VERSION 2.3.0 LANGUAGES C CXX)
 
 # Set C++ standard (add these lines right after project declaration)
 set(CMAKE_CXX_STANDARD 17)

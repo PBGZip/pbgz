@@ -12,11 +12,11 @@
 TEST(PbgzManagerTest, VersionAndProgressState)
 {
     PbgzManager &m = PbgzManager::getInstance();
-    EXPECT_EQ("2.2.0", m.getVersion());
+    EXPECT_EQ("2.3.0", m.getVersion());
     const std::vector<char> ver = m.getVersionAsArray();
     ASSERT_EQ(3u, ver.size());
     EXPECT_EQ(2, ver[0]);
-    EXPECT_EQ(2, ver[1]);
+    EXPECT_EQ(3, ver[1]);
     EXPECT_EQ(0, ver[2]);
 
     m.setCurrentInputFile("input.pbgz");

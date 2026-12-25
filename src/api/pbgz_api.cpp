@@ -11,7 +11,7 @@
 
 namespace {
 
-const char *kFormatVersion = "2.2.0";
+const char *kFormatVersion = "2.3.0";
 const char *kApiVersion = "0.1.0";
 
 }  // namespace
