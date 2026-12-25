@@ -230,7 +230,7 @@ $SAMTOOLS view -T ref.fa out.pbgz
 $SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
 ```
 
-当 pbgz 归档使用了参考编码且未打包参考序列时，读取必须提供 `-T ref.fa`。`-@ N` 对读写都生效；对可 seek 输入，pbgz reader 会在读完 header 后以 N 个 worker 重启。开始消费记录后再修改线程数会返回 `PBGZ_ERR_STATE`；不可 seek 的 stdin 保持单线程。
+当 pbgz 归档使用了参考编码且未打包参考序列时，读取必须提供 `-T ref.fa`；若参考同目录存在可读的 `<ref>.ni` 会自动复用。`-@ N` 对读写都生效；对可 seek 输入，pbgz reader 会在读完 header 后以 N 个 worker 重启。开始消费记录后再修改线程数会返回 `PBGZ_ERR_STATE`；不可 seek 的 stdin 保持单线程。
 
 #### 读 pbgz、索引与区域查询
 

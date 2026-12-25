@@ -177,5 +177,5 @@ samtools view $(pbgz compress x.bam -o cli.pbgz -r ref.fa)
 - Single-region queries use **block-level seek** through `.pbgzi`; records are still filtered inside the block.
 - `sam_itr_regions()` / `-M` multi-region iterators are supported: seek to the lowest `(tid,beg)` region, then filter/deduplicate subsequent regions.
 - `samtools index` / `--write-index` write a `.pbgzi.stats` sidecar next to `.pbgzi` (mapped/unmapped counts per reference plus `*`), which `samtools idxstats` reads directly instead of scanning records. Older indexes without the sidecar fall back to scanning.
-- `-T` is forwarded to pbgz reference loading (external reference, not embedded); embedding/checksum behavior remains in the pbgz core.
+- `-T` is forwarded to pbgz reference loading (external reference, not embedded); a readable sibling `<reference>.ni` is reused automatically when present, and embedding/checksum behavior remains in the pbgz core.
 - pbgz input from stdin and output to stdout/pipes are streamed directly. Only file-output archives with an embedded tail reference require seekable file input; reading those from a pipe returns an error.
