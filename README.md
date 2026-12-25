@@ -146,15 +146,168 @@ export PATH=$PWD/pbgz/bin:$PATH
 
 ## Usage Guide
 
-### samtools Support
+### samtools Support and Usage
 
-A patched samtools/htslib (1.23.1, 1.24.1, or 1.25) can read and write `.pbgz` directly. The build script selects the matching patch by version. Build it with
-`integration/htslib-pbgz/build-samtools-pbgz.sh` and see
-[`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md) for the full command guide.
+A patched samtools/htslib (1.23.1, 1.24.1, or 1.25) can read and write `.pbgz` directly. BAM input/output uses native BAM records and structured BAM columns on both sides; samtools does not convert BAM through SAM text.
 
-For compression statistics use `pbgz stats file.pbgz` or the patched
-`samtools pbgz-size file.pbgz`; see section 6 of
-[`docs/samtools_pbgz_usage.md`](docs/samtools_pbgz_usage.md).
+#### Build patched samtools
+
+Prepare the matching samtools source tree (with `htslib/`; if htslib is distributed separately, set `HTSLIB_SRC`):
+
+```bash
+cd /path/to/samtools-adapter
+./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.24.1
+```
+
+The script reads the version from `version.sh`, selects `integration/htslib-pbgz/patches/<version>/`, copies the source to `build-samtools-pbgz/`, applies the htslib/samtools patches, and builds pbgz `pbgz_core`/`pbgz_api`/`pbgz_hts` plus the patched binary:
+
+```text
+build-samtools-pbgz/samtools
+```
+
+Useful environment variables:
+
+```bash
+WORK=/tmp/samtools-pbgz JOBS=16 \
+  ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.24.1
+
+# If ncurses is unavailable
+CONFIGURE_ARGS="--without-curses" \
+  ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.25
+```
+
+Bundled libdeflate is used for BGZF output in both `pbgz decompress -b` and the built htslib (`--with-libdeflate`). BGZF contents are unchanged; output size may differ slightly from zlib.
+
+The examples below assume:
+
+```bash
+SAMTOOLS=/path/to/samtools-adapter/build-samtools-pbgz/samtools
+```
+
+#### Quick start
+
+```bash
+# BAM -> pbgz
+$SAMTOOLS view -O pbgz -o out.pbgz in.bam
+
+# Read pbgz
+$SAMTOOLS view out.pbgz
+
+# Check integrity
+$SAMTOOLS quickcheck out.pbgz
+
+# Build index and query regions
+$SAMTOOLS index out.pbgz
+$SAMTOOLS view out.pbgz chr1:1000-2000
+
+# Statistics
+$SAMTOOLS flagstat out.pbgz
+$SAMTOOLS idxstats out.pbgz
+```
+
+#### Writing pbgz
+
+```bash
+# Default archive mode: highest ratio; BAM uses structured BAM columns
+$SAMTOOLS view -O pbgz -o out.pbgz in.bam
+
+# Fast mode: faster profile; BAM still uses structured BAM columns
+$SAMTOOLS view -O pbgz,mode=fast -o fast.pbgz in.bam
+
+# Compression level (1-9); note that samtools view -l is library filtering
+$SAMTOOLS view -O pbgz,level=9 -o best.pbgz in.bam
+
+# Sort / merge
+$SAMTOOLS sort -O pbgz -o sorted.pbgz in.bam
+$SAMTOOLS index sorted.pbgz
+$SAMTOOLS merge -O pbgz -o merged.pbgz a.bam b.bam
+$SAMTOOLS merge -O pbgz -o merged.pbgz a.pbgz b.pbgz
+
+# Threads, reference, and index during compression
+$SAMTOOLS view -@ 8 -O pbgz -o out.pbgz in.bam
+$SAMTOOLS view -@ 8 -T ref.fa -O pbgz -o out.pbgz in.bam
+$SAMTOOLS view -T ref.fa out.pbgz
+$SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
+```
+
+`-T ref.fa` is required when the pbgz archive uses reference-coded data and does not embed the reference. `-@ N` works for both reading and writing; for seekable inputs the pbgz reader restarts with N workers after the header is read. Thread changes after records have been consumed return `PBGZ_ERR_STATE`; non-seekable stdin stays single-threaded.
+
+#### Reading, indexing, and regions
+
+```bash
+$SAMTOOLS view out.pbgz                  # SAM text
+$SAMTOOLS view -b -o out.bam out.pbgz    # BAM
+$SAMTOOLS view -H out.pbgz               # header only
+$SAMTOOLS view -c out.pbgz               # count
+$SAMTOOLS view -q 30 -f 2 out.pbgz       # filters
+$SAMTOOLS view -L regions.bed out.pbgz   # BED filter
+$SAMTOOLS view -M out.pbgz chr1:1-1000 chr1:5000-6000
+$SAMTOOLS view --region-file regions.txt out.pbgz
+
+$SAMTOOLS index out.pbgz
+# Creates out.pbgz.pbgzi and out.pbgz.pbgzi.stats
+$SAMTOOLS idxstats out.pbgz
+```
+
+Region queries locate candidate blocks through `.pbgzi`, decode those blocks, and filter records inside them. Multi-region `-M` seeks to the lowest region and filters/deduplicates the rest. `idxstats` reads the `.pbgzi.stats` sidecar; older indexes without it fall back to scanning.
+
+#### Compression statistics
+
+`pbgz stats` reads container metadata (no record decoding) and reports sizes, ratios, and coders by data series/field; the patched samtools exposes the same view as `pbgz-size`:
+
+```bash
+pbgz stats file.pbgz
+pbgz stats file.pbgz -v          # expand by coder
+pbgz stats file.pbgz -B          # per-block view
+pbgz stats file.pbgz -o stats.txt
+
+$SAMTOOLS pbgz-size out.pbgz
+$SAMTOOLS pbgz-size -v out.pbgz
+$SAMTOOLS pbgz-size -B out.pbgz
+$SAMTOOLS pbgz-size -o stats.txt out.pbgz
+```
+
+Default output columns are `Content_ID`, `Uncomp.size`, `Comp.size`, `Ratio`, `Method`, `Data_series`, and `SAM_FIELD`, followed by package/block/record/file-size totals. Statistics require a seekable pbgz file (stdin is not supported). `samtools cram-size` remains CRAM-only and tells pbgz users to use `samtools pbgz-size`.
+
+#### Other commands, pipes, and interoperability
+
+```bash
+$SAMTOOLS flagstat out.pbgz
+$SAMTOOLS stats out.pbgz
+$SAMTOOLS depth out.pbgz
+$SAMTOOLS coverage out.pbgz
+$SAMTOOLS mpileup out.pbgz
+$SAMTOOLS fastq -0 reads.fq out.pbgz
+$SAMTOOLS fasta -0 reads.fa out.pbgz
+$SAMTOOLS bedcov regions.bed out.pbgz
+
+# reheader: record-level rewrite; new header must keep all old reference names
+$SAMTOOLS reheader new.header.sam in.pbgz > out.pbgz
+$SAMTOOLS reheader -T ref.fa new.header.sam in.pbgz > out.pbgz
+
+# cat: native byte-level concatenation; input headers must match (ignoring @PG/@CO)
+$SAMTOOLS cat -o combined.pbgz a.pbgz b.pbgz
+
+# stdin as a regular seekable file; stdout/pipe output stages through TMPDIR
+$SAMTOOLS view -c - < in.pbgz
+$SAMTOOLS view -O pbgz -o - in.bam > out.pbgz
+
+# pbgz CLI interoperability
+pbgz decompress out.pbgz -o roundtrip.sam
+pbgz decompress out.pbgz -b -o roundtrip.bam
+pbgz compress in.bam -o cli.pbgz
+$SAMTOOLS view cli.pbgz
+```
+
+Important limits:
+
+- pbgz input must be seekable; `cat in.pbgz | samtools view -` is not supported. Use a file or `samtools view - < in.pbgz`.
+- Output to stdout/pipes stages in a temporary file under `TMPDIR` (default `/tmp`) and copies it on close; reserve temporary space equal to the output size.
+- `samtools reheader -i` is not supported for pbgz. `samtools cat` requires matching headers; use `samtools merge` otherwise.
+- `samtools index` requires coordinate-sorted input. New files write the `pbgz_end` dynamic-meta anchor so `samtools quickcheck` can detect truncation; old archives may report that EOF cannot be checked.
+- Region queries seek at block granularity and still decode/filter inside the selected block(s).
+- The patched samtools build hard-depends on libpbgz (no `--disable-pbgz` option).
+- External-reference archives no longer require `-T` for header/metadata or flag-only commands: `quickcheck`, `view -H`, `idxstats` (including its index sidecar), and `flagstat` work without the FASTA; full record output (`view`, `mpileup`, `fastq`, etc.) still requires `-T ref.fa` because SEQ must be decoded.
 
 ### Basic Usage
 

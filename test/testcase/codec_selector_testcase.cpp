@@ -522,6 +522,39 @@ TEST_F(CodecSelectorTest, QualPriorKeptWhenInputSizeUnknown)
     }
 }
 
+/* With no total input size the prior decision is deferred: the engine starts coding
+   right away and publishes the prior only once the observed volume covers its cost. */
+TEST_F(CodecSelectorTest, QualPriorDeferredWhenInputSizeUnknown)
+{
+    RoughIOBlock block(1 << 20);
+    buildSamBlock(&block, 1000, 90);
+
+    PreprocessInfo info;
+    ASSERT_EQ(CodecSelector::analyze(&block, 0, info), 0);
+    EXPECT_GT(info.qualSampleShare(), 0.0);
+    if (info.wantQualPrior()) {
+        EXPECT_TRUE(info.isQualPriorDeferred());
+    }
+}
+
+/* qualPriorPaysOffAt is the deferred trigger; the threshold is overridable for tests. */
+TEST_F(CodecSelectorTest, QualPriorBreakEvenThresholdAndOverride)
+{
+    unsetenv("PBGZ_QUAL_PRIOR_MIN_BYTES");
+    const uint64_t def = CodecSelector::qualPriorMinTotalBytes();
+    EXPECT_EQ(150ull * 1024ull * 1024ull, def);
+    EXPECT_FALSE(CodecSelector::qualPriorPaysOffAt(0.0, 1ull << 30));
+    EXPECT_FALSE(CodecSelector::qualPriorPaysOffAt(0.3, 0));
+    EXPECT_FALSE(CodecSelector::qualPriorPaysOffAt(0.3, (uint64_t)(def / 0.3) - (1ull << 20)));
+    EXPECT_TRUE(CodecSelector::qualPriorPaysOffAt(0.3, (uint64_t)(def / 0.3) + (1ull << 20)));
+
+    ASSERT_EQ(0, setenv("PBGZ_QUAL_PRIOR_MIN_BYTES", "1024", 1));
+    EXPECT_EQ(1024u, CodecSelector::qualPriorMinTotalBytes());
+    EXPECT_TRUE(CodecSelector::qualPriorPaysOffAt(0.5, 2048));
+    EXPECT_FALSE(CodecSelector::qualPriorPaysOffAt(0.5, 1024));
+    unsetenv("PBGZ_QUAL_PRIOR_MIN_BYTES");
+}
+
 TEST_F(CodecSelectorTest, CoderForFallsBackWhenNotSelected)
 {
     PreprocessInfo info;

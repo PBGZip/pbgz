@@ -366,6 +366,81 @@ TEST(PbgzHtsBridgeTest, AmbiguousPhredNineQualityRoundTrip)
     fclose(fp);
 }
 
+TEST(PbgzHtsBridgeTest, RequiredFieldsPartialDecode)
+{
+    const char *headerText =
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:1000\n";
+    sam_hdr_t *hdr = sam_hdr_parse(std::strlen(headerText), headerText);
+    ASSERT_NE(nullptr, hdr);
+
+    const char *samLines[] = {
+        "p1\t99\tchr1\t50\t20\t5M5S\t=\t80\t40\tACGTACGTAC\tIIIIIIIIII\tNM:i:0",
+        "p2\t4\t*\t0\t0\t*\t*\t0\t0\tNNNN\t####",
+    };
+
+    FILE *fp = tmpfile();
+    ASSERT_NE(nullptr, fp);
+    FileCtx ctx{fp};
+    pbgz_io io;
+    std::memset(&io, 0, sizeof(io));
+    io.ctx = &ctx;
+    io.write = fileWrite;
+    io.read = fileRead;
+    io.seek = fileSeek;
+    io.tell = fileTell;
+    io.flush = fileFlush;
+
+    pbgz_options opt;
+    ASSERT_EQ(PBGZ_OK, pbgz_options_init(&opt));
+    opt.level = 1;
+    opt.threads = 2;
+
+    pbgz_hts_writer *writer = pbgz_hts_writer_open(&io, &opt);
+    ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(PBGZ_OK, pbgz_hts_writer_header(writer, hdr));
+    for (const char *line : samLines) {
+        bam1_t *b = bam_init1();
+        ASSERT_NE(nullptr, b);
+        kstring_t ks{0, 0, nullptr};
+        ASSERT_GE(kputsn(line, std::strlen(line), &ks), 0);
+        ASSERT_GE(sam_parse1(&ks, hdr, b), 0);
+        ASSERT_EQ(PBGZ_OK, pbgz_hts_writer_write(writer, hdr, b));
+        free(ks.s);
+        bam_destroy1(b);
+    }
+    ASSERT_EQ(PBGZ_OK, pbgz_hts_writer_close(writer));
+
+    ASSERT_EQ(0, fseeko(fp, 0, SEEK_SET));
+    pbgz_hts_reader *reader = pbgz_hts_reader_open(&io, &opt);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(PBGZ_OK, pbgz_hts_reader_set_required_fields(
+                           reader, PBGZ_FIELD_FLAG | PBGZ_FIELD_MAPQ | PBGZ_FIELD_RNEXT));
+    sam_hdr_t *readHdr = pbgz_hts_reader_header(reader);
+    ASSERT_NE(nullptr, readHdr);
+
+    bam1_t *out = bam_init1();
+    ASSERT_NE(nullptr, out);
+    ASSERT_EQ(1, pbgz_hts_reader_read(reader, readHdr, out));
+    EXPECT_EQ(99, out->core.flag);
+    EXPECT_EQ(20, out->core.qual);
+    EXPECT_EQ(0, out->core.tid);
+    EXPECT_EQ(0, out->core.mtid);
+    EXPECT_EQ(0, out->core.l_qseq);
+    ASSERT_EQ(1, pbgz_hts_reader_read(reader, readHdr, out));
+    EXPECT_EQ(4, out->core.flag);
+    EXPECT_EQ(-1, out->core.tid);
+    EXPECT_EQ(-1, out->core.mtid);
+    EXPECT_EQ(0, out->core.l_qseq);
+    EXPECT_EQ(0, pbgz_hts_reader_read(reader, readHdr, out));
+    bam_destroy1(out);
+    sam_hdr_destroy(readHdr);
+    EXPECT_EQ(PBGZ_OK, pbgz_hts_reader_close(reader));
+
+    sam_hdr_destroy(hdr);
+    fclose(fp);
+}
+
 TEST(PbgzHtsBridgeTest, ArgumentValidation)
 {
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_writer_header(nullptr, nullptr));
@@ -384,6 +459,7 @@ TEST(PbgzHtsBridgeTest, ArgumentValidation)
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_reader_seek(nullptr, 0, 0, 0));
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_reader_set_threads(nullptr, 1));
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_reader_set_reference(nullptr, nullptr, nullptr));
+    EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_reader_set_required_fields(nullptr, PBGZ_FIELD_FLAG));
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_hts_reader_close(nullptr));
     EXPECT_EQ(nullptr, pbgz_hts_reader_open(nullptr, nullptr));
     EXPECT_STREQ("", pbgz_hts_reader_last_error(nullptr));

@@ -146,3 +146,56 @@ TEST(PortableFileIoTest, LargeSequentialIo) {
 
     std::remove(kPortableIoFile);
 }
+
+TEST(PortableFileIoTest, OpenAndClosedErrors) {
+    BufferedFileReader emptyReader("");
+    EXPECT_NE(emptyReader.openIO(), 0);
+    EXPECT_EQ(emptyReader.readIO(nullptr, 0), 0u);
+    std::string line;
+    EXPECT_EQ(emptyReader.readLine(line), 0u);
+    EXPECT_EQ(emptyReader.seekIO(0), -1);
+    EXPECT_EQ(emptyReader.getCurrentPos(), 0u);
+    EXPECT_EQ(emptyReader.getFileSize(), 0u);
+    emptyReader.closeIO();
+
+    BufferedFileWriter emptyWriter("");
+    EXPECT_NE(emptyWriter.openIO(), 0);
+    EXPECT_NE(emptyWriter.getWriteError(), 0);
+    EXPECT_EQ(emptyWriter.writeIO("x", 1), 0u);
+    EXPECT_EQ(emptyWriter.seekIO(0), -1);
+    EXPECT_EQ(emptyWriter.seekToEnd(), -1);
+    EXPECT_EQ(emptyWriter.writeIOAt(0, "x", 1), 0);
+    emptyWriter.flushIO();
+    emptyWriter.closeIO();
+    emptyWriter.closeIO();
+}
+
+TEST(PortableFileIoTest, SeekBoundsAndInvalidArguments) {
+    std::remove(kPortableIoFile);
+    BufferedFileWriter writer(kPortableIoFile);
+    ASSERT_EQ(writer.openIO(), 0);
+    ASSERT_EQ(writer.writeIO("0123456789", 10), 10u);
+
+    EXPECT_EQ(writer.writeIO(nullptr, 1), 0u);
+    EXPECT_EQ(writer.writeIO("x", 0), 0u);
+    EXPECT_EQ(writer.writeIOAt(0, nullptr, 1), 0);
+    EXPECT_EQ(writer.writeIOAt(0, "x", 0), 0);
+    EXPECT_EQ(writer.seekIO(11), -1);
+    EXPECT_EQ(writer.seekIO(0, IOWhence::IO_WHENCE_CUR), 0);
+    EXPECT_EQ(writer.seekIO(100, IOWhence::IO_WHENCE_CUR), -1);
+    EXPECT_EQ(writer.seekIO(100, IOWhence::IO_WHENCE_END), -1);
+    ASSERT_EQ(writer.seekToEnd(), 0);
+    writer.closeIO();
+
+    BufferedFileReader reader(kPortableIoFile);
+    ASSERT_EQ(reader.openIO(), 0);
+    EXPECT_EQ(reader.seekIO(11), -1);
+    EXPECT_EQ(reader.seekIO(0, IOWhence::IO_WHENCE_CUR), 0);
+    EXPECT_EQ(reader.seekIO(100, IOWhence::IO_WHENCE_CUR), -1);
+    EXPECT_EQ(reader.seekIO(100, IOWhence::IO_WHENCE_END), -1);
+    EXPECT_EQ(reader.seekIO(5, IOWhence::IO_WHENCE_SET), 0);
+    EXPECT_EQ(reader.getCurrentPos(), 5u);
+    reader.closeIO();
+
+    std::remove(kPortableIoFile);
+}

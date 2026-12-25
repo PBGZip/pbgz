@@ -292,6 +292,7 @@ TEST(PbgzApiTest, ArgumentValidation)
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_session_set_threads(nullptr, 1));
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_session_set_level(nullptr, 1));
     EXPECT_EQ(PBGZ_ERR_ARG, pbgz_session_set_reference(nullptr, nullptr, nullptr));
+    EXPECT_EQ(PBGZ_ERR_ARG, pbgz_session_set_required_fields(nullptr, PBGZ_FIELD_FLAG));
     EXPECT_STREQ("", pbgz_last_error(nullptr));
     EXPECT_STREQ("", pbgz_hts_reader_last_error(nullptr));
     pbgz_free(nullptr);

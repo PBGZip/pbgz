@@ -206,7 +206,7 @@ diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/hts.c b/htslib/hts.c
      case text_format:  // fall through
      case vcf:          // fall through
      case fastq_format: // fall through
-@@ -1872,9 +1945,15 @@
+@@ -1872,9 +1945,25 @@
              fp->fp.bgzf->compress_level = level;
          else if (fp->format.format == cram)
              return cram_set_option(fp->fp.cram, opt, level);
@@ -218,6 +218,16 @@ diff -Nur -x pbgz_glue.c -x pbgz_glue.h a/htslib/hts.c b/htslib/hts.c
 +    case HTS_OPT_PBGZ_FAST:
 +        /* Consumed before open; the mode char has already selected the writer. */
 +        return 0;
++
++    case CRAM_OPT_REQUIRED_FIELDS: {
++        if (fp->format.format == pbgz) {
++            va_start(args, opt);
++            int fields = va_arg(args, int);
++            va_end(args);
++            return pbgz_glue_reader_set_required_fields(fp->state, fields) == 0 ? 0 : -1;
++        }
++        break;
++    }
 +
      case HTS_OPT_FILTER: {
          va_start(args, opt);

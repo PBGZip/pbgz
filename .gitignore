@@ -166,6 +166,11 @@ test-data/
 # File
 pbgz
 
+# Public PBGZ headers directory
+!include/
+!include/pbgz/
+!include/pbgz/**
+
 #MCP config
 *mcprules*
 

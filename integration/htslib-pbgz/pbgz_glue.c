@@ -392,6 +392,13 @@ int pbgz_glue_reader_set_reference(void *handle, const char *fn)
     return rc;
 }
 
+int pbgz_glue_reader_set_required_fields(void *handle, int fields)
+{
+    pbgz_glue_reader *g = (pbgz_glue_reader *)handle;
+    return g != NULL ? pbgz_hts_reader_set_required_fields(g->reader, (uint32_t)fields)
+                     : PBGZ_ERR_ARG;
+}
+
 int pbgz_glue_writer_set_threads(void *handle, int n)
 {
     pbgz_glue_writer *g = (pbgz_glue_writer *)handle;

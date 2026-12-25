@@ -1,14 +1,12 @@
-# htslib / samtools 的 PBGZ 集成补丁（1.23.1 / 1.24.1 / 1.25）
+# PBGZ Integration Patches for htslib / samtools (1.23.1 / 1.24.1 / 1.25)
 
-该目录把 `samtools-adapter` 的 `pbgz_hts` 接到 htslib 的格式分发层，使
-`samtools view/sort/flagstat/quickcheck/index` 直接支持 `.pbgz`。
+This directory connects `samtools-adapter`'s `pbgz_hts` bridge to htslib's format dispatch layer, so `samtools view/sort/flagstat/quickcheck/index` can read and write `.pbgz` directly.
 
-完整使用说明见 [`docs/samtools_pbgz_usage.md`](../../docs/samtools_pbgz_usage.md)。
+See the main README for full usage instructions ([`README.md`](../../README.md); Chinese: [`README.zh-CN.md`](../../README.zh-CN.md)).
 
-## 支持版本与补丁布局
+## Supported Versions and Patch Layout
 
-`build-samtools-pbgz.sh` 会读取 samtools 源码里的 `version.sh`，自动选择
-`patches/<version>/`：
+`build-samtools-pbgz.sh` reads `version.sh` from the samtools source tree and selects the matching `patches/<version>/` directory:
 
 ```text
 patches/1.23.1/htslib-pbgz.patch
@@ -19,7 +17,7 @@ patches/1.25/htslib-pbgz.patch
 patches/1.25/samtools-pbgz.patch
 ```
 
-支持：
+Supported versions:
 
 ```text
 samtools 1.23.1
@@ -27,19 +25,18 @@ samtools 1.24.1
 samtools 1.25
 ```
 
-| 文件 | 说明 |
+| File | Description |
 |---|---|
-| `patches/<version>/htslib-pbgz.patch` | htslib 补丁（hts.h/sam.h/hts.c/sam.c/Makefile/hts_internal.h） |
-| `patches/<version>/samtools-pbgz.patch` | `sam_utils.c` 后缀/索引名、`bam_cat.c` 原生拼接、`bam_reheader.c` 记录级重写、`bam_index.c` 索引 `idxstats`、`pbgz_size.c` 新增 `samtools pbgz-size`、`cram_size.c` 对 pbgz 给出跳转提示 |
-| `pbgz_glue.c` | htslib 内的 C 胶水层：`hFILE` callbacks + `sam_hdr_t/bam1_t` 转换（所有版本共用） |
-| `pbgz_glue.h` | 胶水层声明 |
+| `patches/<version>/htslib-pbgz.patch` | htslib patch (`hts.h`/`sam.h`/`hts.c`/`sam.c`/Makefile/`hts_internal.h`) |
+| `patches/<version>/samtools-pbgz.patch` | `sam_utils.c` suffix/index names, native concatenation in `bam_cat.c`, record-level rewrite in `bam_reheader.c`, index `idxstats` support in `bam_index.c`, new `samtools pbgz-size` in `pbgz_size.c`, and a pbgz redirect hint in `cram_size.c` |
+| `pbgz_glue.c` | C glue layer inside htslib: `hFILE` callbacks + `sam_hdr_t`/`bam1_t` conversions (shared by all versions) |
+| `pbgz_glue.h` | Glue layer declarations |
 
-补丁路径以 samtools 源码根目录为基准（`patch -p1`）。不同版本的补丁内容
-按对应源码重新生成，不要求跨版本通用。
+Patch paths are relative to the samtools source root (`patch -p1`). Patches for each version are generated against the corresponding source tree and are not intended to be portable across versions.
 
-## 应用
+## Applying Patches Manually
 
-假设：
+Assume:
 
 ```bash
 SAMTOOLS=/path/to/samtools-1.24.1
@@ -55,52 +52,49 @@ cp "$PBGZ/integration/htslib-pbgz/pbgz_glue.c" htslib/
 cp "$PBGZ/integration/htslib-pbgz/pbgz_glue.h" htslib/
 ```
 
-## 一键构建（推荐）
+## One-Command Build (Recommended)
 
-准备 samtools 源码，并确保其中有 `htslib/`（或提供匹配的 `HTSLIB_SRC`）。
-无需提前 `configure`，也不会修改原源码目录：
+Prepare the samtools source tree with its `htslib/` directory (or provide a matching `HTSLIB_SRC`). No prior `configure` is needed, and the original source tree is not modified:
 
 ```bash
 cd /path/to/samtools-adapter
 ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.24.1
 ```
 
-脚本会：
+The script will:
 
-1. 读取 `version.sh`，选择 `patches/<version>`；
-2. 用 CMake 构建 `pbgz` / `pbgz_api` / `pbgz_hts` 静态库；
-3. 把 samtools 源码复制到 `build-samtools-pbgz/`（可用 `WORK=...` 覆盖）；
-4. 在新副本里执行 `./configure --with-htslib=htslib`；
-5. 应用对应版本的两个补丁并复制 `pbgz_glue.c/h`；
-6. 用 `--with-libdeflate` 重新配置内置 htslib；
-7. 构建 htslib 和 samtools，并链接 pbgz 静态库。
+1. Read `version.sh` and select `patches/<version>`;
+2. Build the `pbgz` / `pbgz_api` / `pbgz_hts` static libraries with CMake;
+3. Copy the samtools source to `build-samtools-pbgz/` (override with `WORK=...`);
+4. Run `./configure --with-htslib=htslib` in the new copy;
+5. Apply the two patches for that version and copy `pbgz_glue.c/h`;
+6. Reconfigure the bundled htslib with `--with-libdeflate`;
+7. Build htslib and samtools, linking against the pbgz static libraries.
 
-输出：
+Output:
 
 ```text
 build-samtools-pbgz/samtools
 ```
 
-可用环境变量：
+Available environment variables:
 
 ```bash
 WORK=/tmp/samtools-pbgz JOBS=16 CONFIGURE_ARGS="--without-curses" \
   ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.25
 
-# samtools 与 htslib 分开发布时：
+# When samtools and htslib are distributed separately:
 HTSLIB_SRC=/path/to/htslib-1.25 \
   ./integration/htslib-pbgz/build-samtools-pbgz.sh /path/to/samtools-1.25
 ```
 
-如果源码树中没有 `htslib/`，脚本还会尝试使用 samtools 同级目录下的
-`htslib-<version>/`。
+If the source tree does not contain `htslib/`, the script also looks for `htslib-<version>/` next to the samtools directory.
 
-依赖：CMake、make、gcc/g++、patch；`rsync` 可选（缺失时自动用 `cp -a`
-回退）；zlib、bzip2、lzma、curl、OpenSSL 开发库；ncurses 可选。
+Dependencies: CMake, make, gcc/g++, patch; `rsync` is optional (falls back to `cp -a`); zlib, bzip2, lzma, curl, and OpenSSL development libraries; ncurses is optional.
 
-## 手动构建
+## Manual Build
 
-先构建 pbgz 的库：
+First build the pbgz libraries:
 
 ```bash
 cd "$PBGZ"
@@ -108,8 +102,7 @@ cmake -S . -B build-lib-check -DCMAKE_BUILD_TYPE=Release
 cmake --build build-lib-check --target pbgz pbgz_api pbgz_hts -j8
 ```
 
-再构建 htslib 和 samtools。pbgz 静态库是 C++，且 `pbgz_core` 与 htslib
-互相引用 BGZF 符号，因此链接时需要 `--start-group`：
+Then build htslib and samtools. The pbgz static libraries are C++, and `pbgz_core` and htslib reference each other's BGZF symbols, so linking requires `--start-group`:
 
 ```bash
 cd "$SAMTOOLS"
@@ -139,51 +132,50 @@ make samtools -j8 \
     -lcurl -lcrypto -llzma -ldeflate -lstdc++"
 ```
 
-## 已验证
+## Verified Commands
 
 ```bash
-# 读 pbgz
+# Read pbgz
 samtools view out.pbgz
 samtools flagstat out.pbgz
 samtools quickcheck out.pbgz
 samtools view -b out.pbgz -o out.bam
 
-# 写 pbgz
+# Write pbgz
 samtools view -O pbgz -o out.pbgz in.bam
 samtools view -O pbgz,mode=fast -o fast.pbgz in.bam       # structured BAM columns
 samtools sort -O pbgz -o sorted.pbgz in.bam
 samtools view -@ 8 -1 -O pbgz -T ref.fa -o out.pbgz in.bam  # threads/level/reference
 
-# 索引 + 区域
-samtools index out.pbgz            # 生成 out.pbgz.pbgzi + .pbgzi.stats
-samtools idxstats out.pbgz         # 直接读 .pbgzi.stats
-samtools pbgz-size out.pbgz       # 数据系列压缩统计（pbgz stats 等价）
-samtools pbgz-size -B out.pbgz    # 逐块视图
-samtools cat -o cat.pbgz a.pbgz b.pbgz  # 要求 header 一致
-samtools reheader new.hdr.sam in.pbgz > out.pbgz  # 记录级重编码
+# Index + regions
+samtools index out.pbgz            # creates out.pbgz.pbgzi + .pbgzi.stats
+samtools idxstats out.pbgz         # reads .pbgzi.stats directly
+samtools pbgz-size out.pbgz        # data-series compression stats (same as pbgz stats)
+samtools pbgz-size -B out.pbgz     # per-block view
+samtools cat -o cat.pbgz a.pbgz b.pbgz  # requires matching headers
+samtools reheader new.hdr.sam in.pbgz > out.pbgz  # record-level rewrite
 samtools reheader -T ref.fa new.hdr.sam in.pbgz > out.pbgz
-samtools view -O pbgz -o - in.bam > out.pbgz   # stdout/管道输出（先落临时文件）
-samtools view --write-index -O pbgz -o out.pbgz in.bam  # 压缩时直接生成索引
+samtools view -O pbgz -o - in.bam > out.pbgz   # stdout/pipe output (staged in a temp file)
+samtools view --write-index -O pbgz -o out.pbgz in.bam  # build index during compression
 samtools view out.pbgz chr1:1000-2000
 
-# 与 pbgz CLI 互通
+# pbgz CLI interoperability
 pbgz decompress out.pbgz -b -o roundtrip.bam
 samtools view $(pbgz compress x.bam -o cli.pbgz -r ref.fa)
 ```
 
-## 当前限制
+## Current Limitations
 
-- 读写同时支持 archive 和 `-O pbgz,mode=fast`；两种模式的 BAM 都使用结构化列，读写均不转换为 SAM 文本。
-- `samtools cat` 对多个 pbgz 输入做原生 byte 拼接；要求各输入 header 一致（忽略 `@PG`/`@CO`，`@SQ` 顺序也需一致），否则报错并建议用 `samtools merge`。输出 header 取第一个文件，且不会新增 `@PG` 行。
-- `samtools reheader` 对 pbgz 采用**记录级重编码**：输出 archive 模式，`-i` 不支持；新 header 必须包含旧 header 的所有参考名（允许新增参考），必要时用 `-T ref.fa` 提供外部参考。
-- 新写出的 pbgz 末尾总会有一个动态 meta 锚点（`pbgz_end`），`samtools quickcheck` 可据此检测截断；旧 pbgz 没有该锚点时返回“无法检查”，但读写不受影响。
-- 输出到 stdout/管道时，pbgz writer 会先在 `TMPDIR`（默认 `/tmp`）写临时文件，close 时再复制到目标流，因此动态 meta 偏移仍可回填，`quickcheck` 标记也保留；需要预留与输出等量的临时空间。
-- `-@` 线程数、`-T` 参考路径已通过延迟启动接到 pbgz options；压缩级别用
-  `-O pbgz,level=N`（`samtools view -l` 是 library 过滤，不是压缩级别）。
-- `hts_set_thread_pool()` 的共享 pool 会映射到 pbgz 内部线程数（在 writer/reader 还没启动时生效）。
-- `samtools view --write-index` 已支持，会在 close 时生成 `.pbgzi`。
-- 单区域查询通过 `.pbgzi` 做 **块级 seek**；记录仍在块内过滤。
-- `sam_itr_regions()` / `-M` 多区间 iterator 已支持：先 seek 到最小 `(tid,beg)` 区间，再对后续区间做过滤/去重。
-- `samtools index` / `--write-index` 会在 `.pbgzi` 旁写 `.pbgzi.stats`（每参考序列 mapped/unmapped 与 `*` 计数），`samtools idxstats` 直接读它，不再扫描记录。旧索引没有 sidecar 时会自动回退到扫描。
-- `-T` 已转发到 pbgz 参考加载（外部参考、不打包）；打包/校验仍沿用 pbgz 核心。
-- pbgz 输入需要可 seek；`samtools view - < file.pbgz` 可用，`cat file.pbgz | samtools view -` 这类非 seekable 管道目前不支持。
+- Both archive and `-O pbgz,mode=fast` are supported for reading and writing; BAM uses structured columns in both modes, and neither direction converts BAM to SAM text.
+- `samtools cat` performs native byte-level concatenation of multiple pbgz inputs; all input headers must match (ignoring `@PG`/`@CO`, and `@SQ` order must match too), otherwise it errors and suggests `samtools merge`. The output header comes from the first file and no `@PG` line is added.
+- `samtools reheader` uses **record-level re-encoding** for pbgz: output is archive mode, `-i` is unsupported, and the new header must contain all reference names from the old header (adding references is allowed). Use `-T ref.fa` when an external reference is required.
+- Newly written pbgz files always end with a dynamic-meta anchor (`pbgz_end`), allowing `samtools quickcheck` to detect truncation. Older pbgz files without the anchor report "cannot be checked" but remain readable/writable.
+- When writing to stdout/pipes, the pbgz writer first stages to a temporary file under `TMPDIR` (default `/tmp`) and copies it to the target stream on close, so the dynamic-meta offset can still be patched and the `quickcheck` marker preserved. Reserve temporary space equal to the output size.
+- `-@` thread counts and `-T` reference paths are forwarded to pbgz options via deferred startup. Compression level uses `-O pbgz,level=N` (`samtools view -l` is library filtering, not compression level).
+- `hts_set_thread_pool()` shared pools are mapped to pbgz internal thread counts (effective while the writer/reader has not started yet).
+- `samtools view --write-index` is supported and generates `.pbgzi` on close.
+- Single-region queries use **block-level seek** through `.pbgzi`; records are still filtered inside the block.
+- `sam_itr_regions()` / `-M` multi-region iterators are supported: seek to the lowest `(tid,beg)` region, then filter/deduplicate subsequent regions.
+- `samtools index` / `--write-index` write a `.pbgzi.stats` sidecar next to `.pbgzi` (mapped/unmapped counts per reference plus `*`), which `samtools idxstats` reads directly instead of scanning records. Older indexes without the sidecar fall back to scanning.
+- `-T` is forwarded to pbgz reference loading (external reference, not embedded); embedding/checksum behavior remains in the pbgz core.
+- pbgz input must be seekable; `samtools view - < file.pbgz` works, but non-seekable pipes such as `cat file.pbgz | samtools view -` are not currently supported.

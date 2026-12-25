@@ -457,6 +457,11 @@ extern "C" int pbgz_hts_reader_set_reference(pbgz_hts_reader *r, const char *fas
     return r != nullptr ? pbgz_session_set_reference(r->session, fasta, ni) : PBGZ_ERR_ARG;
 }
 
+extern "C" int pbgz_hts_reader_set_required_fields(pbgz_hts_reader *r, uint32_t fields)
+{
+    return r != nullptr ? pbgz_session_set_required_fields(r->session, fields) : PBGZ_ERR_ARG;
+}
+
 extern "C" int pbgz_hts_reader_seek(pbgz_hts_reader *r, int tid, int64_t beg, int64_t end)
 {
     return r != nullptr ? pbgz_reader_seek(r->session, tid, beg, end) : PBGZ_ERR_ARG;
