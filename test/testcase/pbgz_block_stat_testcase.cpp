@@ -174,7 +174,8 @@ void writeFast(const std::string &path)
 }  // namespace
 
 /* Archive-mode BAM written through the bridge, i.e. with an unknown input length. */
-void writeArchiveBam(const std::string &path, int numReads, bool variedQuality)
+void writeArchiveBam(const std::string &path, int numReads, bool variedQuality,
+                     bool eagerQualPrior = false)
 {
     FILE *fp = fopen(path.c_str(), "wb+");
     ASSERT_NE(nullptr, fp);
@@ -198,6 +199,7 @@ void writeArchiveBam(const std::string &path, int numReads, bool variedQuality)
     ASSERT_EQ(PBGZ_OK, pbgz_options_init(&opt));
     opt.level = 5;
     opt.src_file_type = PBGZ_SRC_BAM;
+    opt.eager_qual_prior = eagerQualPrior ? 1 : 0;
 
     pbgz_hts_writer *w = pbgz_hts_writer_open(&io, &opt);
     ASSERT_NE(nullptr, w);
@@ -309,6 +311,28 @@ TEST(PbgzBlockStatTest, DeferredQualPriorDroppedWhenInputEndsEarly)
     const std::string out = capture.stop();
 
     EXPECT_EQ(std::string::npos, out.find("qual_prior")) << out;
+
+    int records = 0;
+    uint64_t qualSum = 0;
+    readAllBam(path, records, qualSum);
+    EXPECT_EQ(30000, records);
+    EXPECT_EQ(84576000u, qualSum);
+    unlink(path.c_str());
+}
+
+TEST(PbgzBlockStatTest, EagerQualPriorPublishedBeforeCompression)
+{
+    /* The htslib adapter requests eager prior training: even a short input below the
+       deferred break-even threshold is pretrained and published before compression. */
+    unsetenv("PBGZ_QUAL_PRIOR_MIN_BYTES");
+    const std::string path = tempPath();
+    writeArchiveBam(path, 30000, true, true);
+
+    StdoutCapture capture;
+    EXPECT_EQ(0, pbgz_block_stat_file(path, true, true));
+    const std::string out = capture.stop();
+
+    EXPECT_NE(std::string::npos, out.find("qual_prior")) << out;
 
     int records = 0;
     uint64_t qualSum = 0;

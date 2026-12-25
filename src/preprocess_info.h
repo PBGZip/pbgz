@@ -619,6 +619,8 @@ struct PreprocessInfo {
 
     bool isQualPriorDeferred() const { return qualPriorDeferred; }
 
+    void setQualPriorDeferred(bool v) { qualPriorDeferred = v; }
+
     const std::vector<uint8_t>& qualPrior() const
     {
         return qualPriorSnapshot;

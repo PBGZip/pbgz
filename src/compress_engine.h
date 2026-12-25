@@ -45,6 +45,10 @@ public:
 
     void initStatsBasedOnFileType(BlockType fileType);
 
+    /* Embedded writers that supply already-parsed BAM columns (htslib bridge)
+       install their BlockReader here before start. Ownership transfers to the engine. */
+    void setExternalBlockReader(BlockReader* reader) { injectedBlockReader = reader; }
+
     virtual void fileDecisionProc(RoughIOBlock* firstBlock) override;
 
     /* Computes the block MD5 on the reader thread (see PbgzEngine::readOneBlock). */
@@ -219,6 +223,9 @@ private:
     std::mutex priorMutex;
     std::condition_variable priorCv;
     bool priorSettled = false;
+
+    /* External BlockReader injected by the structured BAM writer path. */
+    BlockReader* injectedBlockReader = nullptr;
 
     /* Prefetched input state used to finalize base meta before the writer starts. */
     BlockReader* prefetchedReader = nullptr;

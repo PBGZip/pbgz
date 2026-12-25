@@ -82,6 +82,7 @@ public:
         md5Hex.clear();
         md5Ready = false;
         bamCols.reset();
+        bamRawReady = false;
         bamPrebuilt = false;
         rawBam = false;
         bamRefs.reset();
@@ -234,6 +235,35 @@ public:
         bamCols = c;
     }
 
+    /* True when the block buffer holds the [u32 size][record] stream matching bamCols.
+       Direct htslib writers carry only columns, so rare raw-binary fallback/index paths
+       materialize the stream lazily from them. */
+    bool isBamRawReady() const {
+        return bamRawReady;
+    }
+
+    void setBamRawReady(bool value) {
+        bamRawReady = value;
+    }
+
+    bool ensureBamRawStream() {
+        if (bamCols != nullptr && bamCols->columnsBuilt && !bamRawReady) {
+            std::vector<uint8_t> raw;
+            if (!bamcol::serializeRecordStream(*bamCols, raw)) {
+                return false;
+            }
+            if (ensureCapacity(raw.size()) != 0) {
+                return false;
+            }
+            if (!raw.empty()) {
+                memcpy(buffer, raw.data(), raw.size());
+            }
+            dataLen = (int64_t)raw.size();
+            bamRawReady = true;
+        }
+        return true;
+    }
+
     /* True when the payload already is the BAM byte stream of its records. */
     bool isBamPrebuilt() const {
         return bamPrebuilt;
@@ -286,6 +316,7 @@ private:
     std::string md5Hex;            /* Cached MD5 of the raw block, filled on the read side */
     bool md5Ready = false;
     std::shared_ptr<BamColumns> bamCols;
+    bool bamRawReady = false;      /* block buffer holds the raw record stream for bamCols */
     bool bamPrebuilt = false;      /* payload already is a BAM byte stream (see setBamPrebuilt) */
     bool rawBam = false;           /* archive-mode block carries raw BAM records, worker renders to SAM text */
     std::shared_ptr<const std::vector<BamRef>> bamRefs; /* BAM ref table for worker-side rendering */

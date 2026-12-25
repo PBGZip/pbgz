@@ -39,6 +39,7 @@ struct BamColumns {
     std::vector<int32_t>  nextRefId;
     std::vector<int32_t>  nextPos;
     std::vector<int32_t>  tlen;
+    std::vector<uint16_t> bin;        /* on-disk bin field, kept for raw fallback serialization */
 
     /* Variable-length columns: payload + per-record length. */
     std::vector<uint8_t>  qname;      /* read names, no NUL terminator */
@@ -68,6 +69,7 @@ struct BamColumns {
         nextRefId.clear();
         nextPos.clear();
         tlen.clear();
+        bin.clear();
         qname.clear();
         qnameLen.clear();
         cigar.clear();
@@ -118,7 +120,7 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     const int32_t pos = rI32(p);
     const uint8_t lReadName = *p++;
     const uint8_t mapq = *p++;
-    (void)rU16(p);              /* bin */
+    const uint16_t bin = rU16(p);
     const uint16_t nCigarOp = rU16(p);
     const uint16_t flag = rU16(p);
     const int32_t lSeq = rI32(p);
@@ -253,6 +255,7 @@ inline int32_t parseRecord(const uint8_t* data, int32_t size, BamColumns& cols)
     cols.nextRefId.push_back(nextRefID);
     cols.nextPos.push_back(nextPos);
     cols.tlen.push_back(tlen);
+    cols.bin.push_back(bin);
 
     const uint32_t nameLen = (uint32_t)lReadName - 1u;
     cols.qname.insert(cols.qname.end(), qnameData, qnameData + nameLen);
@@ -324,6 +327,133 @@ inline int32_t parseRecordStream(const uint8_t* buf, size_t len, BamColumns& col
     cols.nRecords = (uint32_t)cols.lSeq.size();
     cols.columnsBuilt = true;
     return 0;
+}
+
+/* Inverse of kBaseMap, used when a pre-parsed column block has to be turned back
+   into a raw BAM record stream (raw-binary fallback, index build). */
+inline uint8_t baseNibbleOf(uint8_t ch)
+{
+    switch (ch) {
+    case '=': return 0;
+    case 'A': return 1;
+    case 'C': return 2;
+    case 'M': return 3;
+    case 'G': return 4;
+    case 'R': return 5;
+    case 'S': return 6;
+    case 'V': return 7;
+    case 'T': return 8;
+    case 'W': return 9;
+    case 'Y': return 10;
+    case 'H': return 11;
+    case 'K': return 12;
+    case 'D': return 13;
+    case 'B': return 14;
+    default:  return 15;
+    }
+}
+
+inline void putLE16At(uint8_t *&p, uint16_t v)
+{
+    *p++ = (uint8_t)(v & 0xff);
+    *p++ = (uint8_t)((v >> 8) & 0xff);
+}
+
+inline void putLE32At(uint8_t *&p, uint32_t v)
+{
+    *p++ = (uint8_t)(v & 0xff);
+    *p++ = (uint8_t)((v >> 8) & 0xff);
+    *p++ = (uint8_t)((v >> 16) & 0xff);
+    *p++ = (uint8_t)((v >> 24) & 0xff);
+}
+
+/* Serialize a populated BamColumns block back to the [u32 size][BAM record] stream.
+   Only the rare fallback/index paths use this; normal bridge compression keeps the
+   columns all the way to the worker. */
+inline bool serializeRecordStream(const BamColumns& cols, std::vector<uint8_t>& out)
+{
+    const uint32_t n = cols.nRecords ? cols.nRecords : (uint32_t)cols.lSeq.size();
+    if (cols.lSeq.size() < n || cols.flag.size() < n || cols.refId.size() < n ||
+        cols.pos.size() < n || cols.mapq.size() < n || cols.nextRefId.size() < n ||
+        cols.nextPos.size() < n || cols.tlen.size() < n || cols.qnameLen.size() < n ||
+        cols.cigarLen.size() < n || cols.qualMissing.size() < n || cols.tagsLen.size() < n) {
+        return false;
+    }
+    size_t qOff = 0, cOff = 0, baseOff = 0, tagOff = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+        const uint32_t nameLen = cols.qnameLen[r];
+        const uint32_t lReadName = nameLen + 1;
+        const int32_t lSeqI = cols.lSeq[r];
+        if (lReadName > 255u || lSeqI < 0) {
+            return false;
+        }
+        const uint32_t lSeq = (uint32_t)lSeqI;
+        const uint32_t nCigar = cols.cigarLen[r];
+        const size_t seqBytes = ((size_t)lSeq + 1) / 2;
+        const uint32_t tagsLen = cols.tagsLen[r];
+        const size_t recordLen = 32u + (size_t)lReadName + (size_t)nCigar * 4u +
+                                 seqBytes + (size_t)lSeq + (size_t)tagsLen;
+        if (recordLen > UINT32_MAX) {
+            return false;
+        }
+        if (qOff + nameLen > cols.qname.size() ||
+            cOff + nCigar > cols.cigar.size() ||
+            baseOff + (size_t)lSeq > cols.seq.size() ||
+            baseOff + (size_t)lSeq > cols.qual.size() ||
+            tagOff + tagsLen > cols.tags.size()) {
+            return false;
+        }
+        const size_t start = out.size();
+        out.resize(start + 4 + recordLen);
+        uint8_t *p = out.data() + start;
+        putLE32At(p, (uint32_t)recordLen);
+        putLE32At(p, (uint32_t)(int32_t)cols.refId[r]);
+        putLE32At(p, (uint32_t)(int32_t)cols.pos[r]);
+        *p++ = (uint8_t)lReadName;
+        *p++ = cols.mapq[r];
+        const uint16_t bin = (r < cols.bin.size()) ? cols.bin[r] : 0;
+        putLE16At(p, bin);
+        putLE16At(p, (uint16_t)nCigar);
+        putLE16At(p, cols.flag[r]);
+        putLE32At(p, lSeq);
+        putLE32At(p, (uint32_t)(int32_t)cols.nextRefId[r]);
+        putLE32At(p, (uint32_t)(int32_t)cols.nextPos[r]);
+        putLE32At(p, (uint32_t)cols.tlen[r]);
+        if (nameLen > 0) {
+            memcpy(p, cols.qname.data() + qOff, nameLen);
+            p += nameLen;
+        }
+        *p++ = 0;   /* QNAME terminator */
+        for (uint32_t i = 0; i < nCigar; ++i) {
+            putLE32At(p, cols.cigar[cOff + i]);
+        }
+        for (size_t i = 0; i < seqBytes; ++i) {
+            const uint8_t hi = baseNibbleOf(cols.seq[baseOff + i * 2]);
+            const uint8_t lo = (i * 2 + 1 < lSeq)
+                                   ? baseNibbleOf(cols.seq[baseOff + i * 2 + 1])
+                                   : 0;
+            *p++ = (uint8_t)((hi << 4) | (lo & 0x0f));
+        }
+        if (cols.qualMissing[r] != 0) {
+            if (lSeq > 0) {
+                memset(p, 0xFF, lSeq);
+                p += lSeq;
+            }
+        } else {
+            for (uint32_t i = 0; i < lSeq; ++i) {
+                *p++ = (uint8_t)(cols.qual[baseOff + i] - 33);
+            }
+        }
+        if (tagsLen > 0) {
+            memcpy(p, cols.tags.data() + tagOff, tagsLen);
+            p += tagsLen;
+        }
+        qOff += nameLen;
+        cOff += nCigar;
+        baseOff += lSeq;
+        tagOff += tagsLen;
+    }
+    return true;
 }
 
 }  /* namespace bamcol */

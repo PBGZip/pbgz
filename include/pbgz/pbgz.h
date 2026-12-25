@@ -89,6 +89,7 @@ typedef struct pbgz_options {
     int      level;         /* 1..9, also selects the I/O block size */
     int      threads;       /* >= 1; 0 means 1 in library mode */
     int      embed_ref;     /* 1: pack the reference into the archive */
+    int      eager_qual_prior; /* 1: train/publish QUAL prior before compression when input size is unknown */
     int      write_index;   /* 1: write <file>.pbgzi on close */
     int      src_file_type; /* PBGZ_SRC_*; 0 = auto */
     int      log_level;     /* 0..6, 6 = off */
