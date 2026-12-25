@@ -23,51 +23,15 @@ CodecEngine::~CodecEngine() {
 
 
 void CodecEngine::writeFilePostProc(BlockWriter* blockWriter) {
-    PbgzBlockWriter* pbgzWriter =  dynamic_cast<PbgzBlockWriter*>(blockWriter);
+    PbgzBlockWriter* pbgzWriter = dynamic_cast<PbgzBlockWriter*>(blockWriter);
     if (pbgzWriter != nullptr) {
-        {
-            std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-            if (dynamicFileMeta.getMetaData().empty()) {
-                return;
-            }
-            pbgzWriter->updateHeadExt();
-            pbgzWriter->setDynamicFileMeta(dynamicFileMeta);
-            pbgzWriter->writeDynamicFileMeta();
+        if (pbgzWriter->finish() != 0) {
+            LOG_ERROR("Failed to write pbgz stream end frame.");
         }
-        resetReferenceOffset();
     }
-    return;
 }
 
 void CodecEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outBlockPtr) {
     setDataBlockPosition(outBlockPtr->getBlockId());
     return PbgzEngine::writeOneBlock(blockWriter, outBlockPtr);
-}
-
-void CodecEngine::writeBlockPreProc(BlockWriter*, RoughIOBlock* outBlockPtr) {
-    if (outBlockPtr->getBlockType() == REFERENCE) {
-        /* Must run on the writer thread after blockId sorting and before writeBlock,
-           so refe.offset reflects blocks already on disk. */
-        SeekableWriter* fileWriter =  dynamic_cast<SeekableWriter*>(ioWriter);
-        if (fileWriter != nullptr) {
-            updateReferenceOffset(fileWriter->getCurrentPos());
-        }
-    }
-    return;
-}
-
-void CodecEngine::updateReferenceOffset(int64_t offset) {
-    std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-    if (refeOffsetFLag) {
-        return;
-    }
-    LOG_DEBUG("Reference offset is %ld", offset);
-    refeOffsetFLag = true;
-    dynamicFileMeta.getMetaData("refe")["offset"] = offset;
-    return;
-}
-
-void CodecEngine::resetReferenceOffset() {
-    std::lock_guard<std::mutex> lock(dynamicFileMetaMutex);
-    refeOffsetFLag = false;
 }

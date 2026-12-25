@@ -16,6 +16,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <vector>
+#include <deque>
 #include "pbgz_stat.h"
 #include "block_wrapper.h"
 #include "preprocess_info.h"
@@ -88,7 +89,11 @@ protected:
     virtual void abortWorkStart() override;
 
     /* Train on the accumulated QUAL, publish the prior, and notify waiting coder threads. */
-    void finalizePretrain();
+    void finalizePretrain(bool atEof = false);
+
+    /* Read through the first data block and run the file-level decision before the
+       writer emits base meta, so all file-global decoding metadata is upfront. */
+    int32_t prefetchFirstBlockForMeta();
     virtual BlockReader* createBlockReader() override;
 
     virtual BlockWriter* createBlockWriter() override;
@@ -100,6 +105,8 @@ protected:
     virtual int32_t startEnginePreProc() override;
 
     virtual int32_t startEnginePostProc() override;
+
+    virtual int32_t startReadTask() override;
 
     virtual void writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) override;
 
@@ -162,9 +169,14 @@ private:
 
     uint32_t calcPackRefeBlockSize();
 
-    /* Whether the reference genome is packed with the file header (stdout output, unpacked reference not requested). */
+    /* Header/prefix packing is the streaming (stdout) path; file output keeps the
+       historical tail packing, whose unmatched reference bases are zeroed after all
+       data has been encoded. */
     bool isPackRefeInHeader() const {
-        return !parameter.isUnpackRef && parameter.outputFile == STDOUT;
+        return pRefGene != nullptr && !parameter.isUnpackRef && parameter.outputFile == STDOUT;
+    }
+    bool isPackRefeInTail() const {
+        return pRefGene != nullptr && !parameter.isUnpackRef && parameter.outputFile != STDOUT;
     }
 
 private:
@@ -180,8 +192,13 @@ private:
        reader thread before the first block is dispatched, then read by all workers. */
     std::atomic<int64_t> qualPriorOffset{-1};
 
-    /* Trained prior snapshot, shared read-only by all worker threads. */
+    /* Package-relative offset of the first tail-packed reference block (writer thread). */
+    int64_t tailRefeOffset = -1;
+
+    /* Trained prior snapshot, shared with worker threads; protected because it may
+       be published mid-stream when the input size is unknown. */
     AuxPayloadPtr qualPriorBlob;
+    mutable std::mutex qualPriorBlobMutex;
 
     /* Cross-block pretraining state (reader thread only); the 45 MB cap lives in the
        accumulator. */
@@ -189,12 +206,23 @@ private:
     uint32_t pretrainBlockCount = 0;
     uint32_t pretrainTarget = 0;
     bool pretraining = false;
+    bool priorDeferred = false;
 
     /* Publication latch: signaled once the prior is published or decided absent; coder
        threads wait in workStartBarrier. */
     std::mutex priorMutex;
     std::condition_variable priorCv;
     bool priorSettled = false;
+
+    /* Prefetched input state used to finalize base meta before the writer starts. */
+    BlockReader* prefetchedReader = nullptr;
+    std::deque<RoughIOBlock*> prefetchedBlocks;
+    BlockType prefetchFileType = TYPE_UNKNOW;
+    bool prefetchedEof = false;
+    /* Index in prefetchedBlocks of the block that triggered fileDecisionProc.
+       Earlier leading blocks (e.g. SAM/BAM header) are processed before the
+       decision in the original read loop and must not contribute to pretraining. */
+    size_t prefetchedDecisionIndex = 0;
 
     void signalPriorSettled()
     {
@@ -209,7 +237,10 @@ public:
     }
 
     AuxPayloadPtr getQualPrior(int64_t /*packageIndex*/) override {
-        /* Written before the first block is dispatched, then read-only. */
-        return (getQualPriorAddress() < 0) ? AuxPayloadPtr() : qualPriorBlob;
+        if (getQualPriorAddress() < 0) {
+            return AuxPayloadPtr();
+        }
+        std::lock_guard<std::mutex> lock(qualPriorBlobMutex);
+        return qualPriorBlob;
     }
 };

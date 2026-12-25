@@ -118,8 +118,6 @@ private:
 
     bool unpackReference(PbgzBlockReader* blockReader, Json::Value& refeMeta);
 
-    bool unpackQualPrior(PbgzBlockReader* blockReader, Json::Value& priorMeta);
-
     void printFastqFileNotMatchInfo(const Json::Value& metaRefe); 
 
     virtual Reference* getReference() override { return pRefGene; }
@@ -136,7 +134,7 @@ private:
     std::mutex convertStageMutex;
     std::atomic<bool> bamToSamStageUp{false};
     std::atomic<bool> archiveIsBamFallback{false};
-    /* File-level POS delta prior, parsed once from the dynamic file meta (hex-encoded
+    /* File-level POS delta prior, parsed once from base file meta (hex-encoded
        512-byte weight table); read-only after engine init. */
     AuxPayloadPtr posPriorBlob;
     std::string refPosChrName;

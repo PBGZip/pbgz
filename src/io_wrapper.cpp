@@ -580,33 +580,31 @@ int32_t FileWriter::writeIOAt(size_t seekOffset, const void* pBuffer, size_t wri
 }
 
 size_t PipeReader::readIO(void* pBuffer, size_t readSize) {
-    if (!pBuffer) {
-        return -1;
+    if (!pBuffer || readSize == 0) {
+        return 0;
     }
-
-    size_t totalRead = 0;
     uint8_t* buffer = static_cast<uint8_t*>(pBuffer);
-
-    // Loop read until reaching requested size or no more data
-    while (totalRead < readSize) {
-        ssize_t bytesRead = read(STDIN_FILENO, buffer + totalRead, readSize - totalRead);
-        if (bytesRead < 0) {
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buffer, readSize);
+        if (n < 0) {
             if (errno == EINTR) {
-                continue; // Interrupted by signal, retry
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break; // No data available in non-blocking mode
-            } else {
-                return -1; // Other errors
+                continue;
             }
-        } else if (bytesRead == 0) {
-            eofFlag = true;
-            break; // EOF, write end closed
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            return (size_t)-1;
         }
-
-        totalRead += bytesRead;
+        if (n == 0) {
+            eofFlag = true;
+            return 0;
+        }
+        /* Return as soon as data is available. This is required for true streaming
+           input: waiting to fill the whole caller buffer would stall block readers
+           until the writer closes the pipe. Callers that need an exact frame size
+           (pbgz_file_wrapper) loop until they have all requested bytes. */
+        return (size_t)n;
     }
-
-    return totalRead;
 }
 
 size_t PipeReader::readLine(std::string& line) {
@@ -675,10 +673,26 @@ PipeReader::~PipeReader() {
 
 size_t PipeWriter::writeIO(const void* pBuffer, size_t writeLen) {
     if (!pBuffer) {
-        return -1;
+        return 0;
     }
-
-    return write(STDOUT_FILENO, pBuffer, writeLen);
+    const uint8_t* src = static_cast<const uint8_t*>(pBuffer);
+    size_t done = 0;
+    while (done < writeLen) {
+        ssize_t n = write(STDOUT_FILENO, src + done, writeLen - done);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            latchWriteError(errno);
+            return done;
+        }
+        if (n == 0) {
+            latchWriteError(EIO);
+            return done;
+        }
+        done += (size_t)n;
+    }
+    return done;
 }
 
 int GzFileReader::openIO() {

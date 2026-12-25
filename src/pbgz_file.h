@@ -27,6 +27,7 @@ typedef enum {
 const std::string PBGZ_FILE_MAGIC = "PBGZ"; // Magic value for PBGZ file format
 const uint32_t PBGZ_FILE_META_MAGIC = 0x000000EB; // Magic value for PBGZ file meta information
 const uint32_t PBGZ_DATA_BLOCK_MAGIC = 0x000000DB; // Magic value for PBGZ file meta information
+const uint32_t PBGZ_END_FRAME_MAGIC = 0x000000EE; // Magic value for the stream end frame
 
 
 /// @brief File type in PBGZ file format
@@ -81,6 +82,17 @@ public:
         return version;
     }
 
+    const uint8_t* getVersion() const {
+        return version;
+    }
+
+    uint8_t getMajorVersion() const { return version[0]; }
+    uint8_t getMinorVersion() const { return version[1]; }
+    uint8_t getPatchVersion() const { return version[2]; }
+
+    /* PBGZ 2.1 FASTQ archives only carry base metadata and end at plain EOF. */
+    bool isLegacyV21() const { return version[0] == 2 && version[1] <= 1; }
+
     void setVersion(uint8_t* buffer, uint32_t size) {
         if (size != PBGZ_FILE_VERSION_LENGTH) {
             return;
@@ -114,8 +126,20 @@ private:
 
 typedef enum {  
     BASE_FILE_META = 0,     // Base file meta infomatiom
-    DYNAMIC_FILE_META = 1,  // Dynamic file meta infomatiom
+    DYNAMIC_FILE_META = 1,  // Dynamic file meta infomatiom (legacy only)
 }FileMetaType;
+
+/* Fixed-size sequential trailer written at the end of every new-format package. */
+struct PbgzEndFrame {
+    uint32_t magic = PBGZ_END_FRAME_MAGIC;
+    uint32_t flags = 0;
+    uint64_t packageSize = 0;   /* bytes from package start through this frame */
+    uint64_t blockCount = 0;    /* number of data blocks in the package */
+    uint64_t reserved = 0;
+};
+const uint32_t PBGZ_END_FRAME_SIZE = 32;
+/* End-frame flags: reference blocks were packed after the data (file output). */
+const uint32_t PBGZ_END_FLAG_TAIL_REFE = 0x00000001u;
 
 
 /// @brief PBGZ file meta information

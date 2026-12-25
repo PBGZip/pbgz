@@ -35,7 +35,6 @@ BlockReader* IndexEngine::createBlockReader() {
     }
 
     const Json::Value& baseMeta = pbgzReader->getBaseFileMeta().getMetaData();
-    const Json::Value& dyn = pbgzReader->getDynamicFileMeta().getMetaData();
     auto isBamMeta = [](const Json::Value& v) {
         return v.isMember("srcFileType") &&
                v["srcFileType"].asUInt() == (uint32_t)BAM;
@@ -44,18 +43,17 @@ BlockReader* IndexEngine::createBlockReader() {
         return v.isMember("srcFileType") &&
                BlockUtil::isFastqBlock((BlockType)v["srcFileType"].asUInt());
     };
-    archiveIsBam = isBamMeta(baseMeta) || isBamMeta(dyn);
-    archiveIsFastq = isFastqMeta(baseMeta) || isFastqMeta(dyn);
+    archiveIsBam = isBamMeta(baseMeta);
+    archiveIsFastq = isFastqMeta(baseMeta);
     if (archiveIsFastq) {
         fprintf(stderr, "The index command is only valid for SAM/BAM pbgz files.\n");
         MemoryUtil::safeDeleteClass(pbgzReader);
         return nullptr;
     }
 
-    /* coder_arith POS delta streams start from the prior stored in the dynamic file meta. */
-    PbgzFileMeta dynamicMeta = pbgzReader->getDynamicFileMeta();
-    if (dynamicMeta.getMetaData().isMember("pos_prior")) {
-        const std::string& hex = dynamicMeta.getMetaData("pos_prior").asString();
+    /* coder_arith POS delta streams start from the prior stored in base file meta. */
+    if (baseMeta.isMember("pos_prior")) {
+        const std::string& hex = baseMeta["pos_prior"].asString();
         auto nib = [](char ch) -> int {
             if (ch >= '0' && ch <= '9') return ch - '0';
             if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;

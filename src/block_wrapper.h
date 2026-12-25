@@ -380,10 +380,6 @@ public:
         return pbgzFileReader->getBaseFileMeta();
     }
 
-    PbgzFileMeta& getDynamicFileMeta() {
-        return pbgzFileReader->getDynamicFileMeta();
-    }
-
     PbgzFileHeader& getFileHeader() {
          return pbgzFileReader->getFileHeader();
     }
@@ -436,10 +432,6 @@ public:
         pbgzFileWriter->setBaseFileMeta(fileMeta);
     }
 
-    void setDynamicFileMeta(PbgzFileMeta& fileMeta) {
-        pbgzFileWriter->setDynamicFileMeta(fileMeta);
-    }
-
     virtual int32_t init();
 
     virtual ~PbgzBlockWriter() {
@@ -448,9 +440,11 @@ public:
 
     int32_t writeBaseFileMeta();
 
-    int32_t writeDynamicFileMeta();
+    int32_t finish(bool hasTailReference = false, uint64_t tailReferenceOffset = 0);
 
-    void updateHeadExt();
+    uint64_t getCurrentPos() const {
+        return pbgzFileWriter != nullptr ? pbgzFileWriter->getCurrentPos() : 0;
+    }
 
 private:
     PbgzFileWriter* pbgzFileWriter;
