@@ -230,7 +230,7 @@ $SAMTOOLS view -T ref.fa out.pbgz
 $SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
 ```
 
-`-T ref.fa` is required when the pbgz archive uses reference-coded data and does not embed the reference. `-@ N` works for both reading and writing; for seekable inputs the pbgz reader restarts with N workers after the header is read. Thread changes after records have been consumed return `PBGZ_ERR_STATE`; non-seekable stdin stays single-threaded.
+`-T ref.fa` is required when the pbgz archive uses reference-coded data and does not embed the reference; a readable sibling `<ref>.ni` is reused automatically when present. `-@ N` works for both reading and writing; for seekable inputs the pbgz reader restarts with N workers after the header is read. Thread changes after records have been consumed return `PBGZ_ERR_STATE`; non-seekable stdin stays single-threaded.
 
 #### Reading, indexing, and regions
 

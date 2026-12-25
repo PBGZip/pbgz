@@ -354,12 +354,29 @@ static char *reference_path(const char *fn)
     return p;
 }
 
+/* Match the pbgz CLI rule: use a readable sibling <reference>.ni automatically. */
+static char *reference_ni_path(const char *fasta)
+{
+    if (fasta == NULL || *fasta == '\0') return NULL;
+    size_t len = strlen(fasta) + sizeof(".ni");
+    char *p = (char *)malloc(len);
+    if (p == NULL) return NULL;
+    snprintf(p, len, "%s.ni", fasta);
+    if (access(p, R_OK) == 0) {
+        return p;
+    }
+    free(p);
+    return NULL;
+}
+
 int pbgz_glue_reader_set_reference(void *handle, const char *fn)
 {
     pbgz_glue_reader *g = (pbgz_glue_reader *)handle;
     if (g == NULL) return PBGZ_ERR_ARG;
     char *ref = reference_path(fn);
-    int rc = pbgz_hts_reader_set_reference(g->reader, ref, NULL);
+    char *ni = reference_ni_path(ref);
+    int rc = pbgz_hts_reader_set_reference(g->reader, ref, ni);
+    free(ni);
     free(ref);
     return rc;
 }
@@ -388,7 +405,9 @@ int pbgz_glue_writer_set_reference(void *handle, const char *fn)
     pbgz_glue_writer *g = (pbgz_glue_writer *)handle;
     if (g == NULL) return PBGZ_ERR_ARG;
     char *ref = reference_path(fn);
-    int rc = pbgz_hts_writer_set_reference(g->writer, ref, NULL);
+    char *ni = reference_ni_path(ref);
+    int rc = pbgz_hts_writer_set_reference(g->writer, ref, ni);
+    free(ni);
     free(ref);
     return rc;
 }
