@@ -20,7 +20,7 @@ extern "C" {
 
 /* Version of the file format implemented by this library. */
 #define PBGZ_FORMAT_VERSION_MAJOR 2
-#define PBGZ_FORMAT_VERSION_MINOR 2
+#define PBGZ_FORMAT_VERSION_MINOR 3
 #define PBGZ_FORMAT_VERSION_PATCH 0
 
 /* Version of the C ABI itself. */
@@ -181,7 +181,7 @@ int pbgz_index_build(const char *pbgz_file, const char *index_file, int threads)
 int pbgz_index_read_stats(const char *index_file, uint64_t *mapped,
                           uint64_t *unmapped, int nref, uint64_t *no_coord);
 
-/* Library/file-format version, e.g. "2.2.0". */
+/* Library/file-format version, e.g. "2.3.0". */
 const char *pbgz_version(void);
 
 /* C ABI version, e.g. "0.1.0". */

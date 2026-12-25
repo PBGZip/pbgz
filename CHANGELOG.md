@@ -2,6 +2,15 @@
 
 This document records important changes to the PBGZ project.
 
+## [2.3.0] - 2026-12-25
+
+### Streaming and format
+- New 2.3 stream format: decode-global metadata is written in the base metadata, blocks are sequential, and every package ends with a fixed 32-byte End Frame.
+- True streaming stdin/stdout support for pbgz compression and decompression; file-output archives with a packed reference store it at the tail (and require seekable file input), while stdout/pipe archives pack it in the header.
+- Updated samtools/htslib adapter to stream pbgz input/output directly without temporary staging files.
+- `samtools quickcheck` now validates the new End Frame format only; legacy dynamic-meta archives are no longer accepted.
+- Added lazy external-reference loading and partial-field BAM decoding for htslib readers.
+
 ## [2.2.0] - 2026-12-16
 
 ### Major Features

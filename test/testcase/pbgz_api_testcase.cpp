@@ -50,7 +50,7 @@ int fileFlush(void *ctx)
 
 TEST(PbgzApiTest, VersionAndDefaults)
 {
-    EXPECT_STREQ("2.2.0", pbgz_version());
+    EXPECT_STREQ("2.3.0", pbgz_version());
     EXPECT_STREQ("0.1.0", pbgz_api_version());
 
     pbgz_options opt;
