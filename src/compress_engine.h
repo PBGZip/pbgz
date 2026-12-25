@@ -173,10 +173,10 @@ private:
        historical tail packing, whose unmatched reference bases are zeroed after all
        data has been encoded. */
     bool isPackRefeInHeader() const {
-        return !parameter.isUnpackRef && parameter.outputFile == STDOUT;
+        return pRefGene != nullptr && !parameter.isUnpackRef && parameter.outputFile == STDOUT;
     }
     bool isPackRefeInTail() const {
-        return !parameter.isUnpackRef && parameter.outputFile != STDOUT;
+        return pRefGene != nullptr && !parameter.isUnpackRef && parameter.outputFile != STDOUT;
     }
 
 private:
