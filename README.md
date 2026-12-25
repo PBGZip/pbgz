@@ -433,8 +433,18 @@ pbgz compress input.fastq -o output.pbgz -g 1
 #### Streaming Compression
 
 PBGZ supports true streaming compression and decompression for pipeline operations. New archives keep all
-decode-global metadata in the base metadata, embed reference/QUAL-prior blocks in stream order, and finish with
-a fixed end frame; neither input nor output needs seek or temporary staging files.
+decode-global metadata in the base metadata and finish with a fixed end frame; neither input nor output needs
+temporary staging files.
+
+Reference packing follows the output type:
+
+- **Pipe output (`-o -`)**: the reference is packed in the header (prefix) without zeroing unused bases, and
+  the resulting archive can be decompressed from a pipe (`stdin`).
+- **Regular file output**: the reference is packed at the tail after all data blocks, and unused reference
+  bases are zeroed before packing for better compression. These archives require seekable regular-file input
+  for decompression; attempting to decompress them from a pipe returns an error.
+
+QUAL-prior blocks are written in stream order.
 
 ```bash
 # Compress from a pipeline and write to a file
@@ -443,7 +453,7 @@ cat large_file.fastq | pbgz compress -o compressed.pbgz
 # Stream compressed data through a pipeline
 cat large_file.fastq | pbgz compress -o - | pbgz decompress -o - | grep "sequence"
 
-# Decompress an archive arriving on stdin
+# Decompress an archive arriving on stdin (archive must be produced with -o - when it packs a reference)
 cat compressed.pbgz | pbgz decompress -o restored.fastq
 ```
 

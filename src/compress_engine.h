@@ -169,9 +169,14 @@ private:
 
     uint32_t calcPackRefeBlockSize();
 
-    /* Whether the reference genome is packed as a prefix before data blocks. */
+    /* Header/prefix packing is the streaming (stdout) path; file output keeps the
+       historical tail packing, whose unmatched reference bases are zeroed after all
+       data has been encoded. */
     bool isPackRefeInHeader() const {
-        return !parameter.isUnpackRef;
+        return !parameter.isUnpackRef && parameter.outputFile == STDOUT;
+    }
+    bool isPackRefeInTail() const {
+        return !parameter.isUnpackRef && parameter.outputFile != STDOUT;
     }
 
 private:
@@ -186,6 +191,9 @@ private:
     /* Absolute offset of the QUAL prior block header; -1 means no prior. Written by the
        reader thread before the first block is dispatched, then read by all workers. */
     std::atomic<int64_t> qualPriorOffset{-1};
+
+    /* Package-relative offset of the first tail-packed reference block (writer thread). */
+    int64_t tailRefeOffset = -1;
 
     /* Trained prior snapshot, shared with worker threads; protected because it may
        be published mid-stream when the input size is unknown. */

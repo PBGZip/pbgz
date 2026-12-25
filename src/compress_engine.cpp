@@ -1219,6 +1219,13 @@ void CompressEngine::emitQualPrior() {
 
 void CompressEngine::writeOneBlock(BlockWriter* blockWriter, RoughIOBlock* outblockPtr) {
     const uint32_t blockId = (outblockPtr != nullptr) ? (uint32_t)outblockPtr->getBlockId() : 0;
+    if (outblockPtr != nullptr && outblockPtr->getBlockType() == REFERENCE &&
+        isPackRefeInTail() && tailRefeOffset < 0) {
+        PbgzBlockWriter* pbgzWriter = dynamic_cast<PbgzBlockWriter*>(blockWriter);
+        if (pbgzWriter != nullptr) {
+            tailRefeOffset = (int64_t)pbgzWriter->getCurrentPos();
+        }
+    }
     CodecEngine::writeOneBlock(blockWriter, outblockPtr);
     if (parameter.isMakeIndex) {
         flushIndexBlock(blockId);
@@ -1257,7 +1264,14 @@ void CompressEngine::flushIndexBlock(uint32_t blockId) {
 }
 
 void CompressEngine::writeFilePostProc(BlockWriter* blockWriter) {
-    CodecEngine::writeFilePostProc(blockWriter);
+    PbgzBlockWriter* pbgzWriter = dynamic_cast<PbgzBlockWriter*>(blockWriter);
+    if (pbgzWriter != nullptr) {
+        const bool hasTailReference = isPackRefeInTail() && tailRefeOffset >= 0;
+        if (pbgzWriter->finish(hasTailReference,
+                               hasTailReference ? (uint64_t)tailRefeOffset : 0) != 0) {
+            LOG_ERROR("Failed to write pbgz stream end frame.");
+        }
+    }
     if (indexFile != nullptr) {
         if (fflush(indexFile) != 0) {
             LOG_ERROR("Failed to flush index file %s: %s",
@@ -1479,8 +1493,14 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
 }
 
 int32_t CompressEngine::startEnginePostProc() {
-    /* The reference is always packed as a prefix (or external via -n); all metadata
-       needed by the decoder is already in base meta. */
+    if (isPackRefeInTail()) {
+        int64_t maxRefLen = 0;
+        int64_t totalEncLen = 0;
+        /* File output keeps the historical tail packing: all data is already encoded,
+           so unmatched reference bases can be zeroed before compression. */
+        (void)packReference(maxRefLen, totalEncLen, /* isSanitizeRef */ true,
+                            /* syncAux */ false);
+    }
     return CodecEngine::engineStartAfterProc();
 }
 
@@ -1525,9 +1545,14 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
         refeMeta["ni_name"] = "";
         refeMeta["max_block_len"] = 16 << 20;
         refeMeta["required"] = true;
-        refeMeta["blocks"] = isPackRefeInHeader() ? calcPackRefeBlockSize() : 0;
+        const bool packReference = isPackRefeInHeader() || isPackRefeInTail();
+        refeMeta["blocks"] = packReference ? calcPackRefeBlockSize() : 0;
+        if (isPackRefeInTail()) {
+            refeMeta["in_tail"] = true;
+        }
         baseFileMeta.setMetaData("refe", refeMeta);
     }
+    tailRefeOffset = -1;
 
     /* Prefetch through the first data block before the writer emits base meta, so
        file-global fields (srcFileType/pos_prior) are available up front. */

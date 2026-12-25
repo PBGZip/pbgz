@@ -158,6 +158,131 @@ int32_t PbgzFileReader::initFileHeadAndMeta(bool isCheckMagic) {
         return -1;
     }
     baseFileMetaMap[packageIndex] = baseFileMeta;
+    if (0 != resolveTailReference()) {
+        LOG_ERROR("Resolve tail-packed reference failed.");
+        return -1;
+    }
+    return 0;
+}
+
+int32_t PbgzFileReader::resolveTailReference() {
+    if (currentFileIndex < 0 || baseFileMetaMap.find(currentFileIndex) == baseFileMetaMap.end()) {
+        return 0;
+    }
+    PbgzFileMeta& baseMeta = baseFileMetaMap[currentFileIndex];
+    Json::Value& meta = baseMeta.getMetaData();
+    if (!meta.isMember("refe") || !meta["refe"].isObject() ||
+        !meta["refe"].isMember("in_tail") || !meta["refe"]["in_tail"].asBool()) {
+        return 0;
+    }
+
+    SeekableReader* seekable = dynamic_cast<SeekableReader*>(ioReader);
+    if (seekable == nullptr) {
+        LOG_ERROR("Tail-packed reference requires seekable file input");
+        fprintf(stderr, "Error: this archive stores its packed reference at the end of the file and cannot be decompressed from a pipe; use a regular file as input.\n");
+        return -1;
+    }
+
+    /* preReadBuf may already contain bytes past the logical position; convert to the
+       logical stream offset and discard the prefetch cache while seeking. */
+    const uint64_t curPos = seekable->getCurrentPos();
+    const uint64_t savedLogical = (curPos >= preReadSize) ? (curPos - preReadSize) : 0;
+    preReadPos = 0;
+    preReadSize = 0;
+    if (seekable->seekIO(savedLogical) != 0) {
+        return -1;
+    }
+
+    auto readExact = [&](uint8_t* dst, size_t n) -> bool {
+        const size_t got = readFromSource(dst, n);
+        return got == n;
+    };
+    auto restoreAndFail = [&]() -> int32_t {
+        (void)seekable->seekIO(savedLogical);
+        return -1;
+    };
+
+    const uint64_t fileSize = seekable->getFileSize();
+    uint64_t refOffset = 0;
+    bool found = false;
+    for (;;) {
+        uint32_t magic = 0;
+        if (!readExact((uint8_t*)&magic, PBGZ_DATA_BLOCK_MAGIC_LENGTH)) {
+            LOG_ERROR("Tail reference scan reached EOF before end frame");
+            return restoreAndFail();
+        }
+        if (magic == PBGZ_DATA_BLOCK_MAGIC) {
+            uint32_t metaLength = 0;
+            if (!readExact((uint8_t*)&metaLength, PBGZ_DATA_BLOCK_META_SIZE_LENGTH) ||
+                metaLength == 0 || metaLength > PBGZ_FILE_READ_BUFFER_LENGTH) {
+                LOG_ERROR("Tail reference scan found invalid data block meta length");
+                return restoreAndFail();
+            }
+            uint64_t pos = seekable->getCurrentPos();
+            /* Skip block meta and its checksum to reach the data-length field. */
+            uint64_t next = pos + (uint64_t)metaLength + PBGZ_DATA_BLOCK_META_CHECKSUM_LENGTH;
+            if (next > fileSize || seekable->seekIO(next) != 0) {
+                LOG_ERROR("Tail reference scan failed seeking over block meta");
+                return restoreAndFail();
+            }
+            uint32_t dataLength = 0;
+            if (!readExact((uint8_t*)&dataLength, PBGZ_DATA_BLOCK_DATA_SIZE_LENGTH)) {
+                LOG_ERROR("Tail reference scan failed reading data block length");
+                return restoreAndFail();
+            }
+            pos = seekable->getCurrentPos();
+            next = pos + (uint64_t)dataLength + PBGZ_DATA_BLOCK_CHECKSUM_LENGTH;
+            if (next > fileSize || seekable->seekIO(next) != 0) {
+                LOG_ERROR("Tail reference scan failed seeking over block data");
+                return restoreAndFail();
+            }
+        } else if (magic == PBGZ_FILE_META_MAGIC) {
+            uint32_t metaLength = 0;
+            if (!readExact((uint8_t*)&metaLength, PBGZ_FILE_META_SIZE_LENGTH) ||
+                metaLength > PBGZ_FILE_READ_BUFFER_LENGTH) {
+                LOG_ERROR("Tail reference scan found invalid file meta length");
+                return restoreAndFail();
+            }
+            const uint64_t pos = seekable->getCurrentPos();
+            const uint64_t next = pos + (uint64_t)metaLength + PBGZ_FILE_META_CHECKSUM_LENGTH;
+            if (next > fileSize || seekable->seekIO(next) != 0) {
+                LOG_ERROR("Tail reference scan failed seeking over file meta");
+                return restoreAndFail();
+            }
+        } else if (magic == PBGZ_END_FRAME_MAGIC) {
+            uint8_t tail[PBGZ_END_FRAME_SIZE - sizeof(uint32_t)];
+            if (!readExact(tail, sizeof(tail))) {
+                LOG_ERROR("Tail reference scan found truncated end frame");
+                return restoreAndFail();
+            }
+            uint32_t flags = 0;
+            uint64_t packageSize = 0, blockCount = 0, reserved = 0;
+            memcpy(&flags, tail + 0, 4);
+            memcpy(&packageSize, tail + 4, 8);
+            memcpy(&blockCount, tail + 12, 8);
+            memcpy(&reserved, tail + 20, 8);
+            (void)packageSize;
+            (void)blockCount;
+            if ((flags & PBGZ_END_FLAG_TAIL_REFE) != 0) {
+                refOffset = reserved;
+                found = true;
+            }
+            break;
+        } else {
+            LOG_ERROR("Tail reference scan found unknown frame magic: %X", magic);
+            return restoreAndFail();
+        }
+    }
+
+    if (seekable->seekIO(savedLogical) != 0) {
+        LOG_ERROR("Tail reference scan failed restoring input position");
+        return -1;
+    }
+    if (!found || refOffset == 0) {
+        LOG_ERROR("Tail-packed reference metadata missing in end frame");
+        return -1;
+    }
+    meta["refe"]["offset"] = (Json::Value::Int64)refOffset;
     return 0;
 }
 
@@ -467,17 +592,17 @@ int32_t PbgzFileWriter::open(){
     return 0;
 }
 
-int32_t PbgzFileWriter::close(){
+int32_t PbgzFileWriter::close(bool hasTailReference, uint64_t tailReferenceOffset){
     if (!opened || endWritten || ioWriter == nullptr) {
         return ioWriter == nullptr ? -1 : 0;
     }
 
     PbgzEndFrame frame;
     frame.magic = PBGZ_END_FRAME_MAGIC;
-    frame.flags = 0;
+    frame.flags = hasTailReference ? PBGZ_END_FLAG_TAIL_REFE : 0;
     frame.packageSize = bytesWritten + PBGZ_END_FRAME_SIZE;
     frame.blockCount = blocksWritten;
-    frame.reserved = 0;
+    frame.reserved = hasTailReference ? tailReferenceOffset : 0;
 
     auto writeChecked = [this](const void* buf, size_t len) -> bool {
         if (len == 0) return true;

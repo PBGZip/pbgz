@@ -68,6 +68,10 @@ private:
 
     int32_t readFileMeta(PbgzFileMeta& fileMeta, bool isCheckMagic = true, bool usePreRead = true);
 
+    /* New-format file-output archives pack the reference after the data. Locate the
+       end frame, read its tail-reference offset and record it in base meta. */
+    int32_t resolveTailReference();
+
     /* Consume the prefetch buffer first, then read directly from ioReader. */
     size_t readFromSource(void* pBuffer, size_t n);
 
@@ -92,8 +96,10 @@ class PbgzFileWriter {
 public:
     int32_t open();
 
-    /* Writes the fixed-size stream end frame once. */
-    int32_t close();
+    /* Writes the fixed-size stream end frame once. When the reference was packed
+       after the data blocks, hasTailReference records its package-relative offset
+       in the end frame so a seekable reader can locate it. */
+    int32_t close(bool hasTailReference = false, uint64_t tailReferenceOffset = 0);
 
     int32_t writeFileMeta(PbgzFileMeta& fileMeta);
 

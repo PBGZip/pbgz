@@ -138,6 +138,8 @@ struct PbgzEndFrame {
     uint64_t reserved = 0;
 };
 const uint32_t PBGZ_END_FRAME_SIZE = 32;
+/* End-frame flags: reference blocks were packed after the data (file output). */
+const uint32_t PBGZ_END_FLAG_TAIL_REFE = 0x00000001u;
 
 
 /// @brief PBGZ file meta information

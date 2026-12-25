@@ -27,7 +27,11 @@
 
 BlockReader* DecompressEngine::createBlockReader() {
     PbgzBlockReader* pbgzReader = MemoryUtil::safeNewClass<PbgzBlockReader>(ioReader);
-    pbgzReader->init();
+    if (pbgzReader->init() != 0) {
+        LOG_ERROR("Open pbgz archive failed.");
+        MemoryUtil::safeDeleteClass(pbgzReader);
+        return nullptr;
+    }
     baseFileMeta = pbgzReader->getBaseFileMeta();
     // Block-size upper bound written during compression, for the actuator's output buffer
     if (baseFileMeta.getMetaData().isMember("block_size")) {

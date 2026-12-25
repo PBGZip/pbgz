@@ -440,7 +440,7 @@ public:
 
     int32_t writeBaseFileMeta();
 
-    int32_t finish();
+    int32_t finish(bool hasTailReference = false, uint64_t tailReferenceOffset = 0);
 
     uint64_t getCurrentPos() const {
         return pbgzFileWriter != nullptr ? pbgzFileWriter->getCurrentPos() : 0;

@@ -1960,11 +1960,11 @@ int32_t PbgzBlockWriter::writeBaseFileMeta() {
     return 0;
 }
 
-int32_t PbgzBlockWriter::finish() {
+int32_t PbgzBlockWriter::finish(bool hasTailReference, uint64_t tailReferenceOffset) {
     if (ioWriter == nullptr || pbgzFileWriter == nullptr) {
         return -1;
     }
-    return pbgzFileWriter->close();
+    return pbgzFileWriter->close(hasTailReference, tailReferenceOffset);
 }
 
 int32_t PbgzBlockWriter::writeBlock(RoughIOBlock* blockPtr) {
