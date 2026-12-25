@@ -6,6 +6,9 @@
  */
 #include "pbgz/pbgz.h"
 
+#include "reference.h"
+#include "utils/path_util.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -42,5 +45,31 @@ extern "C" int pbgz_options_init(pbgz_options *opt)
     opt->log_level = 6;
     opt->quiet = 1;
     opt->block_size = 0;
+    return PBGZ_OK;
+}
+
+extern "C" int pbgz_makeref(const char *fasta_file, const char *ni_file, int threads)
+{
+    if (fasta_file == nullptr || *fasta_file == '\0' ||
+        ni_file == nullptr || *ni_file == '\0' || threads < 1) {
+        return PBGZ_ERR_ARG;
+    }
+    if (!PathUtil::isFile(fasta_file)) {
+        return PBGZ_ERR_IO;
+    }
+    if (PathUtil::getAbsPath(fasta_file) == PathUtil::getAbsPath(ni_file)) {
+        return PBGZ_ERR_ARG;
+    }
+    if (Reference::isNiFile(fasta_file)) {
+        return PBGZ_ERR_FORMAT;
+    }
+    try {
+        Reference reference(fasta_file, (uint32_t)threads);
+        if (!reference.makeNiFile(ni_file)) {
+            return PBGZ_ERR_IO;
+        }
+    } catch (...) {
+        return PBGZ_ERR_IO;
+    }
     return PBGZ_OK;
 }

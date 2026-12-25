@@ -174,6 +174,10 @@ void pbgz_free(void *ptr);
    coordinate-sorted SAM/BAM pbgz file. Returns PBGZ_OK on success. */
 int pbgz_index_build(const char *pbgz_file, const char *index_file, int threads);
 
+/* Build a reusable PBGZ reference index (.ni) from a FASTA/.gz FASTA.
+   threads must be >= 1. Returns PBGZ_OK on success. */
+int pbgz_makeref(const char *fasta_file, const char *ni_file, int threads);
+
 /* Load the idxstats sidecar written next to an index (<index_file>.stats).
    Arrays must hold at least nref entries; entries not present are left
    untouched. Returns PBGZ_OK when the sidecar was read, PBGZ_ERR_IO when it is

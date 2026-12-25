@@ -227,6 +227,7 @@ $SAMTOOLS merge -O pbgz -o merged.pbgz a.pbgz b.pbgz
 $SAMTOOLS view -@ 8 -O pbgz -o out.pbgz in.bam
 $SAMTOOLS view -@ 8 -T ref.fa -O pbgz -o out.pbgz in.bam
 $SAMTOOLS view -T ref.fa out.pbgz
+$SAMTOOLS makeref ref.fa -o ref.fa.ni -@ 8   # build reusable reference index
 $SAMTOOLS view --write-index -O pbgz -o out.pbgz in.bam
 ```
 
@@ -308,6 +309,7 @@ Important limits:
 - Region queries seek at block granularity and still decode/filter inside the selected block(s).
 - The patched samtools build hard-depends on libpbgz (no `--disable-pbgz` option).
 - External-reference archives no longer require `-T` for header/metadata or flag-only commands: `quickcheck`, `view -H`, `idxstats` (including its index sidecar), and `flagstat` work without the FASTA; full record output (`view`, `mpileup`, `fastq`, etc.) still requires `-T ref.fa` because SEQ must be decoded.
+- `samtools makeref [options] ref.fa` builds a reusable PBGZ `.ni` reference index (default `ref.fa.ni`; options `-o`, `-@`/`-t`, `-f`), equivalent to `pbgz makeref`.
 
 ### Basic Usage
 

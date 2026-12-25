@@ -725,7 +725,7 @@
  	md5.o \
 --- a/htslib/pbgz_glue.c
 +++ b/htslib/pbgz_glue.c
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,462 @@
 +/*
 + * pbgz_glue.c - htslib <-> libpbgz glue.
 + *
@@ -1151,6 +1151,12 @@
 +    return pbgz_hts_stats(fn, out, per_block, verbose);
 +}
 +
++int pbgz_glue_makeref(const char *fasta, const char *ni_file, int threads)
++{
++    if (fasta == NULL || ni_file == NULL) return PBGZ_ERR_ARG;
++    return pbgz_makeref(fasta, ni_file, threads);
++}
++
 +int pbgz_glue_index_read_stats(const char *fn, const char *fnidx,
 +                               uint64_t *mapped, uint64_t *unmapped,
 +                               int nref, uint64_t *no_coord)
@@ -1184,7 +1190,7 @@
 +}
 --- a/htslib/pbgz_glue.h
 +++ b/htslib/pbgz_glue.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,44 @@
 +#ifndef HTSLIB_PBGZ_GLUE_H
 +#define HTSLIB_PBGZ_GLUE_H
 +
@@ -1222,6 +1228,7 @@
 +                               uint64_t *mapped, uint64_t *unmapped,
 +                               int nref, uint64_t *no_coord);
 +int pbgz_glue_stats(const char *fn, FILE *out, int per_block, int verbose);
++int pbgz_glue_makeref(const char *fasta, const char *ni_file, int threads);
 +
 +#ifdef __cplusplus
 +}

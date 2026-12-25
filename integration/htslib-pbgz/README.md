@@ -151,6 +151,7 @@ samtools view -@ 8 -1 -O pbgz -T ref.fa -o out.pbgz in.bam  # threads/level/refe
 samtools index out.pbgz            # creates out.pbgz.pbgzi + .pbgzi.stats
 samtools idxstats out.pbgz         # reads .pbgzi.stats directly
 samtools pbgz-size out.pbgz        # data-series compression stats (same as pbgz stats)
+samtools makeref ref.fa            # creates ref.fa.ni (options: -o FILE, -@ N, -f)
 samtools pbgz-size -B out.pbgz     # per-block view
 samtools cat -o cat.pbgz a.pbgz b.pbgz  # requires matching headers
 samtools reheader new.hdr.sam in.pbgz > out.pbgz  # record-level rewrite
@@ -178,4 +179,5 @@ samtools view $(pbgz compress x.bam -o cli.pbgz -r ref.fa)
 - `sam_itr_regions()` / `-M` multi-region iterators are supported: seek to the lowest `(tid,beg)` region, then filter/deduplicate subsequent regions.
 - `samtools index` / `--write-index` write a `.pbgzi.stats` sidecar next to `.pbgzi` (mapped/unmapped counts per reference plus `*`), which `samtools idxstats` reads directly instead of scanning records. Older indexes without the sidecar fall back to scanning.
 - `-T` is forwarded to pbgz reference loading (external reference, not embedded); a readable sibling `<reference>.ni` is reused automatically when present, and embedding/checksum behavior remains in the pbgz core.
+- `samtools makeref [options] reference.fa` builds a reusable `.ni` reference index (default `reference.fa.ni`; options `-o FILE`, `-@`/`-t N`, `-f`), equivalent to `pbgz makeref`.
 - pbgz input from stdin and output to stdout/pipes are streamed directly. Only file-output archives with an embedded tail reference require seekable file input; reading those from a pipe returns an error.

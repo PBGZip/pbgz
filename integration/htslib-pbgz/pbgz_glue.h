@@ -35,6 +35,7 @@ int pbgz_glue_index_read_stats(const char *fn, const char *fnidx,
                                uint64_t *mapped, uint64_t *unmapped,
                                int nref, uint64_t *no_coord);
 int pbgz_glue_stats(const char *fn, FILE *out, int per_block, int verbose);
+int pbgz_glue_makeref(const char *fasta, const char *ni_file, int threads);
 
 #ifdef __cplusplus
 }

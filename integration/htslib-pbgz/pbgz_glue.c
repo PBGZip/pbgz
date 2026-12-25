@@ -423,6 +423,12 @@ int pbgz_glue_stats(const char *fn, FILE *out, int per_block, int verbose)
     return pbgz_hts_stats(fn, out, per_block, verbose);
 }
 
+int pbgz_glue_makeref(const char *fasta, const char *ni_file, int threads)
+{
+    if (fasta == NULL || ni_file == NULL) return PBGZ_ERR_ARG;
+    return pbgz_makeref(fasta, ni_file, threads);
+}
+
 int pbgz_glue_index_read_stats(const char *fn, const char *fnidx,
                                uint64_t *mapped, uint64_t *unmapped,
                                int nref, uint64_t *no_coord)
