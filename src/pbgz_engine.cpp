@@ -172,18 +172,15 @@ int32_t PbgzEngine::init() {
     ioReader->openIO();
 
     if (parameter.outputFile == STDOUT) {
-#if !defined(_WIN32)
         if (writesPbgzContainer()) {
-            /* A pbgz container needs to seek back to patch its dynamic-meta
-               offset; stage stdout instead of failing on a pipe. */
+            /* The stream format ends with a fixed end frame, so stdout can be
+               written sequentially without seek/staging. Index generation still
+               needs a regular output file. */
             if (parameter.isMakeIndex && !parameter.libraryMode && !parameter.quiet) {
                 fprintf(stderr, "pbgz: index generation is disabled when writing to stdout.\n");
             }
             parameter.isMakeIndex = false;
-            ioWriter = MemoryUtil::safeNewClass<StagedPipeWriter>();
-            LOG_INFO("Create StagedPipeWriter.");
-        } else
-#endif
+        }
         if(parameter.isDecToGZ) {
             ioWriter = MemoryUtil::safeNewClass<GzPipeWriter>(parameter.threadNum);
             LOG_INFO("Create GzPipeWriter.");

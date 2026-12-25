@@ -264,10 +264,13 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
     }
 
     if (refeBlocks > 0) {
-        /*  There is pack reference in compression package, directly unpack */
+        /* Packed reference is required by the archive and lives entirely in it;
+           a decode failure here cannot be recovered by an external FASTA. */
         if (unpackReference(blockReader, refeMeta)) {
             return true;
         }
+        LOG_ERROR("Packed reference unpack failed");
+        return false;
     }
 
     /* External reference archive. If a reference was supplied, validate it now;
