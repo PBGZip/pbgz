@@ -2487,4 +2487,9 @@ TEST_F(SamActuatorTest, testPreAnalysisRejectsMalformedRecords) {
     expectReject(header + "r1\t0\t*\t0\t0\t4M\t*\t0\t2147483648\tACGT\tIIII\n"); /* TLEN > INT32_MAX */
     expectReject(std::string("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:-5\n") +
                  "r1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"); /* negative @SQ LN */
+    /* Header lines must form a contiguous prefix; a header after a record used to
+       shift the column indices and crash/encode the wrong lines as QNAME. */
+    expectReject(header + "r1\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n" +
+                 "@CO\tinserted\n" +
+                 "r2\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n");
 }

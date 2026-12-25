@@ -667,6 +667,7 @@ int32_t SamCodecActuator::preAnalysis() {
 
     /* One reusable line buffer for the whole block (assign reuses the previous line's storage). */
     std::string line;
+    bool seenRecord = false;
     // Parse SAM file header
     for (uint32_t idx = 0; idx < lineNum; ++idx) {
         uint32_t begin = (idx == 0 ? idx : npos[idx - 1]  + 1);
@@ -675,12 +676,21 @@ int32_t SamCodecActuator::preAnalysis() {
             return -1;
         }
         if (buffer[begin] == '@') {
+            /* SAM headers are a contiguous prefix: a header line after an alignment
+               record would shift headEndLine relative to contentPos/ID analysis and
+               make the column pass read field tabs from the wrong line. Reject the
+               malformed block here so the engine stores it verbatim as binary. */
+            if (seenRecord) {
+                LOG_ERROR("Sam data line %u has a header line after alignment records", idx);
+                return -1;
+            }
             /* Header lines are few (split into their own block), so a copy here is fine. */
             line.assign((char*)buffer + begin, end - begin);
             if (parseHeaderLine(line) != 0) {
                 return -1;
             }
         } else {
+            seenRecord = true;
             /* Scan the record straight out of the block buffer; no per-line copy. */
             if (scanDataLine(buffer + begin, end - begin, idx, qualityFrequnce) != 0) {
                 return -1;
