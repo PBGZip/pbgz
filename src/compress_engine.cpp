@@ -1558,6 +1558,7 @@ int32_t CompressEngine::prefetchFirstBlockForMeta() {
         }
         if (!fileDecisionInvoked && prefetchedReader->blockHasData(blockPtr)) {
             fileDecisionInvoked = true;
+            prefetchedDecisionIndex = prefetchedBlocks.size();
             PBGZ_PROF_SCOPE(pbgzprof::READ_DECISION);
             fileDecisionProc(blockPtr);
         }
@@ -1582,17 +1583,22 @@ int32_t CompressEngine::startReadTask() {
     engineReaderReady(blockReader);
 
     BlockType fileType = prefetchFileType;
+    size_t prefetchedIndex = 0;
     while (!prefetchedBlocks.empty()) {
         RoughIOBlock* blockPtr = prefetchedBlocks.front();
         prefetchedBlocks.pop_front();
         if (blockPtr == nullptr) {
+            ++prefetchedIndex;
             continue;
         }
-        pretrainBlockProc(blockPtr);
+        if (prefetchedIndex >= prefetchedDecisionIndex) {
+            pretrainBlockProc(blockPtr);
+        }
         preDispatchBlock(blockPtr);
         updateInputStatics(blockPtr);
         dispatchInputBlock(blockPtr);
         blockCount++;
+        ++prefetchedIndex;
     }
 
     int64_t readRet = 0;

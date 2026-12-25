@@ -211,6 +211,10 @@ private:
     std::deque<RoughIOBlock*> prefetchedBlocks;
     BlockType prefetchFileType = TYPE_UNKNOW;
     bool prefetchedEof = false;
+    /* Index in prefetchedBlocks of the block that triggered fileDecisionProc.
+       Earlier leading blocks (e.g. SAM/BAM header) are processed before the
+       decision in the original read loop and must not contribute to pretraining. */
+    size_t prefetchedDecisionIndex = 0;
 
     void signalPriorSettled()
     {
