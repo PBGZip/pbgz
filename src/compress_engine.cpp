@@ -1367,8 +1367,12 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
 
     // Start threads
     for (uint32_t idx = 0; idx < pcnt; ++idx) {
-        tpools.push_back(std::thread([&inputPool, &m, &freeOutput, &outputPool, &refe, &each, &maxBlockLen, &totalEncLen, &isSanitizeRef, &count, syncAux]() {
-            uint8_t* output = MemoryUtil::safeAlloc<uint8_t>(each);
+        tpools.push_back(std::thread([this, &inputPool, &m, &freeOutput, &outputPool, &refe, &each, &maxBlockLen, &totalEncLen, &isSanitizeRef, &count, syncAux]() {
+            /* PPMd is an arithmetic coder and can expand incompressible chunks.
+               Start with a little headroom and grow the buffer by re-encoding if
+               the worst case is hit; never silently pack a truncated stream. */
+            std::vector<uint8_t> output((size_t)each + (64 << 10));
+            const size_t maxOutput = (size_t)each * 8;
             while(true) {
                 RefeInfo refe2do = inputPool.get();
                 int64_t plen = refe2do.second.second;
@@ -1382,33 +1386,59 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                     refe->sanitizeRefSquash(refe2do.second.first, plen);
                 }
 
-                coder_io refeIo(output, each);
-                coder_ppmd cppmd(&refeIo);
-                cppmd.encode(p, plen);
-                cppmd.encode_flush();
+                int32_t encodedLen = 0;
+                Json::Value coderMeta;
+                bool packed = false;
+                for (;;) {
+                    coder_io refeIo(output.data(), (int32_t)output.size());
+                    {
+                        coder_ppmd cppmd(&refeIo);
+                        cppmd.encode(p, plen);
+                        cppmd.encode_flush();
+                    }
+                    if (refeIo.err == coder_io::IO_OK) {
+                        encodedLen = refeIo.data_len;
+                        coderMeta = refeIo.meta;
+                        packed = true;
+                        break;
+                    }
+                    if (output.size() >= maxOutput) {
+                        LOG_ERROR("reference block pack failed: encoded stream exceeds %zu bytes",
+                                  output.size());
+                        break;
+                    }
+                    output.resize(output.size() * 2);
+                }
+                if (!packed) {
+                    taskFailed.store(true);
+                    freeOutput->push(outBlock);
+                    continue;
+                }
 
                 Json::Value meta;
                 meta["block"] = (Json::Value::Int)refe2do.first.first;
                 meta["offset"] = (Json::Value::Int64)refe2do.second.first;
                 meta["srclen"] = (Json::Value::Int)plen;
-                meta["dstlen"] = (Json::Value::Int)refeIo.data_len;
-                meta["coder"] = refeIo.meta;
+                meta["dstlen"] = (Json::Value::Int)encodedLen;
+                meta["coder"] = coderMeta;
                 coder_json cmeta;
                 std::string metaString;
                 cmeta.encoder(meta, metaString); /*  Compress block meta */
 
                 /* Write compressed stream of current block's meta */
                 outBlock->reset();
-                int64_t currBlockLen = metaString.length() + refeIo.data_len;
+                int64_t currBlockLen = metaString.length() + encodedLen;
                 /* A 16 MB reference chunk can compress past the pool block's initial size
                    (which follows -l), so grow it instead of failing the pack. */
                 if (outBlock->ensureCapacity((size_t)currBlockLen + 1) != 0 ||
                     (size_t)currBlockLen >= outBlock->getRemain()) {
                     LOG_ERROR("reference block pack failed");
-                    break;
+                    taskFailed.store(true);
+                    freeOutput->push(outBlock);
+                    continue;
                 }
-                memcpy(outBlock->getCurrent(), refeIo.data, refeIo.data_len);
-                outBlock->setDataLen(refeIo.data_len);
+                memcpy(outBlock->getCurrent(), output.data(), encodedLen);
+                outBlock->setDataLen(encodedLen);
                 memcpy(outBlock->getCurrent(), metaString.c_str(), metaString.length());
                 outBlock->setMetaLen(metaString.length());
                 outBlock->setBlockType(REFERENCE);
@@ -1423,7 +1453,6 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                 totalEncLen += currBlockLen;
                 m.unlock();
             }
-            MemoryUtil::safeFree(output);
         }));
     }
 

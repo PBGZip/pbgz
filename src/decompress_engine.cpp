@@ -718,16 +718,25 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
     pRefGene =  MemoryUtil::safeNewClass<Reference>(fastaName, parameter.threadNum);
     uint8_t* refeSquash = pRefGene->initSquashByStream(refeSquashLen);
 
+    std::atomic<bool> decodeFailed{false};
     std::vector<std::thread> tpools;
     for (int64_t n = 0; n < blocks; n++) {
         if (n < pcnt) {
             blockReader->readBlock(block[n]);
             inputPool.push(block[n]);
-            tpools.push_back(std::thread([&inputPool, &inputBlock, &refeSquash]() {
+            tpools.push_back(std::thread([&inputPool, &inputBlock, &refeSquash, &decodeFailed]() {
+                auto failBlock = [&](RoughIOBlock* currBlock) {
+                    decodeFailed.store(true, std::memory_order_relaxed);
+                    inputBlock.push(currBlock);
+                };
                 for (;;) {
                     RoughIOBlock* currBlock = inputPool.get();
                     if (currBlock == nullptr) {
                         return;
+                    }
+                    if (decodeFailed.load(std::memory_order_relaxed)) {
+                        inputBlock.push(currBlock);
+                        continue;
                     }
                     /* Parse this block's meta to get its stream and encoder info */
                     coder_json cmeta;
@@ -742,7 +751,8 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
                         if (currBlock->getDataLen() != dstLen) {
                             LOG_ERROR("reference unpack failed in block %ld: encoded length expect %ld, actual is %ld",
                                 refBlockMeta["block"].asInt(), dstLen, currBlock->getDataLen());
-                            return;
+                            failBlock(currBlock);
+                            continue;
                         }
                         coder_io refeIo(currBlock->getBuffer(), currBlock->getDataLen());
                         refeIo.meta = refBlockMeta["coder"];
@@ -751,11 +761,13 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
                         if (srcLen != len) {
                             LOG_ERROR("reference unpack failed in block %ld: encoded length expect %ld, actual is %ld",
                                     refBlockMeta["block"].asInt(), srcLen, len);
-                            return;
+                            failBlock(currBlock);
+                            continue;
                         } 
                     } else {
                         LOG_ERROR("undefined coder %s", refBlockMeta["coder"]["magic"].asString().c_str());
-                        return;
+                        failBlock(currBlock);
+                        continue;
                     }
                     inputBlock.push(currBlock);
                 }
@@ -785,6 +797,10 @@ bool DecompressEngine::unpackReference(PbgzBlockReader* blockReader, Json::Value
     
     for (int64_t n = 0; n < pcnt; n++) {
         MemoryUtil::safeDeleteClass(block[n]);
+    }
+    if (decodeFailed.load(std::memory_order_relaxed)) {
+        MemoryUtil::safeDeleteClass(pRefGene);
+        return false;
     }
     return true;
 }

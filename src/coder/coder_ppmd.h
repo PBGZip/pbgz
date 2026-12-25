@@ -92,7 +92,7 @@ public:
         for (;;)
         {
             ch = Ppmd8_DecodeSymbol(&ppmd);
-            if (ch < 0)
+            if (ch < 0 || io->err != coder_io::IO_OK)
                 break;
             *(out + len++) = ch;
             if (len == out_len)
