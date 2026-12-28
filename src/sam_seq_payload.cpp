@@ -511,6 +511,11 @@ bool deriveMdNm(Reference* reference, int64_t chrStart, uint64_t pos, uint16_t f
         if (refScratch.size() < fetchLen) {
             refScratch.resize(fetchLen);
         }
+        /* Regenerated MD/NM tags read the reference independently of whether SEQ was
+           reference-coded (e.g. records refused by the encoder's +8 refMaxBase margin
+           or stored raw).  Mark these bases too, or packed-reference sanitization can
+           zero them and the decoder would regenerate different MD/NM values. */
+        reference->updateMatchedGene((uint64_t)aligned, fetchLen);
         reference->getStretchActg(refScratch.data(), fetchLen, (uint64_t)aligned);
         return true;
     };

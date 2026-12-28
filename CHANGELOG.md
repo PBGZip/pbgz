@@ -2,7 +2,7 @@
 
 This document records important changes to the PBGZ project.
 
-## [2.2.0] - 2026-12-16
+## [2.2.0] - 2026-12-28
 
 ### Major Features
 - Added comprehensive SAM and BAM compression support, including reference-based
@@ -82,6 +82,28 @@ This document records important changes to the PBGZ project.
 - Completed third-party attribution and license details in NOTICE, including
   omitted components (Intel ISA-L, libbsc/FC coder sources, CityHash, PPMd,
   cfgpath) and corrected license information for HTSlib and other components.
+
+### Reference Index Support and Packed-Reference Fixes
+- Added CRAM-style reference index support for SAM/BAM compression and
+  decompression: `.fai` indexes for FASTA references and `.fai` + `.gzi`
+  (also accepting the `.gti` spelling) for BGZF-compressed FASTA references.
+- Added the `-X/--index-dir` option to search a dedicated directory for
+  reference indexes. Lookup prefers `ni`, then `fai`; BGZF references require
+  both FAI and GZI and report an error when only one is present.
+- `-N/--ni` now accepts either a native PBGZ `.ni` index or an FAI file. When
+  `-N` is omitted, sibling lookup prefers `<reference>.ni`, then
+  `<reference>.fai` (plus `.gzi` for BGZF).
+- Added demand loading for FAI/GZI references: SAM/BAM decompression and `-n`
+  compression read only the required reference ranges from plain or BGZF FASTA
+  instead of loading the whole FASTA up front.
+- Kept NI and FAI compressed archives byte-identical in both packed-reference
+  and `-n` (unpacked-reference) modes, and ensured either archive can be
+  decompressed with the other index type.
+- Preserved reference bases used to regenerate derived `MD`/`NM` tags when
+  packed-reference sanitization runs, fixing round-trip mismatches for records
+  whose `MD`/`NM` tags are recomputed from the reference.
+- Added FAI/GZI reference index unit tests and improved reference index
+  diagnostics for missing or incomplete `FAI`/`GZI` pairs.
 
 ## [2.1.0] - 2026-01-26
 

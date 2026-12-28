@@ -76,6 +76,9 @@ public:
     /// @brief True when the reference was loaded from an NI index (no FASTA file pass ran).
     bool loadedFromNiFile() const { return loadedFromNi; }
 
+    /// @brief True when the reference was loaded from an FAI/GZI index.
+    bool loadedFromFaiFile() const { return loadedFromFai; }
+
     /* One FASTA record's name, base offset and length in the concatenated reference. */
     struct SequenceSpan {
         std::string name;
@@ -101,6 +104,13 @@ public:
     /// @brief Set a prebuilt NI index to load instead of re-reading the FASTA.
     void setNiFile(const std::string& niFile) { niIndexFile = niFile; }
 
+    /// @brief Set a prebuilt FAI index (CRAM-style) and optional GZI index.
+    void setFaiFile(const std::string& faiFile) { faiIndexFile = faiFile; }
+    void setGziFile(const std::string& gziFile) { gziIndexFile = gziFile; }
+
+    /// @brief Return true when a path holds a FASTA .fai index.
+    static bool isFaiFile(const std::string& file);
+
     /// @brief Demand mode: seek+read the NI squash on demand and skip the whole-payload checksum /
     ///        matched array.  Used when -n (the reference is not packed into the archive).
     void setDemandMode(bool on) { demandMode = on; }
@@ -111,6 +121,9 @@ public:
 
     /// @brief Demand variant: seek+read the squash, read only the metadata (and NI v2 index).
     bool loadFromNiFileDemand(const std::string& niFile);
+
+    /// @brief Demand load backed by a FAI (and GZI for BGZF FASTA) index.
+    bool loadFromFaiFileDemand(const std::string& faiFile, const std::string& gziFile);
 
     /// @brief Return true when a path holds a pbgz NI index.
     static bool isNiFile(const std::string& file);
@@ -238,6 +251,18 @@ private:
 
     // Optional prebuilt index; empty means parse refGeneFile
     std::string niIndexFile;
+    std::string faiIndexFile;
+    std::string gziIndexFile;
+    bool loadedFromFai = false;
+
+    // FAI records in FASTA order, aligned with refSequences.
+    struct FaiSequenceInfo {
+        uint64_t length = 0;
+        uint64_t offset = 0;       // uncompressed byte offset to the first base
+        uint64_t lineBases = 0;    // bases per line
+        uint64_t lineBytes = 0;    // bytes per line including line ending
+    };
+    std::vector<FaiSequenceInfo> faiSequences;
 
     // Buffer for reference gene ACTG encoding
     uint8_t* refGeneSquash;
@@ -253,7 +278,10 @@ private:
         uint64_t stamp = 0;
     };
     struct SquashCacheState {
+        enum class Source { NI_FILE, FAI_FILE };
+        Source source = Source::NI_FILE;
         int fd = -1;
+        BGZF* bgzf = nullptr;
         int64_t squashOffset = 0;
         int64_t squashLen = 0;
         int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per block */
@@ -265,6 +293,11 @@ private:
     };
     std::shared_ptr<SquashCacheState> squashCacheState;
     bool readSquashBytes(int64_t byteOff, size_t len, uint8_t* out);
+    bool loadFromFaiFile(const std::string& faiFile, const std::string& gziFile, bool demand);
+    bool loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t len, uint8_t* out);
+    bool readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint64_t offset,
+                              size_t len, uint8_t* out);
+    bool resolveFaiGziPath();
 
     // One byte per squash byte, set to 1 once covered by a read; written by worker threads.
     std::atomic<uint8_t>* refGeneSquashMatched;

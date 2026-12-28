@@ -32,7 +32,7 @@
 
 ## 支持的数据与子命令
 
-- **输入数据**：FASTQ（纯文本或 `.gz`）、SAM（纯文本或 `.gz`）、BAM（BGZF 或 `.bam.gz`）以及任意二进制文件。参考基因组为 FASTA 或 `.gz` 压缩的 FASTA 文件。
+- **输入数据**：FASTQ（纯文本或 `.gz`）、SAM（纯文本或 `.gz`）、BAM（BGZF 或 `.bam.gz`）以及任意二进制文件。参考基因组为 FASTA 或 `.gz` 压缩的 FASTA 文件。参考索引支持 PBGZ 原生 `.ni` 文件，也支持 CRAM 风格的 `.fai`（BGZF 压缩参考还需 `.gzi`）索引。
 - **子命令**：
   - `compress`：压缩文件为 PBGZ 归档
   - `decompress`：还原原始文件（支持解压为 gzip 或 BAM）
@@ -240,18 +240,32 @@ The -i (index) parameter is only valid for SAM/BAM files.
 
 #### 参考索引（`makeref`）
 
-`pbgz makeref` 从 FASTA/FASTA.gz 文件构建可复用的 `.ni` 参考索引。PBGZ 不会隐式创建参考索引，`--ni` 也不会替代 `-r`；但如果未指定 `--ni`，且 `-r` 指定 FASTA 的同目录下存在 `<reference>.ni`，PBGZ 会自动使用该同目录索引。显式指定的 `--ni` 始终优先。
+`pbgz makeref` 从 FASTA/FASTA.gz 文件构建可复用的 `.ni` 参考索引。PBGZ 也支持读取 CRAM 风格的参考索引：`.fai`，以及参考为 BGZF 压缩时的 `.gzi`（同时兼容 `.gti` 拼写）。PBGZ 不会隐式创建参考索引，`-N` 也不会替代 `-r`；`-r` 始终决定实际使用的参考序列。
+
+索引查找规则：
+
+- **未指定 `-N`/`-X`**：优先查找参考同目录的 `<reference>.ni`；不存在时查找 `<reference>.fai`。如果参考是 BGZF 压缩文件，还必须同时存在对应的 `<reference>.gzi`（或 `.gti`）。
+- **`-N <path>`**：如果路径是有效 NI 文件则使用 NI；否则按 FAI 解析并使用该 FAI。对于 BGZF 参考，会在 FAI 文件同目录查找 GZI 索引；找不到则报错。
+- **`-X <dir>`**：在指定目录中查找索引，优先 `<dir>/<reference>.ni`，找不到再找 `<dir>/<reference>.fai`。对于 BGZF 参考，该目录必须同时存在 FAI 和 GZI，只有其中一个时报错。
+- **按需读取**：SAM/BAM 解压以及使用 `-n` 压缩时，FAI/GZI 会按需从 FASTA/BGZF 文件读取所需参考区间，不会一上来就把整个 FASTA 加载完。相同模式下 NI 与 FAI 生成的归档字节完全一致。
 
 ```bash
-# 构建参考索引
+# 构建并使用 PBGZ 原生 NI 索引
 pbgz makeref reference.fa -o reference.fa.ni
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa -N reference.fa.ni
+pbgz decompress input.sam.pbgz -r reference.fa -N reference.fa.ni -o output.sam
 
-# 在压缩或解压时使用
-pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
-pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sam
+# 使用 CRAM 风格 FAI/GZI 索引（samtools faidx 会生成 .fai；BGZF 参考同时生成 .gzi）
+samtools faidx reference.fa
+pbgz compress input.bam -o input.bam.pbgz -r reference.fa -N reference.fa.fai -n -t 16
+
+# 索引文件放在单独的目录
+pbgz decompress input.bam.pbgz -r reference.fa -X /path/to/indexes -b -o output.bam -t 16
 ```
 
-`-r` 始终决定实际使用的参考序列，`.ni` 文件仅用于避免重新解析 FASTA。如果索引与参考文件名不匹配或校验失败，PBGZ 会给出警告并回退到读取 FASTA。`makeref` 采用两遍流式实现，大参考基因组无需完整加载到内存。
+对于 BGZF 压缩参考（例如 `reference.fa.gz`），执行 `samtools faidx reference.fa.gz` 会生成 `reference.fa.gz.fai` 和 `reference.fa.gz.gzi`。
+
+`-r` 始终决定实际使用的参考序列。`.ni` 文件与参考文件名不匹配或校验失败时会给出警告并回退到读取 FASTA；显式选择的 FAI/GZI 会进行有效性检查，缺少必需的 GZI 索引时报错。`makeref` 采用两遍流式实现，大参考基因组无需完整加载到内存。
 
 #### SAM/BAM 排序
 
@@ -276,7 +290,8 @@ pbgz sort input.sam -b -o sorted.bam
 - `-o, --outfile`: 指定输出文件名（`-` 表示输出到管道）
 - `-O, --outdir`: 指定输出目录
 - `-r, --reference`: 指定参考基因组文件（FASTA/FASTA.gz，基因数据压缩推荐）
-- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`；省略时若参考同目录存在 `<reference>.ni` 会自动使用
+- `-N, --ni`: 使用预构建的 NI 或 FAI 参考索引；仍需提供 `-r`；省略时优先使用参考同目录的 `<reference>.ni`，不存在则使用 `<reference>.fai`（BGZF 参考还需 GZI）
+- `-X, --index-dir`: 指定索引查找目录（未指定 `-N` 时生效）：优先 `<dir>/<reference>.ni`，找不到再找 `<dir>/<reference>.fai`（BGZF 参考还需 GZI）
 - `-n, --refunpack`: 不将压缩后的参考序列打包进归档；解压时需要提供参考基因组
 - `-t, --threads`: 指定线程数（1-1024，默认为CPU核心数）
 - `-l, --level`: 压缩级别（1-9，1最快，9压缩比最好，默认5）
@@ -293,7 +308,8 @@ pbgz sort input.sam -b -o sorted.bam
 - `-o, --outfile`: 指定输出文件名（`-` 表示输出到管道）
 - `-O, --outdir`: 指定输出目录
 - `-r, --reference`: 指定参考基因组文件（某些压缩文件需要）
-- `-N, --ni`: 使用由 `pbgz makeref` 生成的参考索引；仍需提供 `-r`；省略时若参考同目录存在 `<reference>.ni` 会自动使用
+- `-N, --ni`: 使用预构建的 NI 或 FAI 参考索引；仍需提供 `-r`；省略时优先使用参考同目录的 `<reference>.ni`，不存在则使用 `<reference>.fai`（BGZF 参考还需 GZI）
+- `-X, --index-dir`: 指定索引查找目录（未指定 `-N` 时生效）：优先 `<dir>/<reference>.ni`，找不到再找 `<dir>/<reference>.fai`（BGZF 参考还需 GZI）
 - `-p, --position`: 指定基因区域（`chr1:1000-2000`、`chr1:1000`、`chr1:1000-` 或 `chr1`）；返回参考跨度与该区间重叠的记录，需 `.pbgzi` 索引（仅 SAM/BAM 归档）
 - `-z, --gz`: 解压为 gzip 格式
 - `-b, --bam`: 将 SAM 归档解压为 BAM 格式
@@ -372,8 +388,14 @@ pbgz decompress sample.sam.pbgz -p chr20:1000000-2000000 -o region.sam -t 16
 #### 示例4：参考索引
 
 ```bash
+# PBGZ 原生 NI 索引
 pbgz makeref hg38.fa -o hg38.fa.ni -t 16
 pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
+
+# CRAM 风格 FAI 索引（BGZF 参考为 FAI+GZI）
+samtools faidx hg38.fa
+pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa -N hg38.fa.fai -n -t 16
+pbgz decompress sample.bam.pbgz -r hg38.fa -X /path/to/indexes -b -o sample.out.bam -t 16
 ```
 
 ### 性能优化建议
@@ -386,7 +408,7 @@ pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
    - 级别 4-6: 平衡速度和压缩率（推荐）
    - 级别 7-9: 压缩率最高，速度较慢
 3. **多线程**: 根据CPU核心数设置合适的线程数
-4. **复用参考索引**: 使用 `pbgz makeref` 生成一次 `.ni` 文件，之后通过 `--ni` 复用
+4. **复用参考索引**: 使用 `pbgz makeref` 生成一次 `.ni` 文件并通过 `--ni` 复用，或通过 `-N`/`-X` 复用 FAI/GZI 索引（可由 `samtools faidx` 生成）
 5. **选择压缩模式**: 默认 `-m archive` 压缩率最高，`-m fast` 适合更快的 BAM 压缩
 
 #### 解压优化

@@ -75,7 +75,8 @@ static PbgzArg pbgzArgs =
     {'O', "outdir", required_argument, "<outdir> specify output directory for compress/decompress"},
     {'f', "force", no_argument, "force overwrite of output file. use for compress/decompress"},
     {'r', "reference", required_argument, "<FASTA> specify reference gene file (it's not Mandatory). use for compress/decompress"},
-    {'N', "ni", required_argument, "<NI> use an index built by 'pbgz makeref' instead of re-reading the FASTA (default: sibling <reference>.ni if present). -r is still required and decides which reference is used"},
+    {'N', "ni", required_argument, "<INDEX> use a prebuilt NI or FAI index instead of re-reading the FASTA (default: sibling <reference>.ni, then <reference>.fai). -r is still required and decides which reference is used"},
+    {'X', "index-dir", required_argument, "<DIR> directory searched for reference index files: prefer <DIR>/<ref>.ni, then <DIR>/<ref>.fai (and .gzi for BGZF)"},
     {'n', "refunpack", no_argument, "unpack reference to pbgz file, so reference gene is needed when decompress"},
     {'t', "threads", required_argument, "<1-1024> specify number of threads, default is CPUS. use for compress/decompress"},
     {'l', "level", required_argument, "<1-9> specify compress level, default is 5, 1 is fast, 9 is best"},
@@ -92,14 +93,93 @@ static PbgzArg pbgzArgs =
 
 /* A sibling NI index is eligible for implicit selection only when it is a readable regular
    file; an explicit -N path keeps its own existence/error handling. */
+static bool isReadableIndexFile(const std::string& path)
+{
+    return !path.empty() && PathUtil::isFile(path) && PathUtil::fileReadble(path);
+}
+
 static std::string findSiblingNiIndex(const std::string& referencePath)
 {
     if (referencePath.empty()) {
         return std::string();
     }
     const std::string candidate = referencePath + ".ni";
-    if (PathUtil::isFile(candidate) && PathUtil::fileReadble(candidate)) {
+    if (isReadableIndexFile(candidate)) {
         return candidate;
+    }
+    const std::string refName = PathUtil::getFileName(referencePath);
+    std::string stripped;
+    if (PathUtil::suffixCheck(refName, ".gz")) {
+        stripped = refName.substr(0, refName.size() - 3);
+    } else if (PathUtil::suffixCheck(refName, ".gzip")) {
+        stripped = refName.substr(0, refName.size() - 5);
+    } else if (PathUtil::suffixCheck(refName, ".bgz")) {
+        stripped = refName.substr(0, refName.size() - 4);
+    }
+    if (!stripped.empty()) {
+        const std::string alt = PathUtil::getFilePath(referencePath) + stripped + ".ni";
+        if (isReadableIndexFile(alt)) {
+            return alt;
+        }
+    }
+    return std::string();
+}
+
+static std::string joinIndexDir(const std::string& dir, const std::string& name)
+{
+    if (dir.empty()) {
+        return name;
+    }
+    std::filesystem::path p(dir);
+    return (p / name).string();
+}
+
+/* Locate the GZI/GZI-alias matched with a FAI or reference path. */
+static std::string findGziIndexNearFai(const std::string& faiPath, const std::string& refPath)
+{
+    std::vector<std::string> candidates;
+    if (!faiPath.empty()) {
+        std::string base = faiPath;
+        if (PathUtil::suffixCheck(base, ".fai")) {
+            base.resize(base.size() - 4);
+        }
+        candidates.push_back(base + ".gzi");
+        candidates.push_back(base + ".gti");
+        const std::string faiDir = PathUtil::getFilePath(faiPath);
+        const std::string refName = PathUtil::getFileName(refPath);
+        candidates.push_back(faiDir + refName + ".gzi");
+        candidates.push_back(faiDir + refName + ".gti");
+    }
+    if (!refPath.empty()) {
+        candidates.push_back(refPath + ".gzi");
+        candidates.push_back(refPath + ".gti");
+    }
+    for (const std::string& cand : candidates) {
+        if (isReadableIndexFile(cand)) {
+            return cand;
+        }
+    }
+    return std::string();
+}
+
+static std::string findIndexInDir(const std::string& dir, const std::string& refPath,
+                                  const std::string& suffix)
+{
+    const std::string refName = PathUtil::getFileName(refPath);
+    std::vector<std::string> names;
+    names.push_back(refName + suffix);
+    if (PathUtil::suffixCheck(refName, ".gz")) {
+        names.push_back(refName.substr(0, refName.size() - 3) + suffix);
+    } else if (PathUtil::suffixCheck(refName, ".gzip")) {
+        names.push_back(refName.substr(0, refName.size() - 5) + suffix);
+    } else if (PathUtil::suffixCheck(refName, ".bgz")) {
+        names.push_back(refName.substr(0, refName.size() - 4) + suffix);
+    }
+    for (const std::string& name : names) {
+        const std::string cand = joinIndexDir(dir, name);
+        if (isReadableIndexFile(cand)) {
+            return cand;
+        }
     }
     return std::string();
 }
@@ -193,11 +273,133 @@ public:
             parameter.referenceGenic = abspath;
         }
 
-        /* If -N is omitted, use the sibling <reference>.ni when it is a usable file.  -N wins. */
-        if (!parameter.referenceGenic.empty() && parameter.niIndexFile.empty()) {
-            parameter.niIndexFile = findSiblingNiIndex(parameter.referenceGenic);
+        if (!parameter.indexDir.empty()) {
+            parameter.indexDir = PathUtil::getAbsPath(parameter.indexDir);
+        }
+        if (0 != resolveReferenceIndex()) {
+            return -1;
         }
 
+        return 0;
+    }
+
+    /* Select NI/FAI/GZI according to -N, -X and the sibling files beside the reference. */
+    int32_t resolveReferenceIndex()
+    {
+        parameter.faiIndexFile.clear();
+        parameter.gziIndexFile.clear();
+        if (parameter.referenceGenic.empty()) {
+            return 0;
+        }
+        const bool isBgzf = PathUtil::isBgzfFile(parameter.referenceGenic);
+
+        /* Explicit -N wins over -X; classify by content first, then extension. */
+        if (!parameter.niIndexFile.empty()) {
+            const std::string idx = PathUtil::getAbsPath(parameter.niIndexFile);
+            parameter.niIndexFile = idx;
+            if (!PathUtil::fileExists(idx)) {
+                /* Let checkProc report the missing index consistently. */
+                if (PathUtil::suffixCheck(idx, ".fai")) {
+                    parameter.faiIndexFile = idx;
+                    parameter.niIndexFile.clear();
+                }
+                return 0;
+            }
+            if (Reference::isNiFile(idx)) {
+                return 0;
+            }
+            if (!Reference::isFaiFile(idx)) {
+                fprintf(stderr, "Index file(%s) is not a valid NI or FAI index.\n", idx.c_str());
+                return -1;
+            }
+            parameter.niIndexFile.clear();
+            parameter.faiIndexFile = idx;
+            if (isBgzf) {
+                const std::string gzi = findGziIndexNearFai(idx, parameter.referenceGenic);
+                if (gzi.empty()) {
+                    fprintf(stderr, "GZI index not found for BGZF reference %s next to FAI %s.\n",
+                            parameter.referenceGenic.c_str(), idx.c_str());
+                    return -1;
+                }
+                parameter.gziIndexFile = gzi;
+            }
+            return 0;
+        }
+
+        /* -X: look in the specified directory; NI has priority over FAI/GZI. */
+        if (!parameter.indexDir.empty()) {
+            const std::string ni = findIndexInDir(parameter.indexDir, parameter.referenceGenic, ".ni");
+            if (!ni.empty()) {
+                parameter.niIndexFile = ni;
+                return 0;
+            }
+            const std::string fai = findIndexInDir(parameter.indexDir, parameter.referenceGenic, ".fai");
+            if (isBgzf) {
+                const std::string gzi = findIndexInDir(parameter.indexDir, parameter.referenceGenic, ".gzi");
+                const std::string gti = gzi.empty()
+                                            ? findIndexInDir(parameter.indexDir, parameter.referenceGenic, ".gti")
+                                            : gzi;
+                const std::string foundGzi = gzi.empty() ? gti : gzi;
+                if (!fai.empty() && !foundGzi.empty()) {
+                    parameter.faiIndexFile = fai;
+                    parameter.gziIndexFile = foundGzi;
+                    return 0;
+                }
+                if (!fai.empty() || !foundGzi.empty()) {
+                    fprintf(stderr, "For BGZF reference %s, both FAI and GZI are required in %s.\n",
+                            parameter.referenceGenic.c_str(), parameter.indexDir.c_str());
+                    return -1;
+                }
+                return 0;
+            }
+            if (!fai.empty()) {
+                parameter.faiIndexFile = fai;
+            }
+            return 0;
+        }
+
+        /* Default sibling discovery: NI first, then FAI (plus GZI for BGZF). */
+        const std::string ni = findSiblingNiIndex(parameter.referenceGenic);
+        if (!ni.empty()) {
+            parameter.niIndexFile = ni;
+            return 0;
+        }
+        std::vector<std::string> faiCandidates = {
+            parameter.referenceGenic + ".fai",
+        };
+        const std::string refName = PathUtil::getFileName(parameter.referenceGenic);
+        if (PathUtil::suffixCheck(refName, ".gz")) {
+            faiCandidates.push_back(joinIndexDir(PathUtil::getFilePath(parameter.referenceGenic),
+                                                 refName.substr(0, refName.size() - 3) + ".fai"));
+        } else if (PathUtil::suffixCheck(refName, ".gzip")) {
+            faiCandidates.push_back(joinIndexDir(PathUtil::getFilePath(parameter.referenceGenic),
+                                                 refName.substr(0, refName.size() - 5) + ".fai"));
+        } else if (PathUtil::suffixCheck(refName, ".bgz")) {
+            faiCandidates.push_back(joinIndexDir(PathUtil::getFilePath(parameter.referenceGenic),
+                                                 refName.substr(0, refName.size() - 4) + ".fai"));
+        }
+        std::string fai;
+        for (const std::string& cand : faiCandidates) {
+            if (isReadableIndexFile(cand)) {
+                fai = cand;
+                break;
+            }
+        }
+        if (fai.empty()) {
+            return 0;
+        }
+        if (isBgzf) {
+            const std::string gzi = findGziIndexNearFai(fai, parameter.referenceGenic);
+            if (gzi.empty()) {
+                fprintf(stderr, "GZI index not found for BGZF reference %s (FAI %s).\n",
+                        parameter.referenceGenic.c_str(), fai.c_str());
+                return -1;
+            }
+            parameter.faiIndexFile = fai;
+            parameter.gziIndexFile = gzi;
+        } else {
+            parameter.faiIndexFile = fai;
+        }
         return 0;
     }
 
@@ -270,6 +472,18 @@ public:
             return -1;
         }
 
+        if (!parameter.indexDir.empty()) {
+            if (parameter.referenceGenic.empty()) {
+                fprintf(stderr, "-X/--index-dir requires -r: it locates the reference index files.\n");
+                return -1;
+            }
+            if (!PathUtil::isDir(parameter.indexDir)) {
+                fprintf(stderr, "Index directory(%s) is not exists or not a directory.\n",
+                        parameter.indexDir.c_str());
+                return -1;
+            }
+        }
+
         if (!parameter.referenceGenic.empty()) {
             if (!PathUtil::fileExists(parameter.referenceGenic)) {
                 fprintf(stderr, "Reference genic(%s) is not exists.\n", parameter.referenceGenic.c_str());
@@ -291,6 +505,38 @@ public:
             if (!PathUtil::fileExists(parameter.niIndexFile)) {
                 fprintf(stderr, "Index file(%s) is not exists.\n", parameter.niIndexFile.c_str());
                 return -1;
+            }
+        }
+
+        if (!parameter.faiIndexFile.empty()) {
+            if (parameter.referenceGenic.empty()) {
+                fprintf(stderr, "-N with a FAI index requires -r: the FASTA it was built from decides which reference is used.\n");
+                return -1;
+            }
+            if (!PathUtil::fileExists(parameter.faiIndexFile)) {
+                fprintf(stderr, "Index file(%s) is not exists.\n", parameter.faiIndexFile.c_str());
+                return -1;
+            }
+            if (!PathUtil::fileReadble(parameter.faiIndexFile)) {
+                fprintf(stderr, "no permission to access %s.\n", parameter.faiIndexFile.c_str());
+                return -1;
+            }
+            if (PathUtil::isBgzfFile(parameter.referenceGenic)) {
+                if (parameter.gziIndexFile.empty()) {
+                    fprintf(stderr, "GZI index not found for BGZF reference %s (FAI %s).\n",
+                            parameter.referenceGenic.c_str(), parameter.faiIndexFile.c_str());
+                    return -1;
+                }
+                if (!PathUtil::fileExists(parameter.gziIndexFile)) {
+                    fprintf(stderr, "GZI index file(%s) is not exists.\n",
+                            parameter.gziIndexFile.c_str());
+                    return -1;
+                }
+                if (!PathUtil::fileReadble(parameter.gziIndexFile)) {
+                    fprintf(stderr, "no permission to access %s.\n",
+                            parameter.gziIndexFile.c_str());
+                    return -1;
+                }
             }
         }
 
@@ -702,7 +948,7 @@ static std::vector<SubCommand> subCommands = {
     {
         "compress",
         "Compress file to pbgz format",
-        {'h', 'v', 'o', 'O', 'f', 'r', 'N', 'n', 't', 'l', 'm', 'e', 'i', 'g', 'G', 's'},
+        {'h', 'v', 'o', 'O', 'f', 'r', 'N', 'X', 'n', 't', 'l', 'm', 'e', 'i', 'g', 'G', 's'},
         [](PbgzParameter& para) {
             return MemoryUtil::safeNewClass<CompressCmdProc>(para);
         },
@@ -710,7 +956,7 @@ static std::vector<SubCommand> subCommands = {
     {
         "decompress",
         "Decompress file from pbgz file",
-        {'h', 'v', 'o', 'O', 'f', 'r', 'N', 't', 'e', 'p', 'g', 'G', 'z', 'b'},
+        {'h', 'v', 'o', 'O', 'f', 'r', 'N', 'X', 't', 'e', 'p', 'g', 'G', 'z', 'b'},
         [](PbgzParameter& para) {
             return MemoryUtil::safeNewClass<DecompressCmdProc>(para);
         },
@@ -823,12 +1069,15 @@ void printUsage(const std::string& subCommandName = "") {
         } else if (subCommandName == "makeref") {
             fprintf(fp, "\nExample:\n");
             fprintf(fp, "  pbgz makeref ucsc.hg19.fa -o /path/ucsc.hg19.ni\n");
-            fprintf(fp, "  pbgz compress input.sam -o out.pbgz -r ucsc.hg19.fa --ni /path/ucsc.hg19.ni\n\n");
+            fprintf(fp, "  pbgz compress input.sam -o out.pbgz -r ucsc.hg19.fa --ni /path/ucsc.hg19.ni\n");
+            fprintf(fp, "  pbgz decompress input.pbgz -r ucsc.hg19.fa -X /path/indexes/ -o out.sam\n\n");
             fprintf(fp, "The index is never created implicitly, and it never replaces -r:\n");
             fprintf(fp, "-r names the reference; if --ni is omitted, <reference>.ni is used when it\n");
-            fprintf(fp, "exists beside the FASTA, otherwise the FASTA is read directly. The index must\n");
-            fprintf(fp, "carry that same file name and pass its own checksum, otherwise pbgz warns and\n");
-            fprintf(fp, "builds the index from the FASTA, so the reference in use is always the one you chose.\n\n");
+            fprintf(fp, "exists beside the FASTA, otherwise <reference>.fai (plus .gzi for BGZF).\n");
+            fprintf(fp, "-X DIR searches DIR for <reference>.ni first, then FAI/GZI. -N selects an\n");
+            fprintf(fp, "explicit NI or FAI file; an FAI for a BGZF reference needs its GZI index.\n");
+            fprintf(fp, "A broken NI index warns and falls back to the FASTA; FAI/GZI demand-load\n");
+            fprintf(fp, "reference bases instead of reading the whole FASTA up front.\n\n");
         }
     }
 }
@@ -948,6 +1197,10 @@ int main(int argc, char** argv) {
         }
         case 'N':{
             parameter.niIndexFile = optarg;
+            break;
+        }
+        case 'X': {
+            parameter.indexDir = optarg;
             break;
         }
         case 'n': {

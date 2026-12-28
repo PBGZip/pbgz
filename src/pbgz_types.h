@@ -30,7 +30,10 @@ typedef struct PbgzParameter{
     std::string outputDir;   // 
     bool isOverwriteOutFile;         // Whether to force overwrite output file
     std::string referenceGenic;      // Reference genome
-    std::string niIndexFile;         // Prebuilt index, an acceleration aid only
+    std::string niIndexFile;         // Prebuilt NI index, an acceleration aid only
+    std::string faiIndexFile;        // Prebuilt FAI index (CRAM-style)
+    std::string gziIndexFile;        // BGZF GZI index paired with FAI
+    std::string indexDir;            // -X: directory searched for NI/FAI/GZI indexes
     bool isUnpackRef;  
     uint8_t mode;              /* PBGZ_MODE_ARCHIVE or PBGZ_MODE_FAST */
     uint32_t threadNum; 

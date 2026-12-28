@@ -32,7 +32,7 @@
 
 ## Supported Data and Subcommands
 
-- **Input data**: FASTQ (plain or `.gz`), SAM (plain or `.gz`), BAM (BGZF or `.bam.gz`), and arbitrary binary files. Reference genomes are FASTA or `.gz` FASTA files.
+- **Input data**: FASTQ (plain or `.gz`), SAM (plain or `.gz`), BAM (BGZF or `.bam.gz`), and arbitrary binary files. Reference genomes are FASTA or `.gz` FASTA files. Reference indexes can be PBGZ `.ni` files or CRAM-style `.fai` (plus `.gzi` for BGZF-compressed FASTA) indexes.
 - **Subcommands**:
   - `compress` – compress a file into a PBGZ archive
   - `decompress` – restore the original file (including decompression to gzip or BAM)
@@ -240,18 +240,32 @@ The -i (index) parameter is only valid for SAM/BAM files.
 
 #### Reference Index (`makeref`)
 
-`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. PBGZ never creates an index implicitly, and `--ni` does not replace `-r`; however, when `--ni` is omitted and `<reference>.ni` exists next to the FASTA given by `-r`, PBGZ uses that sibling index automatically. An explicit `--ni` always takes precedence.
+`pbgz makeref` builds a reusable `.ni` reference index from a FASTA/FASTA.gz file. PBGZ also reads CRAM-style FASTA indexes: `.fai` and, for BGZF-compressed FASTA, `.gzi` (the `.gti` spelling is also accepted). PBGZ never creates an index implicitly, and `-N` does not replace `-r`; `-r` always selects the reference in use.
+
+Index resolution rules:
+
+- **No `-N` / `-X`**: look for `<reference>.ni` beside the reference first; if absent, look for `<reference>.fai`. For BGZF FASTA, a matching `<reference>.gzi` (or `.gti`) is also required.
+- **`-N <path>`**: if the path is a valid NI file, use NI; otherwise treat it as an FAI file. For a BGZF reference, the GZI index is looked for beside the FAI file; a missing GZI index is an error.
+- **`-X <dir>`**: search the specified directory, preferring `<dir>/<reference>.ni`, then `<dir>/<reference>.fai`. For BGZF FASTA, FAI and GZI must both exist in that directory; if only one is present, the command fails.
+- **Demand loading**: for BAM/SAM decompression and `-n` compression, FAI/GZI indexes load reference ranges from the FASTA/BGZF file on demand instead of reading the whole FASTA up front. NI and FAI produce identical archive bytes for the same mode.
 
 ```bash
-# Build a reference index
+# Build and use the native PBGZ reference index
 pbgz makeref reference.fa -o reference.fa.ni
+pbgz compress input.sam -o input.sam.pbgz -r reference.fa -N reference.fa.ni
+pbgz decompress input.sam.pbgz -r reference.fa -N reference.fa.ni -o output.sam
 
-# Use it during compress or decompress
-pbgz compress input.sam -o input.sam.pbgz -r reference.fa --ni reference.fa.ni
-pbgz decompress input.sam.pbgz -r reference.fa --ni reference.fa.ni -o output.sam
+# Use CRAM-style FAI/GZI indexes (samtools faidx creates .fai; BGZF also gets .gzi)
+samtools faidx reference.fa
+pbgz compress input.bam -o input.bam.pbgz -r reference.fa -N reference.fa.fai -n -t 16
+
+# Keep indexes in a separate directory
+pbgz decompress input.bam.pbgz -r reference.fa -X /path/to/indexes -b -o output.bam -t 16
 ```
 
-`-r` always specifies the reference in use. The `.ni` file only avoids parsing the FASTA again. If the index does not match the reference name or fails its checksum, PBGZ warns and falls back to reading the FASTA. `makeref` uses a two-pass streaming implementation so large references do not need to be held entirely in memory.
+For a BGZF-compressed reference such as `reference.fa.gz`, `samtools faidx reference.fa.gz` creates `reference.fa.gz.fai` and `reference.fa.gz.gzi`.
+
+`-r` always specifies the reference in use. A mismatched or invalid `.ni` file warns and falls back to reading the FASTA; an explicitly selected FAI/GZI pair is validated and a missing required GZI index is an error. `makeref` uses a two-pass streaming implementation so large references do not need to be held entirely in memory.
 
 #### Sort SAM/BAM Files
 
@@ -276,7 +290,8 @@ pbgz sort input.sam -b -o sorted.bam
 - `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (FASTA/FASTA.gz, recommended for genomic data compression)
-- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
+- `-N, --ni`: Use a prebuilt NI or FAI reference index; `-r` is still required. If omitted, a sibling `<reference>.ni` is used when present, otherwise `<reference>.fai` (plus GZI for BGZF)
+- `-X, --index-dir`: Directory searched for reference indexes when `-N` is omitted: prefer `<dir>/<reference>.ni`, then `<dir>/<reference>.fai` (and GZI for BGZF)
 - `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
 - `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
 - `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
@@ -293,7 +308,8 @@ pbgz sort input.sam -b -o sorted.bam
 - `-o, --outfile`: Specify output filename (`-` means output to pipe)
 - `-O, --outdir`: Specify output directory
 - `-r, --reference`: Specify reference genome file (some compressed files require this)
-- `-N, --ni`: Use a reference index built by `pbgz makeref`; `-r` is still required. If omitted, a sibling `<reference>.ni` is picked up automatically when present
+- `-N, --ni`: Use a prebuilt NI or FAI reference index; `-r` is still required. If omitted, a sibling `<reference>.ni` is used when present, otherwise `<reference>.fai` (plus GZI for BGZF)
+- `-X, --index-dir`: Directory searched for reference indexes when `-N` is omitted: prefer `<dir>/<reference>.ni`, then `<dir>/<reference>.fai` (and GZI for BGZF)
 - `-p, --position`: Specify genomic region (`chr1:1000-2000`, `chr1:1000`, `chr1:1000-`, or `chr1`); returns records whose reference span overlaps the interval, requires `.pbgzi` index (SAM/BAM archives only)
 - `-z, --gz`: Decompress to gzip format
 - `-b, --bam`: Decompress SAM archive to BAM format
@@ -374,8 +390,14 @@ pbgz decompress sample.sam.pbgz -p chr20:1000000-2000000 -o region.sam -t 16
 #### Example 4: Reference Index
 
 ```bash
+# Native PBGZ NI index
 pbgz makeref hg38.fa -o hg38.fa.ni -t 16
 pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
+
+# CRAM-style FAI (or FAI+GZI for BGZF) index
+samtools faidx hg38.fa
+pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa -N hg38.fa.fai -n -t 16
+pbgz decompress sample.bam.pbgz -r hg38.fa -X /path/to/indexes -b -o sample.out.bam -t 16
 ```
 
 ### Performance Optimization Tips
@@ -388,7 +410,7 @@ pbgz compress sample.bam -o sample.bam.pbgz -r hg38.fa --ni hg38.fa.ni -t 16
    - Level 4-6: Balance speed and compression ratio (recommended)
    - Level 7-9: Highest compression ratio, slower speed
 3. **Multi-threading**: Set appropriate thread count based on number of CPU cores
-4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`
+4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`, or reuse a FAI/GZI index (`samtools faidx`) with `-N` or `-X`
 5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker BAM compression
 
 #### Decompression Optimization
