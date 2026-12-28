@@ -300,18 +300,27 @@ private:
     bool readErrReported = false;
     std::string serialErr;             /* serial zlib fallback failure detail */
     std::vector<uint8_t> probeBuf;     /* stream head read once for the probe */
+    std::vector<uint8_t> readCache;    /* coalesce tiny BAM record reads from the parallel decoder */
+    size_t readCachePos = 0;
+    size_t readCacheLen = 0;
 };
 
 class BlockWriter;
 class PbgzBlockWriter;
 
 /*
- * BGZF inflate workers on the compression read path: one per six coding threads,
- * rounded up (at least one).
+ * BGZF inflate workers on the compression read path.
+ *
+ * One libdeflate inflate worker sustains ~665 MB/s through the parallel BGZF
+ * pipeline on the reference host, while the fastest BAM coder configuration
+ * consumes ~27 MB/s per coding thread. One inflate worker per 12 coding
+ * threads (rounded up, at least one) leaves roughly 2x headroom for bursts and
+ * pipeline copies without adding excess threads to the scheduler:
+ *   t=8 -> 1, t=16 -> 2, t=32 -> 3.
  */
 inline uint32_t bamInflateThreadNum(uint32_t threadNum)
 {
-    return (threadNum > 0) ? ((threadNum + 5) / 6) : 1;
+    return (threadNum > 0) ? ((threadNum + 11) / 12) : 1;
 }
 
 /*

@@ -10,6 +10,7 @@
  */
 
 #include "block_wrapper.h"
+#include "bgzf_codec.h"
 #include "profile_stats.h"
 #include "log/logger.h"
 #include "pbgz_types.h"
@@ -825,9 +826,28 @@ size_t BamGzBlockReader::readBamBytes(void* dst, size_t n) {
     }
 
     if (parMode) {
-        const size_t got = bgzfPar.read(dst, n);
-        if (got == 0 && bgzfPar.failed()) {
-            reportReadError(n, got, bgzfPar.errorText());
+        if (readCache.empty()) {
+            readCache.resize(1u << 20);
+        }
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            if (readCachePos < readCacheLen) {
+                const size_t take = std::min(n - got, readCacheLen - readCachePos);
+                memcpy(out + got, readCache.data() + readCachePos, take);
+                readCachePos += take;
+                got += take;
+                continue;
+            }
+            const size_t fill = bgzfPar.read(readCache.data(), readCache.size());
+            readCachePos = 0;
+            readCacheLen = fill;
+            if (fill == 0) {
+                if (bgzfPar.failed()) {
+                    reportReadError(n, got, bgzfPar.errorText());
+                }
+                break;
+            }
         }
         return got;
     }
@@ -1314,6 +1334,43 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
             recordCorrupt = true;
             break;
         }
+        if (structMode) {
+            /* Read record bytes straight into the output block instead of staging
+               them in recBuf and copying again. Raw record bytes only
+               ([u32 size][record]); column parsing is deferred to the worker. */
+            if (outLen + 4 + (size_t)blockSize > blockPtr->getBufferSize()) {
+                if (0 != blockPtr->ensureCapacity(outLen + 4 + (size_t)blockSize)) {
+                    break;
+                }
+                out = blockPtr->getBuffer();
+            }
+            uint8_t* recDst = out + outLen + 4;
+            if (readBamBytes(recDst, (size_t)blockSize) != (size_t)blockSize) {
+                /* A record that stops before its declared length is truncated input, not EOF. */
+                recordTruncated = true;
+                break;
+            }
+            /* l_seq is the fixed field of the 32-byte BAM core at offset 16. */
+            int32_t directSeqLen = 0;
+            if (blockSize >= 20) {
+                const uint8_t* pCore = recDst + 16;
+                directSeqLen = bamI32(pCore);
+                if (directSeqLen < 0) {
+                    directSeqLen = 0;
+                }
+            }
+            if (reads > 0 && blockMaxBases > 0 &&
+                (uint64_t)blockBases + (uint64_t)(directSeqLen > 0 ? (uint32_t)directSeqLen : 0) > blockMaxBases) {
+                pendingBamRecord.assign(recDst, recDst + (size_t)blockSize);
+                break;
+            }
+            memcpy(out + outLen, &blockSize, 4);
+            outLen += 4 + (size_t)blockSize;
+            blockBases += (uint64_t)(directSeqLen > 0 ? (uint32_t)directSeqLen : 0);
+            ++reads;
+            lastBlockHasData = true;
+            continue;
+        }
         recBuf.resize((size_t)blockSize);
         if (readBamBytes(recBuf.data(), recBuf.size()) != recBuf.size()) {
             /* A record that stops before its declared length is truncated input, not EOF. */
@@ -1328,28 +1385,6 @@ int64_t BamBlockReader::readBlock(RoughIOBlock* blockPtr, BlockType /*fileType*/
             if (seqLen < 0) {
                 seqLen = 0;
             }
-        }
-        if (structMode) {
-            if (reads > 0 && blockMaxBases > 0 &&
-                (uint64_t)blockBases + (uint64_t)(seqLen > 0 ? (uint32_t)seqLen : 0) > blockMaxBases) {
-                pendingBamRecord.assign(recBuf.begin(), recBuf.end());
-                break;
-            }
-            /* Raw record bytes only ([u32 size][record]); column parsing is deferred to the worker. */
-            if (outLen + 4 + (size_t)blockSize > blockPtr->getBufferSize()) {
-                if (0 != blockPtr->ensureCapacity(outLen + 4 + (size_t)blockSize)) {
-                    break;
-                }
-                out = blockPtr->getBuffer();
-            }
-            memcpy(out + outLen, &blockSize, 4);
-            outLen += 4;
-            memcpy(out + outLen, recBuf.data(), (size_t)blockSize);
-            outLen += (size_t)blockSize;
-            blockBases += (uint64_t)(seqLen > 0 ? (uint32_t)seqLen : 0);
-            ++reads;
-            lastBlockHasData = true;
-            continue;
         }
 
         if (rawThisBlock) {
@@ -2117,11 +2152,17 @@ namespace {
 const size_t kBgzfBlockBytes = 65536;
 
 /*
- * libdeflate compressors are reusable but not thread-safe, so each deflate worker
- * thread keeps its own instance.  Level 6 matches zlib's Z_DEFAULT_COMPRESSION.
+ * Reusable deflater state per worker thread. The selected backend is not
+ * thread-safe, so each deflate worker keeps its own instance.
+ * libdeflate level 6 matches zlib's Z_DEFAULT_COMPRESSION; ISA-L supports
+ * levels 0-3. For the decompression-to-BAM path, prioritize speed over the
+ * produced BAM's BGZF size, so use ISA-L level 0 (fastest).
  */
+#if PBGZ_BGZF_USE_ISAL
+const int kIsalBgzfCompressLevel = 0;
+struct BgzfDeflater {};
+#else
 const int kBgzfCompressLevel = 6;
-
 struct BgzfDeflater {
     libdeflate_compressor* compressor;
     BgzfDeflater() : compressor(libdeflate_alloc_compressor(kBgzfCompressLevel)) {}
@@ -2131,13 +2172,40 @@ struct BgzfDeflater {
         }
     }
 };
+#endif
 
 /*
  * Deflate one chunk into a complete BGZF block (gzip header with "BC" extra field, deflate payload, crc32/isize trailer).
- * Each worker thread reuses its own libdeflate compressor across blocks.
+ * Each worker thread reuses its own deflater state across blocks.
  */
 int32_t bgzfCompressBlock(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out)
 {
+#if PBGZ_BGZF_USE_ISAL
+    /* Raw-deflate worst-case bound: an all-stored stream adds at most 5 bytes
+       per 65535-byte stored block, plus headroom for the final block header. */
+    const size_t bound = srcLen + 5u * ((srcLen + 65534u) / 65535u) + 64u;
+    out.resize(18 + bound + 8);
+    struct isal_zstream stream;
+    isal_deflate_stateless_init(&stream);
+    stream.level = kIsalBgzfCompressLevel;
+    stream.next_in = const_cast<uint8_t*>(src);
+    stream.avail_in = (uint32_t)srcLen;
+    stream.next_out = out.data() + 18;
+    stream.avail_out = (uint32_t)bound;
+    stream.gzip_flag = ISAL_DEFLATE;
+    stream.flush = NO_FLUSH;
+    const int rc = isal_deflate_stateless(&stream);
+    if (rc != COMP_OK) {
+        LOG_ERROR("BamWriter: ISA-L deflate block failed (rc=%d).", rc);
+        return -1;
+    }
+    const size_t compLen = (size_t)(stream.next_out - (out.data() + 18));
+    if (compLen == 0 || compLen > bound) {
+        LOG_ERROR("BamWriter: ISA-L deflate returned invalid size %zu.", compLen);
+        return -1;
+    }
+    const uint32_t crc = crc32_gzip_refl(0, src, (uint64_t)srcLen);
+#else
     thread_local BgzfDeflater deflater;
     if (deflater.compressor == nullptr) {
         LOG_ERROR("BamWriter: libdeflate_alloc_compressor failed.");
@@ -2155,6 +2223,7 @@ int32_t bgzfCompressBlock(const uint8_t* src, size_t srcLen, std::vector<uint8_t
     }
 
     const uint32_t crc = (uint32_t)libdeflate_crc32(0, src, srcLen);
+#endif
     const uint32_t total = (uint32_t)(18 + compLen + 8);
     const uint8_t header[18] = {
         0x1f, 0x8b, 0x08, 0x04,          /* gzip magic + deflate + FEXTRA */
