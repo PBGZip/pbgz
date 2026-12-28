@@ -11,8 +11,14 @@
 
 #include <algorithm>   /* std::sort */
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <cstdio>      /* rename/remove */
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
 #include <sys/stat.h>  /* stat/chmod */
 #include <fcntl.h>     /* open */
 #include <unistd.h>    /* getpid */
@@ -124,6 +130,91 @@ bool parseFastaChunks(IOReader* reader, HeaderFn onHeader, SequenceFn onSequence
     return true;
 }
 
+struct FaiRecord {
+    std::string name;
+    uint64_t length = 0;
+    uint64_t offset = 0;
+    uint64_t lineBases = 0;
+    uint64_t lineBytes = 0;
+};
+
+static bool parseFaiU64(const std::string& token, uint64_t& value)
+{
+    if (token.empty() || token[0] == '-') {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(token.c_str(), &end, 10);
+    if (errno == ERANGE || end == token.c_str() || end == nullptr || *end != '\0') {
+        return false;
+    }
+    value = (uint64_t)v;
+    return true;
+}
+
+/* Parse a samtools/htslib .fai: name, sequence length (bases), byte offset to the
+   first base, bases per line, bytes per line (line ending included).  The offset is
+   an absolute uncompressed FASTA offset even for BGZF references, so random access
+   goes through bgzf_useek() with the .gzi index loaded. */
+static bool parseFaiFile(const std::string& path, std::vector<FaiRecord>& records,
+                         std::string& why)
+{
+    records.clear();
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        why = "cannot be opened";
+        return false;
+    }
+    std::string line;
+    size_t lineNo = 0;
+    while (std::getline(in, line)) {
+        ++lineNo;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+        std::istringstream iss(line);
+        std::string name;
+        std::string tokLen, tokOff, tokLineBases, tokLineBytes;
+        if (!(iss >> name >> tokLen >> tokOff >> tokLineBases >> tokLineBytes)) {
+            why = "line " + std::to_string(lineNo) + " has fewer than 5 columns";
+            return false;
+        }
+        FaiRecord rec;
+        rec.name = name;
+        if (!parseFaiU64(tokLen, rec.length) ||
+            !parseFaiU64(tokOff, rec.offset) ||
+            !parseFaiU64(tokLineBases, rec.lineBases) ||
+            !parseFaiU64(tokLineBytes, rec.lineBytes)) {
+            why = "line " + std::to_string(lineNo) + " has an invalid number";
+            return false;
+        }
+        if (rec.length > 0) {
+            if (rec.lineBases == 0 || rec.lineBytes == 0 || rec.lineBytes < rec.lineBases) {
+                why = "line " + std::to_string(lineNo) + " has an invalid line layout";
+                return false;
+            }
+        }
+        records.push_back(std::move(rec));
+    }
+    if (records.empty()) {
+        why = "contains no sequence entries";
+        return false;
+    }
+    return true;
+}
+
+static std::string gziPathFromFai(const std::string& faiFile)
+{
+    if (PathUtil::suffixCheck(faiFile, ".fai")) {
+        return faiFile.substr(0, faiFile.size() - 4);
+    }
+    return faiFile;
+}
+
 } // namespace
 
 Reference::Reference(const std::string& fastaName, uint32_t threadNum, ChecksumType checksumType)
@@ -162,6 +253,10 @@ int32_t Reference::referencCheck() {
 }
 
 Reference::SquashCacheState::~SquashCacheState() {
+    if (bgzf != nullptr) {
+        bgzf_close(bgzf);
+        bgzf = nullptr;
+    }
     if (fd >= 0) {
         close(fd);
         fd = -1;
@@ -474,6 +569,307 @@ bool Reference::loadFromNiFileDemand(const std::string& niFile) {
             niFile.c_str(), refGeneFile.c_str(), (long long)(squashLen >> 20),
             (long long)((squashCacheState ? squashCacheState->blockBytes : 0) >> 20));
     return true;
+}
+
+bool Reference::resolveFaiGziPath() {
+    if (!gziIndexFile.empty()) {
+        return PathUtil::isFile(gziIndexFile) && PathUtil::fileReadble(gziIndexFile);
+    }
+    std::vector<std::string> candidates;
+    if (!faiIndexFile.empty()) {
+        const std::string base = gziPathFromFai(faiIndexFile);
+        candidates.push_back(base + ".gzi");
+        candidates.push_back(base + ".gti");
+        const std::string faiDir = PathUtil::getFilePath(faiIndexFile);
+        const std::string refName = PathUtil::getFileName(refGeneFile);
+        candidates.push_back(faiDir + refName + ".gzi");
+        candidates.push_back(faiDir + refName + ".gti");
+    }
+    if (!refGeneFile.empty()) {
+        candidates.push_back(refGeneFile + ".gzi");
+        candidates.push_back(refGeneFile + ".gti");
+    }
+    for (const std::string& cand : candidates) {
+        if (PathUtil::isFile(cand) && PathUtil::fileReadble(cand)) {
+            gziIndexFile = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Reference::loadFromFaiFileDemand(const std::string& faiFile, const std::string& gziFile) {
+    return loadFromFaiFile(faiFile, gziFile, true);
+}
+
+bool Reference::loadFromFaiFile(const std::string& faiFile, const std::string& gziFile, bool demand) {
+    std::vector<FaiRecord> records;
+    std::string why;
+    if (!parseFaiFile(faiFile, records, why)) {
+        LOG_ERROR("FAI index %s is unusable: %s", faiFile.c_str(), why.c_str());
+        return false;
+    }
+    /* FAI files list contigs in FASTA order; sorting by offset keeps that order even
+       for hand-edited indexes and makes the concatenated base layout deterministic. */
+    std::stable_sort(records.begin(), records.end(),
+                     [](const FaiRecord& a, const FaiRecord& b) { return a.offset < b.offset; });
+
+    refSequences.clear();
+    faiSequences.clear();
+    uint64_t baseCount = 0;
+    for (const FaiRecord& rec : records) {
+        if (baseCount > std::numeric_limits<uint64_t>::max() - rec.length) {
+            LOG_ERROR("FAI index %s overflows the total reference length", faiFile.c_str());
+            return false;
+        }
+        refSequences.emplace_back(rec.name, baseCount, rec.length);
+        FaiSequenceInfo info;
+        info.length = rec.length;
+        info.offset = rec.offset;
+        info.lineBases = rec.lineBases;
+        info.lineBytes = rec.lineBytes;
+        faiSequences.push_back(info);
+        baseCount += rec.length;
+    }
+    if (baseCount == 0) {
+        LOG_ERROR("FAI index %s describes an empty reference", faiFile.c_str());
+        return false;
+    }
+
+    const bool isGz = PathUtil::isGzFile(refGeneFile);
+    const bool isBgzf = isGz && PathUtil::isBgzfFile(refGeneFile);
+    if (isGz && !isBgzf) {
+        LOG_ERROR("FAI random access requires a plain FASTA or BGZF-compressed FASTA, "
+                  "but %s is a regular gzip file", refGeneFile.c_str());
+        return false;
+    }
+
+    auto st = std::make_shared<SquashCacheState>();
+    st->source = SquashCacheState::Source::FAI_FILE;
+    st->squashLen = (int64_t)((baseCount + 3) / 4);
+    faiIndexFile = faiFile;
+    gziIndexFile = gziFile;
+
+    if (isBgzf) {
+        if (!resolveFaiGziPath()) {
+            LOG_ERROR("GZI index not found for BGZF reference %s (FAI %s)",
+                      refGeneFile.c_str(), faiFile.c_str());
+            return false;
+        }
+        st->bgzf = bgzf_open(refGeneFile.c_str(), "rb");
+        if (st->bgzf == nullptr) {
+            LOG_ERROR("Failed to open BGZF reference FASTA: %s", refGeneFile.c_str());
+            return false;
+        }
+        if (bgzf_compression(st->bgzf) != 2) {
+            LOG_ERROR("Reference is not BGZF-compressed: %s", refGeneFile.c_str());
+            return false;
+        }
+        if (bgzf_index_load(st->bgzf, gziIndexFile.c_str(), nullptr) != 0) {
+            LOG_ERROR("Failed to load GZI index %s for %s",
+                      gziIndexFile.c_str(), refGeneFile.c_str());
+            return false;
+        }
+    } else {
+        gziIndexFile.clear();
+        st->fd = open(refGeneFile.c_str(), O_RDONLY);
+        if (st->fd < 0) {
+            LOG_ERROR("Failed to open reference FASTA: %s", refGeneFile.c_str());
+            return false;
+        }
+    }
+
+    if (demand) {
+        squashCacheState = st;
+        refGeneSquash = nullptr;
+        refGeneSquashlen = st->squashLen;
+        loadedFromFai = true;
+        loadedFromNi = false;
+        fastaLength = PathUtil::getFileSize(refGeneFile);
+        fastaChecksum.clear();
+        const std::string gziNote = isBgzf ? (", GZI " + gziIndexFile) : std::string();
+        fprintf(stderr, "Using index %s for reference %s (FAI%s demand read, %lld MB squash, %lld MB blocks).\n",
+                faiFile.c_str(), refGeneFile.c_str(), gziNote.c_str(),
+                (long long)(st->squashLen >> 20), (long long)(st->blockBytes >> 20));
+        return true;
+    }
+
+    /* Non-demand path (reference packed into the archive or FASTQ mapping index):
+       fill the full squash via FAI blocks, then compute the FASTA checksum in the
+       background exactly like initSquashFromFasta(). */
+    MemoryUtil::safeFree(refGeneSquash);
+    refGeneSquash = MemoryUtil::safeAlloc<uint8_t>((size_t)st->squashLen);
+    if (refGeneSquash == nullptr) {
+        LOG_ERROR("Not enough memory for the reference squash (%lld bytes)",
+                  (long long)st->squashLen);
+        return false;
+    }
+    for (int64_t off = 0; off < st->squashLen; off += st->blockBytes) {
+        const size_t blen = (size_t)std::min<int64_t>(st->blockBytes, st->squashLen - off);
+        if (!loadFaiSquashBlock(*st, off, blen, refGeneSquash + off)) {
+            MemoryUtil::safeFree(refGeneSquash);
+            refGeneSquashlen = 0;
+            LOG_ERROR("Failed to load reference squash from FAI %s at offset %lld",
+                      faiFile.c_str(), (long long)off);
+            return false;
+        }
+    }
+    refGeneSquashlen = st->squashLen;
+    loadedFromFai = true;
+    loadedFromNi = false;
+    fastaLength = PathUtil::getFileSize(refGeneFile);
+    checksumJob = std::make_shared<ChecksumJob>();
+    {
+        const std::string input = refGeneFile;
+        const ChecksumType type = fastaChecksumType;
+        std::shared_ptr<ChecksumJob> job = checksumJob;
+        job->thread = std::thread([job, input, type]() {
+            calculateReferenceChecksum(input, type, job->value, job->len);
+        });
+    }
+    const std::string gziNote = isBgzf ? (", GZI " + gziIndexFile) : std::string();
+    fprintf(stderr, "Using index %s for reference %s (FAI%s, %lld MB squash).\n",
+            faiFile.c_str(), refGeneFile.c_str(), gziNote.c_str(),
+            (long long)(st->squashLen >> 20));
+    return true;
+}
+
+bool Reference::readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint64_t offset,
+                                     size_t len, uint8_t* out) {
+    if (len == 0) {
+        return true;
+    }
+    if (seqIndex >= faiSequences.size() || seqIndex >= refSequences.size() || out == nullptr) {
+        return false;
+    }
+    const FaiSequenceInfo& fi = faiSequences[seqIndex];
+    if (fi.lineBases == 0 || fi.lineBytes < fi.lineBases ||
+        offset > fi.length || (uint64_t)len > fi.length - offset) {
+        return false;
+    }
+    const uint64_t firstLine = offset / fi.lineBases;
+    const uint64_t lastPos = offset + (uint64_t)len - 1;
+    const uint64_t lastLine = lastPos / fi.lineBases;
+    const __uint128_t start128 = (__uint128_t)fi.offset +
+                                 (__uint128_t)firstLine * fi.lineBytes +
+                                 (offset % fi.lineBases);
+    const __uint128_t end128 = (__uint128_t)fi.offset +
+                               (__uint128_t)lastLine * fi.lineBytes +
+                               (lastPos % fi.lineBases) + 1;
+    if (end128 <= start128 || end128 > (uint64_t)std::numeric_limits<int64_t>::max() ||
+        end128 - start128 > (uint64_t)std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    const uint64_t startByte = (uint64_t)start128;
+    const size_t rawLen = (size_t)(end128 - start128);
+    std::vector<uint8_t> raw(rawLen);
+    if (st.bgzf != nullptr) {
+        if (bgzf_useek(st.bgzf, (off_t)startByte, SEEK_SET) != 0) {
+            return false;
+        }
+        size_t done = 0;
+        while (done < rawLen) {
+            const ssize_t n = bgzf_read(st.bgzf, raw.data() + done, rawLen - done);
+            if (n <= 0) {
+                return false;
+            }
+            done += (size_t)n;
+        }
+    } else {
+        if (st.fd < 0) {
+            return false;
+        }
+        size_t done = 0;
+        while (done < rawLen) {
+            const ssize_t n = pread(st.fd, raw.data() + done, rawLen - done,
+                                    (off_t)(startByte + done));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (n == 0) {
+                return false;
+            }
+            done += (size_t)n;
+        }
+    }
+    /* The FAI offset spans complete FASTA lines; remove CR/LF so out holds exactly
+       the requested contiguous bases. */
+    size_t outN = 0;
+    for (uint8_t c : raw) {
+        if (c == '\n' || c == '\r') {
+            continue;
+        }
+        if (outN >= len) {
+            return false;
+        }
+        out[outN++] = c;
+    }
+    return outN == len;
+}
+
+bool Reference::loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t len,
+                                   uint8_t* out) {
+    if (len == 0 || byteOff < 0 || out == nullptr ||
+        faiSequences.size() != refSequences.size() || refSequences.empty()) {
+        return false;
+    }
+    const uint64_t baseStart = (uint64_t)byteOff * 4;
+    const uint64_t totalBases = refSequences.back().offset + refSequences.back().length;
+    if (baseStart >= totalBases) {
+        return false;
+    }
+    uint64_t basesN = std::min<uint64_t>((uint64_t)len * 4, totalBases - baseStart);
+    if (basesN > (uint64_t)std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    std::vector<uint8_t> bases((size_t)basesN);
+    size_t lo = 0, hi = refSequences.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (refSequences[mid].offset <= baseStart) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return false;
+    }
+    size_t seqIndex = lo - 1;
+    size_t done = 0;
+    uint64_t pos = baseStart;
+    while (done < bases.size()) {
+        if (seqIndex >= refSequences.size()) {
+            return false;
+        }
+        const SequenceSpan& span = refSequences[seqIndex];
+        const uint64_t spanEnd = span.offset + span.length;
+        if (pos < span.offset) {
+            return false;
+        }
+        if (pos >= spanEnd) {
+            ++seqIndex;
+            continue;
+        }
+        const uint64_t local = pos - span.offset;
+        const size_t take = (size_t)std::min<uint64_t>(
+            (uint64_t)(bases.size() - done), span.length - local);
+        if (take == 0) {
+            ++seqIndex;
+            continue;
+        }
+        if (!readFaiSequenceRange(st, seqIndex, local, take, bases.data() + done)) {
+            return false;
+        }
+        done += take;
+        pos += take;
+        ++seqIndex;
+    }
+    const int64_t written = actgSquash(bases.data(), (int64_t)bases.size(), out);
+    return written == (int64_t)len;
 }
 
 bool Reference::initSquashFromFasta() {
@@ -1165,6 +1561,12 @@ bool Reference::isNiFile(const std::string& file) {
             0 == memcmp(head + magicLen + 3, "ni2", 3));
 }
 
+bool Reference::isFaiFile(const std::string& file) {
+    std::vector<FaiRecord> records;
+    std::string why;
+    return parseFaiFile(file, records, why);
+}
+
 bool Reference::makeIndex() {
     Timer cost_ms(true);
     BaseGroupHash *bgHash;
@@ -1205,6 +1607,14 @@ bool Reference::loadSquashAndMatched() {
     if (!niIndexFile.empty()) {
         squashReady = demandMode ? loadFromNiFileDemand(niIndexFile)
                                  : loadFromNiFile(niIndexFile);
+    }
+    if (!squashReady && !faiIndexFile.empty()) {
+        /* FAI/GZI selected explicitly or by discovery: a broken pair is an error
+           rather than a silent full-FASTA load. */
+        squashReady = loadFromFaiFile(faiIndexFile, gziIndexFile, demandMode);
+        if (!squashReady) {
+            return false;
+        }
     }
     if (!squashReady) {
         squashReady = initSquashFromFasta();
@@ -1672,15 +2082,23 @@ void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
 bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
 {
     PBGZ_PROF_SCOPE(pbgzprof::REF_DEMAND);
-    if (!squashCacheState || squashCacheState->fd < 0 || out == nullptr || byteOff < 0 ||
+    if (!squashCacheState || out == nullptr || byteOff < 0 ||
         len == 0 || byteOff + (int64_t)len > squashCacheState->squashLen) {
         return false;
     }
     SquashCacheState& st = *squashCacheState;
+    if (st.source == SquashCacheState::Source::NI_FILE && st.fd < 0) {
+        return false;
+    }
+    if (st.source == SquashCacheState::Source::FAI_FILE) {
+        if (st.bgzf == nullptr && st.fd < 0) {
+            return false;
+        }
+    }
     /* Per-thread last block: a thread reads its records in coordinate order, so almost
        every call hits this and takes no lock. */
     struct TlsBlock {
-        int fd = -1;
+        const SquashCacheState* owner = nullptr;
         uint64_t bi = UINT64_MAX;
         std::vector<uint8_t> data;
     };
@@ -1691,7 +2109,7 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
         const uint64_t bi = (uint64_t)(abs / st.blockBytes);
         const size_t inBlock = (size_t)(abs % st.blockBytes);
         const size_t take = std::min<size_t>(len - done, (size_t)st.blockBytes - inBlock);
-        if (tls.fd != st.fd || tls.bi != bi) {
+        if (tls.owner != &st || tls.bi != bi) {
             std::lock_guard<std::mutex> lock(st.mutex);
             auto it = st.blocks.find(bi);
             if (it == st.blocks.end()) {
@@ -1703,8 +2121,14 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
                 const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
                 SquashBlock blk;
                 blk.data.resize(blen);
-                if (pread(st.fd, blk.data.data(), blen, st.squashOffset + blockStart) !=
-                    (ssize_t)blen) {
+                bool loaded = false;
+                if (st.source == SquashCacheState::Source::FAI_FILE) {
+                    loaded = loadFaiSquashBlock(st, blockStart, blen, blk.data.data());
+                } else {
+                    loaded = pread(st.fd, blk.data.data(), blen, st.squashOffset + blockStart) ==
+                             (ssize_t)blen;
+                }
+                if (!loaded) {
                     return false;
                 }
                 blk.stamp = ++st.clock;
@@ -1722,7 +2146,7 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
                 it->second.stamp = ++st.clock;
             }
             tls.data = it->second.data;
-            tls.fd = st.fd;
+            tls.owner = &st;
             tls.bi = bi;
         }
         std::memcpy(out + done, tls.data.data() + inBlock, take);

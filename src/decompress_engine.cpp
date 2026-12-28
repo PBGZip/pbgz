@@ -218,6 +218,8 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         return false;
     }
     pRefGene->setNiFile(parameter.niIndexFile);
+    pRefGene->setFaiFile(parameter.faiIndexFile);
+    pRefGene->setGziFile(parameter.gziIndexFile);
     /* SAM/BAM need only the reference base sequence, so skip the read-mapping index;
        the type comes from srcFileType, defaulting conservatively to unknown. */
     BlockType srcType = TYPE_UNKNOW;
@@ -242,9 +244,14 @@ bool DecompressEngine::initRefGene(PbgzBlockReader* blockReader) {
         return false;
     }
 
-    /* Verify the supplied FASTA when the file carries a checksum.  NI-backed
-       references were already verified by the NI payload checksum. */
-    if (!expectedRefeHash.empty() && !pRefGene->loadedFromNiFile()) {
+    /* Verify the supplied FASTA when the file carries a checksum.  An NI reference is
+       already covered by the NI payload checksum.  A demand-loaded FAI reference has
+       no whole-FASTA checksum pass (that would defeat the on-demand load), while a
+       full FAI-backed load still verifies the checksum. */
+    const bool skipChecksumByDemandFai =
+        pRefGene->loadedFromFaiFile() && pRefGene->isDemandMode();
+    if (!expectedRefeHash.empty() && !pRefGene->loadedFromNiFile() &&
+        !skipChecksumByDemandFai) {
         const std::string actualRefeHash = pRefGene->getFastaChecksum();
         if (actualRefeHash.empty() || actualRefeHash != expectedRefeHash) {
             printFastqFileNotMatchInfo(metaRefe);

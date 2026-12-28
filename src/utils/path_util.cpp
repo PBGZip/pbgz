@@ -211,6 +211,46 @@ namespace PathUtil {
         return false;
     }
 
+    bool isBgzfFile(const std::string& fileName) {
+        FILE* fp = fopen(fileName.c_str(), "rb");
+        if (fp == nullptr) {
+            return false;
+        }
+        uint8_t head[12] = {0};
+        const size_t got = fread(head, 1, sizeof(head), fp);
+        if (got != sizeof(head) || head[0] != 0x1f || head[1] != 0x8b ||
+            head[2] != 8 || (head[3] & 0x04) == 0) {
+            fclose(fp);
+            return false;
+        }
+        const uint16_t xlen = (uint16_t)head[10] | ((uint16_t)head[11] << 8);
+        if (xlen < 6) {
+            fclose(fp);
+            return false;
+        }
+        std::vector<uint8_t> extra(xlen);
+        const size_t gotExtra = fread(extra.data(), 1, xlen, fp);
+        fclose(fp);
+        if (gotExtra != xlen) {
+            return false;
+        }
+        size_t off = 0;
+        while (off + 4 <= extra.size()) {
+            const uint8_t si1 = extra[off];
+            const uint8_t si2 = extra[off + 1];
+            const uint16_t slen = (uint16_t)extra[off + 2] | ((uint16_t)extra[off + 3] << 8);
+            off += 4;
+            if (slen > extra.size() - off) {
+                return false;
+            }
+            if (si1 == 'B' && si2 == 'C' && slen == 2) {
+                return true;
+            }
+            off += slen;
+        }
+        return false;
+    }
+
     std::string getFileNameFromGz(const std::string& gzFileName) {
         std::string originalName;
         do {

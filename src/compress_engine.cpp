@@ -1326,6 +1326,8 @@ bool CompressEngine::initReference() {
     }
     if (pRefGene) {
         pRefGene->setNiFile(parameter.niIndexFile);
+        pRefGene->setFaiFile(parameter.faiIndexFile);
+        pRefGene->setGziFile(parameter.gziIndexFile);
         /* SAM/BAM need only the reference base sequence, so skip the read-mapping
            index; piped input falls back to the conservative makeIndex path. */
         const bool needIndex =
@@ -1535,12 +1537,21 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
         refeMeta["squash_len"] = (Json::Value::Int64)(pRefGene->getSquashLength());
         refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
         refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
+        /* A demand-loaded NI/FAI reference has no FASTA checksum pass in the FAI case
+           (and performing one would defeat demand loading).  Keep archive metadata
+           identical for both index types by leaving the hash empty in that mode;
+           packed references still carry the full FASTA checksum. */
+        const bool indexDemand = pRefGene->isDemandMode() &&
+                                 (pRefGene->loadedFromNiFile() ||
+                                  pRefGene->loadedFromFaiFile());
         const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
         refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
+        const std::string refeHash = indexDemand ? std::string()
+                                                 : pRefGene->getFastaChecksum();
         if (refeHashType == ChecksumType::FarmHash128) {
-            refeMeta["fasta_hash"] = pRefGene->getFastaChecksum();
+            refeMeta["fasta_hash"] = refeHash;
         } else {
-            refeMeta["fasta_md5"] = pRefGene->getFastaChecksum();
+            refeMeta["fasta_md5"] = refeHash;
         }
         refeMeta["ni_name"] = "";
         refeMeta["max_block_len"] = 16 << 20;

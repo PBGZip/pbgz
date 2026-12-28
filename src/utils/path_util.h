@@ -94,6 +94,11 @@ namespace PathUtil {
     /// @return bool true if file is gzip format, false otherwise
     bool isGzFile(const std::string& fileName);
 
+    /// @brief Check if file is a BGZF-compressed stream (gzip with the "BC" extra field).
+    /// @param fileName File name to check
+    /// @return bool true if file is BGZF format, false otherwise
+    bool isBgzfFile(const std::string& fileName);
+
     /// @brief Uncompressed size a gzip file stands for, read from its trailer (ISIZE,
     ///        length modulo 2^32). Returns 0 ("unknown") when the value cannot be trusted
     ///        (ISIZE smaller than the compressed file, multi-member file, or not gzip).
