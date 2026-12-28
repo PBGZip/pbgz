@@ -80,7 +80,7 @@ enum Cat {
     SEQ_NOREF_TRIAL = 60,     /* no-reference block: ascii-vs-codes coder trial */
     SEQ_NOREF_ENCODE,         /* no-reference block: the chosen stream encode */
     QNAME_ANALYZE,            /* QNAME column shape analysis (shared SAM/BAM) */
-    REF_DEMAND,               /* demand-mode reference squash reads (seek+read) */
+    REF_DEMAND,               /* demand-mode reference squash reads (lazy block fill) */
     READ_DISPATCH = 68,       /* reader: pretrain + checksum + enqueue (incl. queue back-pressure) */
     QNAME_BUILD = 93,         /* BAM QNAME: rebuild the SAM-shaped buffer + per-line tabs */
     QNAME_ENCODE = 94,        /* BAM QNAME: the layout encoder itself */
@@ -227,7 +227,7 @@ inline const char* catName(int cat)
         case SEQ_NOREF_TRIAL:     return "SEQ_noref_trial(ascii vs codes)";
         case SEQ_NOREF_ENCODE:    return "SEQ_noref_encode";
         case QNAME_ANALYZE:       return "QNAME_analyze(shape)";
-        case REF_DEMAND:          return "REF_demand_read(seek+read)";
+        case REF_DEMAND:          return "REF_demand_read(lazy block fill)";
         case READ_DISPATCH:       return "READ_dispatch(pretrain+md5+enqueue)";
         case QNAME_BUILD:         return "QNAME_build(buffer+tabs)";
         case QNAME_ENCODE:        return "QNAME_encode(layout)";

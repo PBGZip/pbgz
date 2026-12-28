@@ -50,6 +50,10 @@ This document records important changes to the PBGZ project.
   reducing peak memory usage on large references.
 - Enabled reference metadata inspection without loading the entire `.ni`
   reference into memory; mapped reference blocks are loaded on demand.
+- Demand reference loading now reserves a full-size squash buffer and fills
+  4 MB blocks lazily on first use without eviction or mmap, so
+  queryname-ordered/random-access SAM and BAM inputs read each reference block
+  at most once while physical memory stays demand-loaded.
 - Improved SAM/BAM chunking, column coding, and BAM structured-column/fallback
   handling.
 - Fixed BAM archive SEQ and OPTION compression regressions:

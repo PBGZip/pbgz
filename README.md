@@ -247,7 +247,7 @@ Index resolution rules:
 - **No `-N` / `-X`**: look for `<reference>.ni` beside the reference first; if absent, look for `<reference>.fai`. For BGZF FASTA, a matching `<reference>.gzi` (or `.gti`) is also required.
 - **`-N <path>`**: if the path is a valid NI file, use NI; otherwise treat it as an FAI file. For a BGZF reference, the GZI index is looked for beside the FAI file; a missing GZI index is an error.
 - **`-X <dir>`**: search the specified directory, preferring `<dir>/<reference>.ni`, then `<dir>/<reference>.fai`. For BGZF FASTA, FAI and GZI must both exist in that directory; if only one is present, the command fails.
-- **Demand loading**: for BAM/SAM decompression and `-n` compression, FAI/GZI indexes load reference ranges from the FASTA/BGZF file on demand instead of reading the whole FASTA up front. NI and FAI produce identical archive bytes for the same mode.
+- **Demand loading**: for BAM/SAM decompression and `-n` compression, FAI/GZI indexes reserve a full-size squash buffer and fill 4 MB reference blocks on first use instead of reading the whole FASTA up front; blocks are never evicted, so random access reads each block at most once. NI and FAI produce identical archive bytes for the same mode.
 
 ```bash
 # Build and use the native PBGZ reference index
