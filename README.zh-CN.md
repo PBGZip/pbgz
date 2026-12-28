@@ -247,7 +247,7 @@ The -i (index) parameter is only valid for SAM/BAM files.
 - **未指定 `-N`/`-X`**：优先查找参考同目录的 `<reference>.ni`；不存在时查找 `<reference>.fai`。如果参考是 BGZF 压缩文件，还必须同时存在对应的 `<reference>.gzi`（或 `.gti`）。
 - **`-N <path>`**：如果路径是有效 NI 文件则使用 NI；否则按 FAI 解析并使用该 FAI。对于 BGZF 参考，会在 FAI 文件同目录查找 GZI 索引；找不到则报错。
 - **`-X <dir>`**：在指定目录中查找索引，优先 `<dir>/<reference>.ni`，找不到再找 `<dir>/<reference>.fai`。对于 BGZF 参考，该目录必须同时存在 FAI 和 GZI，只有其中一个时报错。
-- **按需读取**：SAM/BAM 解压以及使用 `-n` 压缩时，FAI/GZI 会按需从 FASTA/BGZF 文件读取所需参考区间，不会一上来就把整个 FASTA 加载完。相同模式下 NI 与 FAI 生成的归档字节完全一致。
+- **按需读取**：SAM/BAM 解压以及使用 `-n` 压缩时，会预留完整 squash 大小的缓冲区，并在首次访问时按 4 MB 块从 FASTA/BGZF 或 NI 加载参考区间，块不会淘汰，因此随机访问时每块最多读取一次；不会一上来就把整个 FASTA 加载完。相同模式下 NI 与 FAI 生成的归档字节完全一致。
 
 ```bash
 # 构建并使用 PBGZ 原生 NI 索引

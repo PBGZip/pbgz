@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <sys/stat.h>  /* stat/chmod */
 #include <fcntl.h>     /* open */
@@ -451,9 +452,10 @@ bool Reference::loadFromNiFile(const std::string& niFile) {
 }
 
 /* NI-backed demand load: read only the header, the tail metadata (and the v2 index),
-   then serve squash bytes with seek+read through a small block cache.  This is the
-   squash analogue of CRAM's load_ref_portion(): the reference is never mapped or
-   fully read, and the whole-payload checksum is skipped (the archive carries its own). */
+   reserve the full squash lazily, and fill 4 MB blocks with seek+read on first use.
+   Blocks are never evicted, so random access reads each block at most once while
+   untouched virtual pages stay uncommitted.  No mmap is required and the whole-payload
+   checksum is skipped (the archive carries its own). */
 bool Reference::loadFromNiFileDemand(const std::string& niFile) {
     int fd = open(niFile.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -540,6 +542,12 @@ bool Reference::loadFromNiFileDemand(const std::string& niFile) {
         st->fd = fd;
         st->squashOffset = squashOff;
         st->squashLen = squashLen;
+        if (!allocateLazySquash(*st)) {
+            fprintf(stderr, "warning: cannot allocate %lld MB squash buffer for index %s; "
+                            "falling back to %s.\n",
+                    (long long)(squashLen >> 20), niFile.c_str(), refGeneFile.c_str());
+            return false;
+        }
         squashCacheState = st;
     }
 
@@ -565,7 +573,7 @@ bool Reference::loadFromNiFileDemand(const std::string& niFile) {
         }
     }
     loadedFromNi = true;
-    fprintf(stderr, "Using index %s for reference %s (demand read, %lld MB squash, %lld MB blocks).\n",
+    fprintf(stderr, "Using index %s for reference %s (lazy full-size squash, %lld MB, %lld MB load blocks).\n",
             niFile.c_str(), refGeneFile.c_str(), (long long)(squashLen >> 20),
             (long long)((squashCacheState ? squashCacheState->blockBytes : 0) >> 20));
     return true;
@@ -680,6 +688,11 @@ bool Reference::loadFromFaiFile(const std::string& faiFile, const std::string& g
     }
 
     if (demand) {
+        if (!allocateLazySquash(*st)) {
+            LOG_ERROR("Not enough memory for the lazy reference squash (%lld bytes)",
+                      (long long)st->squashLen);
+            return false;
+        }
         squashCacheState = st;
         refGeneSquash = nullptr;
         refGeneSquashlen = st->squashLen;
@@ -688,7 +701,7 @@ bool Reference::loadFromFaiFile(const std::string& faiFile, const std::string& g
         fastaLength = PathUtil::getFileSize(refGeneFile);
         fastaChecksum.clear();
         const std::string gziNote = isBgzf ? (", GZI " + gziIndexFile) : std::string();
-        fprintf(stderr, "Using index %s for reference %s (FAI%s demand read, %lld MB squash, %lld MB blocks).\n",
+        fprintf(stderr, "Using index %s for reference %s (FAI%s lazy full-size squash, %lld MB, %lld MB load blocks).\n",
                 faiFile.c_str(), refGeneFile.c_str(), gziNote.c_str(),
                 (long long)(st->squashLen >> 20), (long long)(st->blockBytes >> 20));
         return true;
@@ -2078,6 +2091,44 @@ void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
     }
 }
 
+/* Reserve the full squash address space and a per-block loaded flag array.
+   Each block is populated on first use; no mmap or eviction is involved. */
+bool Reference::allocateLazySquash(SquashCacheState& st)
+{
+    if (st.squashLen <= 0 || st.blockBytes <= 0) {
+        return false;
+    }
+    const uint64_t len = (uint64_t)st.squashLen;
+    if (len > (uint64_t)std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    const uint64_t blockBytes = (uint64_t)st.blockBytes;
+    const uint64_t blocks = (len - 1) / blockBytes + 1;
+    if (blocks > (uint64_t)std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[(size_t)len]);
+    if (!data) {
+        LOG_ERROR("Memory allocation failed for lazy reference squash (%llu bytes)",
+                  (unsigned long long)len);
+        return false;
+    }
+    std::unique_ptr<std::atomic<uint8_t>[]> loaded(
+        new (std::nothrow) std::atomic<uint8_t>[(size_t)blocks]);
+    if (!loaded) {
+        LOG_ERROR("Memory allocation failed for lazy reference block flags (%llu blocks)",
+                  (unsigned long long)blocks);
+        return false;
+    }
+    for (size_t i = 0; i < (size_t)blocks; ++i) {
+        loaded[i].store(0, std::memory_order_relaxed);
+    }
+    st.data = std::move(data);
+    st.loaded = std::move(loaded);
+    st.blockCount = (size_t)blocks;
+    return true;
+}
+
 /* Get ACTG bases of specified length at specified position */
 bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
 {
@@ -2087,6 +2138,9 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
         return false;
     }
     SquashCacheState& st = *squashCacheState;
+    if (st.data == nullptr || st.loaded == nullptr || st.blockBytes <= 0) {
+        return false;
+    }
     if (st.source == SquashCacheState::Source::NI_FILE && st.fd < 0) {
         return false;
     }
@@ -2095,61 +2149,39 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
             return false;
         }
     }
-    /* Per-thread last block: a thread reads its records in coordinate order, so almost
-       every call hits this and takes no lock. */
-    struct TlsBlock {
-        const SquashCacheState* owner = nullptr;
-        uint64_t bi = UINT64_MAX;
-        std::vector<uint8_t> data;
-    };
-    static thread_local TlsBlock tls;
     size_t done = 0;
     while (done < len) {
         const int64_t abs = byteOff + (int64_t)done;
         const uint64_t bi = (uint64_t)(abs / st.blockBytes);
         const size_t inBlock = (size_t)(abs % st.blockBytes);
         const size_t take = std::min<size_t>(len - done, (size_t)st.blockBytes - inBlock);
-        if (tls.owner != &st || tls.bi != bi) {
+        if (bi >= st.blockCount) {
+            return false;
+        }
+        if (st.loaded[bi].load(std::memory_order_acquire) == 0) {
             std::lock_guard<std::mutex> lock(st.mutex);
-            auto it = st.blocks.find(bi);
-            if (it == st.blocks.end()) {
+            if (st.loaded[bi].load(std::memory_order_relaxed) == 0) {
                 const int64_t blockStart = (int64_t)bi * st.blockBytes;
                 const int64_t remain = st.squashLen - blockStart;
                 if (remain <= 0) {
                     return false;
                 }
                 const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
-                SquashBlock blk;
-                blk.data.resize(blen);
+                uint8_t* dst = st.data.get() + blockStart;
                 bool loaded = false;
                 if (st.source == SquashCacheState::Source::FAI_FILE) {
-                    loaded = loadFaiSquashBlock(st, blockStart, blen, blk.data.data());
+                    loaded = loadFaiSquashBlock(st, blockStart, blen, dst);
                 } else {
-                    loaded = pread(st.fd, blk.data.data(), blen, st.squashOffset + blockStart) ==
+                    loaded = pread(st.fd, dst, blen, st.squashOffset + blockStart) ==
                              (ssize_t)blen;
                 }
                 if (!loaded) {
                     return false;
                 }
-                blk.stamp = ++st.clock;
-                if (st.blocks.size() >= st.capacity) {
-                    auto victim = st.blocks.begin();
-                    for (auto x = st.blocks.begin(); x != st.blocks.end(); ++x) {
-                        if (x->second.stamp < victim->second.stamp) {
-                            victim = x;
-                        }
-                    }
-                    st.blocks.erase(victim);
-                }
-                it = st.blocks.emplace(bi, std::move(blk)).first;
-            } else {
-                it->second.stamp = ++st.clock;
+                st.loaded[bi].store(1, std::memory_order_release);
             }
-            tls.data = it->second.data;
-            tls.owner = &st;
-            tls.bi = bi;
         }
-        std::memcpy(out + done, tls.data.data() + inBlock, take);
+        std::memcpy(out + done, st.data.get() + abs, take);
         done += take;
     }
     return true;

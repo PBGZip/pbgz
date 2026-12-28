@@ -111,15 +111,17 @@ public:
     /// @brief Return true when a path holds a FASTA .fai index.
     static bool isFaiFile(const std::string& file);
 
-    /// @brief Demand mode: seek+read the NI squash on demand and skip the whole-payload checksum /
-    ///        matched array.  Used when -n (the reference is not packed into the archive).
+    /// @brief Demand mode: lazily fill a full-size squash buffer from NI/FAI and skip the
+    ///        whole-payload checksum / matched array.  Used when -n (the reference is not
+    ///        packed into the archive).  Each load block is read at most once; no mmap.
     void setDemandMode(bool on) { demandMode = on; }
     bool isDemandMode() const { return demandMode; }
 
     /// @brief Load compressed reference data from an NI file.
     bool loadFromNiFile(const std::string& niFile);
 
-    /// @brief Demand variant: seek+read the squash, read only the metadata (and NI v2 index).
+    /// @brief Demand variant: read only the metadata (and NI v2 index), reserve the full
+    ///        squash lazily, and fill each block on first use.
     bool loadFromNiFileDemand(const std::string& niFile);
 
     /// @brief Demand load backed by a FAI (and GZI for BGZF FASTA) index.
@@ -270,13 +272,13 @@ private:
     // Length of the reference encoding buffer
     int64_t refGeneSquashlen;
 
-    // Demand (seek+read) state for an NI-backed reference.  Kept behind a shared_ptr
-    // so Reference stays copy-constructible (the tests return it by value).
+    // Demand (seek+read) state for an NI/FAI-backed reference.  Kept behind a
+    // shared_ptr so Reference stays copy-constructible (the tests return it by value).
+    // The full squash address space is reserved once, but each load block is
+    // read/decoded only on first use and is never evicted.  This keeps random
+    // access (e.g. queryname-ordered SAM/BAM) bounded by one read per block
+    // without requiring mmap.
     bool demandMode = false;
-    struct SquashBlock {
-        std::vector<uint8_t> data;
-        uint64_t stamp = 0;
-    };
     struct SquashCacheState {
         enum class Source { NI_FILE, FAI_FILE };
         Source source = Source::NI_FILE;
@@ -284,14 +286,15 @@ private:
         BGZF* bgzf = nullptr;
         int64_t squashOffset = 0;
         int64_t squashLen = 0;
-        int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per block */
-        size_t capacity = 32;             /* 32 blocks = 128 MB per Reference */
+        int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per load block */
+        std::unique_ptr<uint8_t[]> data;
+        std::unique_ptr<std::atomic<uint8_t>[]> loaded;
+        size_t blockCount = 0;
         std::mutex mutex;
-        std::map<uint64_t, SquashBlock> blocks;
-        uint64_t clock = 0;
         ~SquashCacheState();
     };
     std::shared_ptr<SquashCacheState> squashCacheState;
+    bool allocateLazySquash(SquashCacheState& st);
     bool readSquashBytes(int64_t byteOff, size_t len, uint8_t* out);
     bool loadFromFaiFile(const std::string& faiFile, const std::string& gziFile, bool demand);
     bool loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t len, uint8_t* out);

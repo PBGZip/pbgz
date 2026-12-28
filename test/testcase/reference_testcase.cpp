@@ -178,6 +178,47 @@ TEST_F(ReferenceTest, MakeSquashIndexMatchesMakeIndex) {
 }
 
 /*
+ * Demand mode must reserve a full-size lazy squash without overriding getSquash():
+ * block reads happen on first use and the bytes returned must match a full load even
+ * when positions are visited out of order and repeatedly.
+ */
+TEST_F(ReferenceTest, NiDemandLazySquashMatchesFullReference) {
+    const std::string niFile = testDir + "/demand.ni";
+
+    Reference full(testFastaFile, 1);
+    ASSERT_TRUE(full.makeIndex());
+    ASSERT_GT(full.getSquashLength(), 16);
+
+    Reference maker(testFastaFile, 1);
+    ASSERT_TRUE(maker.makeNiFile(niFile));
+
+    Reference demand(testFastaFile, 1);
+    demand.setNiFile(niFile);
+    demand.setDemandMode(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+    EXPECT_TRUE(demand.loadedFromNiFile());
+    EXPECT_EQ(demand.getSquash(), nullptr);
+    ASSERT_EQ(demand.getSquashLength(), full.getSquashLength());
+
+    const int64_t total = full.getSquashLength() * 4;
+    const int64_t positions[] = {
+        total - 13, 0, total / 2 + 5, 7, total / 3, total - 1, total / 2 + 5, 0
+    };
+    uint8_t expected[64], got[64];
+    for (int64_t pos : positions) {
+        const uint32_t len = (uint32_t)std::min<int64_t>(19, total - pos);
+        ASSERT_GT(len, 0u);
+        full.getStretchActg(expected, len, (uint64_t)pos);
+        demand.getStretchActg(got, len, (uint64_t)pos);
+        EXPECT_EQ(0, memcmp(expected, got, len)) << "actg pos=" << pos;
+        full.getStretch2Bits1Char(expected, len, (uint64_t)pos);
+        demand.getStretch2Bits1Char(got, len, (uint64_t)pos);
+        EXPECT_EQ(0, memcmp(expected, got, len)) << "2bit pos=" << pos;
+    }
+    std::remove(niFile.c_str());
+}
+
+/*
  * updateMatchedGene must not return early just because actgPos == 0: reference position 0 (e.g.,
  * the 1-based position 1 of the first alignment on chr1) is a valid position, and skipping it lets
  * sanitizeRefSquash zero out that region so decompression restores it as all A or all N. A read at
