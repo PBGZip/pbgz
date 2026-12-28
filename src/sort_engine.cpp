@@ -261,7 +261,7 @@ BlockReader* SortEngine::createBlockReader() {
        the BAM->SAM rendering path instead. */
     BlockReader* blockReader = BlockFactory::createBlockReader(
         ioReader, parameter.compressLevel, false, bamStructuredMode, false,
-        bamInflateThreadNum(parameter.threadNum));
+        bamInflateThreadNum(parameter.threadNum, parameter.mode == PBGZ_MODE_FAST));
     if (blockReader == nullptr) {
         LOG_ERROR("Create block reader failed.");
         return nullptr;
