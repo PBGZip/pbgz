@@ -18,7 +18,7 @@
 #ifndef _BGZF_PARALLEL_H_
 #define _BGZF_PARALLEL_H_
 
-#include <libdeflate.h>
+#include "bgzf_codec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -143,8 +143,9 @@ public:
                     }
                     const uint64_t seq = consumed_;
                     m.ready = false;
+                    /* Keep capacity so the creator/ring can recycle the buffer
+                       without a malloc/free for every BGZF member. */
                     m.comp.clear();
-                    m.comp.shrink_to_fit();
                     ++consumed_;
                     cvCreator_.notify_all();
                     if (seq + 1 == produced_ && noMore_) {
@@ -288,13 +289,18 @@ private:
         bool foundBc = false;
         /* The header may extend beyond the 12 bytes we already have: reread
            the whole variable-length header so parsing is straightforward. */
-        std::vector<uint8_t> varHead;
+        std::vector<uint8_t> varHeadVec;
+        uint8_t varHeadStack[512];
+        uint8_t* varHead = varHeadStack;
+        if (skip > sizeof(varHeadStack)) {
+            varHeadVec.resize(skip);
+            varHead = varHeadVec.data();
+        }
         if (skip > 12) {
-            varHead.resize(skip);
-            memcpy(varHead.data(), hdr, 12);
+            memcpy(varHead, hdr, 12);
             size_t have = 12;
             while (have < skip) {
-                const size_t r = readRaw(varHead.data() + have, skip - have);
+                const size_t r = readRaw(varHead + have, skip - have);
                 if (r == 0) {
                     collectErr_ = "unexpected end of file in BGZF member header";
                     return UINT64_MAX;
@@ -347,12 +353,12 @@ private:
         if (memberSize <= skip) {
             memcpy(out.data(), hdr, std::min((size_t)memberSize, (size_t)12));
             if (memberSize > 12)
-                memcpy(out.data() + 12, varHead.data() + 12, memberSize - 12);
+                memcpy(out.data() + 12, varHead + 12, memberSize - 12);
             return memberSize;
         }
         memcpy(out.data(), hdr, 12);
         if (skip > 12) {
-            memcpy(out.data() + 12, varHead.data() + 12, skip - 12);
+            memcpy(out.data() + 12, varHead + 12, skip - 12);
         }
         size_t have = skip;
         while (have < memberSize) {
@@ -432,17 +438,43 @@ private:
         }
     }
 
+    /*
+     * One reusable libdeflate inflater per worker thread. Each call receives a
+     * complete BGZF gzip member (header + deflate payload + crc32/isize trailer)
+     * and validates the gzip wrapper and checksum. Benchmarks show libdeflate
+     * inflates BGZF members faster than ISA-L on x86, so the read path stays on
+     * libdeflate while the write path uses ISA-L igzip deflate.
+     */
+    struct MemberInflater {
+        libdeflate_decompressor* decompressor;
+        MemberInflater() : decompressor(libdeflate_alloc_decompressor()) {}
+        ~MemberInflater()
+        {
+            if (decompressor != nullptr) {
+                libdeflate_free_decompressor(decompressor);
+            }
+        }
+        MemberInflater(const MemberInflater&) = delete;
+        MemberInflater& operator=(const MemberInflater&) = delete;
+        bool inflate(const std::vector<uint8_t>& comp, uint8_t* out, size_t outCap,
+                     size_t& outLen, int& code)
+        {
+            if (decompressor == nullptr) {
+                code = -1;
+                return false;
+            }
+            const enum libdeflate_result rc = libdeflate_gzip_decompress(
+                decompressor, comp.data(), comp.size(), out, outCap, &outLen);
+            code = (int)rc;
+            return rc == LIBDEFLATE_SUCCESS;
+        }
+    };
+
     void inflateLoop(int idx)
     {
         pthread_setname_np(pthread_self(),
                            std::string("bgzfinflate_").append(std::to_string(idx)).c_str());
-        /* A libdeflate decompressor is one-shot per call but reusable across
-           calls, and this worker only ever sees complete, independent gzip
-           members, so allocate exactly one decompressor per worker thread
-           (documented thread-safety contract). */
-        struct libdeflate_decompressor* d = libdeflate_alloc_decompressor();
-        if (d == nullptr)
-            return;
+        MemberInflater inflater;
         for (;;) {
             uint64_t seq;
             {
@@ -459,19 +491,19 @@ private:
                64 KiB member buffer. The gzip trailer is validated (CRC + ISIZE)
                exactly like the previous zlib path. */
             size_t actualOut = 0;
-            const enum libdeflate_result rc = libdeflate_gzip_decompress(
-                d, m.comp.data(), m.comp.size(), m.out, (size_t)kMaxInflated, &actualOut);
-            const bool ok = (rc == LIBDEFLATE_SUCCESS);
+            int code = 0;
+            const bool ok = inflater.inflate(
+                m.comp, m.out, (size_t)kMaxInflated, actualOut, code);
             if (!ok) {
                 /* A member that will not inflate is a corrupt input, not EOF: latch it so
                    the reader aborts instead of silently dropping the block. */
-                noteError(true, (int)rc, m.rawOff,
+                noteError(true, code, m.rawOff,
                           std::string("BGZF member at offset ") + std::to_string(m.rawOff) +
-                          " failed to inflate (rc=" + std::to_string((int)rc) + ")");
+                          " failed to inflate (rc=" + std::to_string(code) + ")");
             }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                /* On failure libdeflate leaves the output undefined (no partial bytes). */
+                /* On failure the output buffer is not published as valid data. */
                 m.outLen = ok ? (uint32_t)actualOut : 0;
                 m.ready = true;
                 ++inflateDone_;
@@ -479,7 +511,6 @@ private:
                 cvWork_.notify_all(); /* wake the creator's end-of-stream wait */
             }
         }
-        libdeflate_free_decompressor(d);
     }
 
 private:
