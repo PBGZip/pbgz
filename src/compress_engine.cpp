@@ -201,11 +201,11 @@ BlockReader* CompressEngine::createBlockReader() {
        -m fast.  The mode now selects the encoder profile inside BamActuator;
        SAM files continue to use the text reader and SamActuator. */
     /* pbgzAsOpaque: read a pbgz file as opaque binary instead of decoding it. bgzfThreads
-       sizes the parallel BAM inflate stage (one per six coding threads, see
+       sizes the parallel BAM inflate stage separately for fast/archive mode (see
        bamInflateThreadNum). */
     BlockReader* blockReader = BlockFactory::createBlockReader(
         ioReader, parameter.compressLevel, true, /*bamStruct=*/true, true,
-        bamInflateThreadNum(parameter.threadNum));
+        bamInflateThreadNum(parameter.threadNum, parameter.mode == PBGZ_MODE_FAST));
     if (blockReader == nullptr) {
         LOG_ERROR("Create block reader failed.");
         return nullptr;

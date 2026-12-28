@@ -309,18 +309,23 @@ class BlockWriter;
 class PbgzBlockWriter;
 
 /*
- * BGZF inflate workers on the compression read path.
+ * BGZF inflate workers on the BAM compression read path.
  *
  * One libdeflate inflate worker sustains ~665 MB/s through the parallel BGZF
- * pipeline on the reference host, while the fastest BAM coder configuration
- * consumes ~27 MB/s per coding thread. One inflate worker per 12 coding
- * threads (rounded up, at least one) leaves roughly 2x headroom for bursts and
- * pipeline copies without adding excess threads to the scheduler:
- *   t=8 -> 1, t=16 -> 2, t=32 -> 3.
+ * pipeline on the reference host. Fast mode consumes input faster per coding
+ * thread, so it gets a higher inflate-worker ratio than archive mode:
+ * - fast: one inflate worker per 4 coding threads (rounded up, at least one):
+ *   t=16 -> 4, t=32 -> 8.
+ * - archive: one inflate worker per 6 coding threads (rounded up, at least
+ *   one): t=16 -> 3, t=32 -> 6. Large BAM tests favored 3 workers for lowest
+ *   archive wall time; the extra CPU cost is accepted.
  */
-inline uint32_t bamInflateThreadNum(uint32_t threadNum)
+inline uint32_t bamInflateThreadNum(uint32_t threadNum, bool fastMode)
 {
-    return (threadNum > 0) ? ((threadNum + 11) / 12) : 1;
+    if (threadNum == 0) {
+        return 1;
+    }
+    return fastMode ? ((threadNum + 3) / 4) : ((threadNum + 5) / 6);
 }
 
 /*
