@@ -2,7 +2,7 @@
 
 This document records important changes to the PBGZ project.
 
-## [2.2.0] - 2026-12-16
+## [2.2.0] - 2026-12-28
 
 ### Major Features
 - Added comprehensive SAM and BAM compression support, including reference-based
