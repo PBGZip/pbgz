@@ -117,6 +117,18 @@ public:
     ///        packed into the archive).  Each load block is read at most once; no mmap.
     void setDemandMode(bool on) { demandMode = on; }
     bool isDemandMode() const { return demandMode; }
+    /* Keep the matched-position bitmap in demand mode (needed when the reference
+       is packed into the archive and unmatched bases are sanitized at pack time). */
+    void setDemandTrackMatched(bool on) { demandTrackMatched = on; }
+
+    /* Load every remaining lazy block and publish the full squash to getSquash().
+       Used by streaming/header reference packing without -n; safe to call multiple times. */
+    bool materializeDemandSquash();
+
+    /* Direct access to the packed squash buffer for tail packing: blocks that were
+       never touched in demand mode are left unloaded and will be zeroed by
+       sanitizeRefSquash() using the matched bitmap. */
+    const uint8_t* getPackingSquash() const;
 
     /// @brief Load compressed reference data from an NI file.
     bool loadFromNiFile(const std::string& niFile);
@@ -280,6 +292,7 @@ private:
     // access (e.g. queryname-ordered SAM/BAM) bounded by one read per block
     // without requiring mmap.
     bool demandMode = false;
+    bool demandTrackMatched = false;
     struct SquashCacheState {
         enum class Source { NI_FILE, FAI_FILE };
         Source source = Source::NI_FILE;
@@ -300,6 +313,7 @@ private:
         std::unique_ptr<uint8_t[]> data;
         std::unique_ptr<BlockState[]> blocks;
         size_t blockCount = 0;
+        bool materialized = false;
         /* Bound concurrent block decodes so 16 compression workers do not
            allocate 16 large FAI scratch buffers at once. */
         std::mutex loadLimitMutex;

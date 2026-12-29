@@ -294,3 +294,81 @@ TEST_F(FaiReferenceTest, ConcurrentDemandReadsAcrossBlocksMatchFullReference) {
     }
     EXPECT_FALSE(failed.load());
 }
+
+TEST_F(FaiReferenceTest, DemandMaterializeMatchesFullAndSanitizesMatchedRanges) {
+    Reference full(fastaPath_, 4);
+    ASSERT_TRUE(full.makeSquashIndex());
+
+    Reference demand(fastaPath_, 4);
+    demand.setFaiFile(faiPath_);
+    demand.setDemandMode(true);
+    demand.setDemandTrackMatched(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+    EXPECT_EQ(demand.getSquash(), nullptr);
+
+    uint8_t got[8];
+    demand.getStretch2Bits1Char(got, 8, 0);
+    demand.updateMatchedGene(0, 8);  /* first 8 bases = first 2 squash bytes */
+
+    ASSERT_TRUE(demand.materializeDemandSquash());
+    ASSERT_NE(demand.getSquash(), nullptr);
+    ASSERT_EQ(demand.getSquashLength(), full.getSquashLength());
+    EXPECT_EQ(0, memcmp(full.getSquash(), demand.getSquash(), full.getSquashLength()));
+
+    const int64_t len = full.getSquashLength();
+    demand.sanitizeRefSquash(0, len);
+    ASSERT_GE(len, 3);
+    EXPECT_EQ(0, memcmp(full.getSquash(), demand.getSquash(), 2));
+    for (int64_t i = 2; i < len; ++i) {
+        EXPECT_EQ(0, demand.getSquash()[i]) << "byte " << i;
+    }
+    /* Repeated materialization is a no-op. */
+    EXPECT_TRUE(demand.materializeDemandSquash());
+}
+
+TEST_F(FaiReferenceTest, TailSanitizeZeroesUnloadedLazyBlockWithoutMaterializing) {
+    const size_t basesCount = (4u << 20) * 4 + 4096;  /* > 1 squash block */
+    const std::string path = dir_ + "/tail_zero.fa";
+    const std::string faiPath = path + ".fai";
+    static const char pattern[] = "ACGTNACGTN";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << ">chr1\n";
+        char line[81];
+        for (size_t i = 0; i < basesCount; i += 80) {
+            const size_t n = std::min<size_t>(80, basesCount - i);
+            for (size_t j = 0; j < n; ++j) line[j] = pattern[(i + j) % 10];
+            out.write(line, (std::streamsize)n);
+            out.put('\n');
+        }
+    }
+    {
+        std::ofstream out(faiPath, std::ios::binary);
+        out << "chr1\t" << basesCount << "\t6\t80\t81\n";
+    }
+
+    Reference full(path, 1);
+    ASSERT_TRUE(full.makeSquashIndex());
+    Reference demand(path, 4);
+    demand.setFaiFile(faiPath);
+    demand.setDemandMode(true);
+    demand.setDemandTrackMatched(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+
+    uint8_t got[8];
+    demand.getStretch2Bits1Char(got, 8, 0);
+    demand.updateMatchedGene(0, 8);
+
+    /* Only the first lazy block was loaded; the second block must be zeroed
+       by sanitize without being read or materialized. */
+    EXPECT_EQ(demand.getSquash(), nullptr);
+    const uint8_t* packed = demand.getPackingSquash();
+    ASSERT_NE(packed, nullptr);
+    ASSERT_EQ(demand.getSquashLength(), full.getSquashLength());
+    demand.sanitizeRefSquash(0, demand.getSquashLength());
+    EXPECT_EQ(0, memcmp(full.getSquash(), packed, 2));
+    for (int64_t i = 2; i < demand.getSquashLength(); ++i) {
+        EXPECT_EQ(0, packed[i]) << "byte " << i;
+    }
+    EXPECT_EQ(demand.getSquash(), nullptr);
+}
