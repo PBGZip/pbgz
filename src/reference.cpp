@@ -2094,6 +2094,16 @@ const uint8_t* Reference::getSquash() const {
     return nullptr;
 }
 
+const uint8_t* Reference::getPackingSquash() const {
+    if (this->refGeneSquash != nullptr) {
+        return this->refGeneSquash;
+    }
+    if (demandMode && squashCacheState != nullptr) {
+        return squashCacheState->data.get();
+    }
+    return nullptr;
+}
+
 /* Get reference squash buffer length */
 int64_t Reference::getSquashLength() const {
     return this->refGeneSquashlen;
@@ -2118,15 +2128,20 @@ const std::string& Reference::getFastaChecksum() {
 
 /* Clear unmatched reference to zero */
 void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
-    const uint8_t* base = getSquash();
+    const uint8_t* base = getPackingSquash();
     if (base == nullptr || refGeneSquashMatched == nullptr) {
         return;
     }
     uint8_t* squash = const_cast<uint8_t*>(base);
     uint64_t e = startSquashPos + len;
     for (uint64_t n = startSquashPos; n < e; n++) {
-        squash[n] = refGeneSquashMatched[n].load(std::memory_order_relaxed)
-                        ? squash[n] : 0;
+        if (refGeneSquashMatched[n].load(std::memory_order_relaxed)) {
+            /* Matched bases always belong to a block that was loaded while
+               encoding; untouched lazy blocks have no matched bits and are
+               simply zeroed without being read or decoded. */
+        } else {
+            squash[n] = 0;
+        }
     }
 }
 

@@ -122,8 +122,13 @@ public:
     void setDemandTrackMatched(bool on) { demandTrackMatched = on; }
 
     /* Load every remaining lazy block and publish the full squash to getSquash().
-       Used by reference packing without -n; safe to call multiple times. */
+       Used by streaming/header reference packing without -n; safe to call multiple times. */
     bool materializeDemandSquash();
+
+    /* Direct access to the packed squash buffer for tail packing: blocks that were
+       never touched in demand mode are left unloaded and will be zeroed by
+       sanitizeRefSquash() using the matched bitmap. */
+    const uint8_t* getPackingSquash() const;
 
     /// @brief Load compressed reference data from an NI file.
     bool loadFromNiFile(const std::string& niFile);

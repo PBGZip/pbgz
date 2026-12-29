@@ -1383,9 +1383,20 @@ uint32_t CompressEngine::calcPackRefeBlockSize() {
 /*  Save reference genome */
 int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen, bool isSanitizeRef,
                                       bool syncAux) {
-    if (pRefGene == nullptr || !pRefGene->materializeDemandSquash() ||
-        pRefGene->getSquash() == nullptr) {
-        LOG_ERROR("Failed to materialize reference squash for packing.");
+    if (pRefGene == nullptr) {
+        return 0;
+    }
+    /* Tail packing writes a file and sanitizes unmatched bases to zero, so lazy
+       blocks that were never touched during encoding can stay unloaded and are
+       zeroed without reading/decoding them.  Streaming/header packing has no
+       matched-range sanitize pass and must materialize the complete reference. */
+    if (!isSanitizeRef && !pRefGene->materializeDemandSquash()) {
+        LOG_ERROR("Failed to materialize reference squash for streaming packing.");
+        taskFailed.store(true);
+        return 0;
+    }
+    if (pRefGene->getPackingSquash() == nullptr) {
+        LOG_ERROR("Failed to access reference squash for packing.");
         taskFailed.store(true);
         return 0;
     }
@@ -1423,10 +1434,10 @@ int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen
                 }
 
                 RoughIOBlock* outBlock = freeOutput->get();
-                const uint8_t *p = refe->getSquash() + refe2do.second.first;
                 if (isSanitizeRef) {
                     refe->sanitizeRefSquash(refe2do.second.first, plen);
                 }
+                const uint8_t *p = refe->getPackingSquash() + refe2do.second.first;
 
                 int32_t encodedLen = 0;
                 Json::Value coderMeta;
