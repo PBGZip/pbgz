@@ -54,10 +54,10 @@ protected:
         return (pbgzEngine != nullptr) ? pbgzEngine->getParameter().compressLevel : 0;
     }
 
-    /* Active -m mode; archive when there is no engine (e.g. unit tests). */
+    /* Active -m mode; default when there is no engine (e.g. unit tests). */
     uint8_t compressMode() const {
         return (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                       : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                       : (uint8_t)PBGZ_MODE_DEFAULT;
     }
 
     /* Create a SAM field encoder, type taken from preprocessing's trial result and
@@ -67,7 +67,7 @@ protected:
                                             coder_io* io, bool lineMode)
     {
         const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                                    : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                                    : (uint8_t)PBGZ_MODE_DEFAULT;
 
         /* -m mode picks the field default from the config table; the caller's
            fallback applies only to fields the table does not cover. */
@@ -80,7 +80,7 @@ protected:
                                                coder_io* io, bool lineMode)
     {
         const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                                    : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                                    : (uint8_t)PBGZ_MODE_DEFAULT;
         const CoderType modeFallback = bamFieldDefaultCoder(fieldIdx, mode, fallback);
         return buildFieldEncoder(modeFallback, fieldIdx, io, lineMode, mode);
     }
@@ -91,7 +91,7 @@ protected:
                                                  coder_io* io, bool lineMode)
     {
         const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                                    : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                                    : (uint8_t)PBGZ_MODE_DEFAULT;
         const CoderType modeFallback = fastqFieldDefaultCoder(fieldIdx, mode, fallback);
         return buildFieldEncoder(modeFallback, fieldIdx, io, lineMode, mode);
     }
@@ -101,7 +101,7 @@ protected:
     CoderType pickedFastqCoder(uint32_t fieldIdx, CoderType fallback)
     {
         const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                                    : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                                    : (uint8_t)PBGZ_MODE_DEFAULT;
         return pickedCoder(fieldIdx, fastqFieldDefaultCoder(fieldIdx, mode, fallback), mode);
     }
 

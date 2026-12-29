@@ -571,7 +571,7 @@ TEST_F(CodecSelectorTest, SamFieldCoderConfigTable)
 }
 
 /*
- * The candidate list is split by compression profile (-m): archive offers the
+ * The candidate list is split by compression profile (-m): default offers the
  * ratio coders, fast only the speed coders. This is what makes the selection
  * architecture configurable per mode.
  */
@@ -582,17 +582,17 @@ TEST_F(CodecSelectorTest, BamFieldCoderConfigTableMatchesSam)
         ASSERT_NE(samFieldCoderConfig(f), nullptr);
         ASSERT_NE(bamFieldCoderConfig(f), nullptr);
         EXPECT_EQ(bamFieldCoderConfig(f)->fallback, samFieldCoderConfig(f)->fallback);
-        EXPECT_EQ(bamFieldCandidates(f, PBGZ_MODE_ARCHIVE),
-                  samFieldCandidates(f, PBGZ_MODE_ARCHIVE));
+        EXPECT_EQ(bamFieldCandidates(f, PBGZ_MODE_DEFAULT),
+                  samFieldCandidates(f, PBGZ_MODE_DEFAULT));
         EXPECT_EQ(bamFieldCandidates(f, PBGZ_MODE_FAST),
                   samFieldCandidates(f, PBGZ_MODE_FAST));
-        EXPECT_EQ(bamFieldDefaultCoder(f, PBGZ_MODE_ARCHIVE, CoderType::BWT_CM),
-                  samFieldDefaultCoder(f, PBGZ_MODE_ARCHIVE, CoderType::BWT_CM));
+        EXPECT_EQ(bamFieldDefaultCoder(f, PBGZ_MODE_DEFAULT, CoderType::BWT_CM),
+                  samFieldDefaultCoder(f, PBGZ_MODE_DEFAULT, CoderType::BWT_CM));
         EXPECT_EQ(bamFieldDefaultCoder(f, PBGZ_MODE_FAST, CoderType::BWT_CM),
                   samFieldDefaultCoder(f, PBGZ_MODE_FAST, CoderType::BWT_CM));
     }
     EXPECT_EQ(bamFieldDefaultCoder(999, CoderType::FC), CoderType::FC);
-    EXPECT_EQ(CoderFactory::bamFieldCoderForMode(SAM_SEQ, PBGZ_MODE_ARCHIVE, CoderType::FC),
+    EXPECT_EQ(CoderFactory::bamFieldCoderForMode(SAM_SEQ, PBGZ_MODE_DEFAULT, CoderType::FC),
               CoderType::FC);
     EXPECT_EQ(CoderFactory::bamFieldCoderForMode(SAM_SEQ, PBGZ_MODE_FAST, CoderType::FC),
               CoderType::RANS);
@@ -648,21 +648,21 @@ TEST_F(CodecSelectorTest, AnalyzeBamBlockUsesColumnsDirectly)
 
 TEST_F(CodecSelectorTest, CandidateListsAreProfileSpecific)
 {
-    const std::vector<CoderType>& archive = samFieldCandidates(SAM_SEQ, PBGZ_MODE_ARCHIVE);
+    const std::vector<CoderType>& defaultProfile = samFieldCandidates(SAM_SEQ, PBGZ_MODE_DEFAULT);
     /* SEQ's candidate list no longer offers bwt_cm (removed like QUAL's); it
      * stays only as the payload's length fallback and the mval sub-stream. */
-    EXPECT_EQ(std::find(archive.begin(), archive.end(), CoderType::BWT_CM), archive.end());
-    EXPECT_NE(std::find(archive.begin(), archive.end(), CoderType::FC), archive.end());
+    EXPECT_EQ(std::find(defaultProfile.begin(), defaultProfile.end(), CoderType::BWT_CM), defaultProfile.end());
+    EXPECT_NE(std::find(defaultProfile.begin(), defaultProfile.end(), CoderType::FC), defaultProfile.end());
 
     const std::vector<CoderType>& fast = samFieldCandidates(SAM_SEQ, PBGZ_MODE_FAST);
     ASSERT_EQ(fast.size(), (size_t)1);
     EXPECT_EQ(fast[0], CoderType::RANS);
 
-    EXPECT_EQ(samFieldDefaultCoder(SAM_SEQ, PBGZ_MODE_ARCHIVE, CoderType::FC), CoderType::FC);
+    EXPECT_EQ(samFieldDefaultCoder(SAM_SEQ, PBGZ_MODE_DEFAULT, CoderType::FC), CoderType::FC);
     EXPECT_EQ(samFieldDefaultCoder(SAM_SEQ, PBGZ_MODE_FAST, CoderType::FC), CoderType::RANS);
 
     /* A field without generic candidates (PNEXT/TLEN) stays out in both modes. */
-    EXPECT_TRUE(samFieldCandidates(SAM_PNEXT, PBGZ_MODE_ARCHIVE).empty());
+    EXPECT_TRUE(samFieldCandidates(SAM_PNEXT, PBGZ_MODE_DEFAULT).empty());
     EXPECT_TRUE(samFieldCandidates(SAM_PNEXT, PBGZ_MODE_FAST).empty());
 }
 
@@ -673,14 +673,14 @@ TEST_F(CodecSelectorTest, CandidateListsAreProfileSpecific)
  */
 TEST_F(CodecSelectorTest, CoderRegistryGatesByProfileAndLevel)
 {
-    EXPECT_TRUE(CoderFactory::eligibleProfile(CoderType::BWT_CM, PBGZ_MODE_ARCHIVE));
+    EXPECT_TRUE(CoderFactory::eligibleProfile(CoderType::BWT_CM, PBGZ_MODE_DEFAULT));
     EXPECT_FALSE(CoderFactory::eligibleProfile(CoderType::BWT_CM, PBGZ_MODE_FAST));
     EXPECT_TRUE(CoderFactory::eligibleProfile(CoderType::RANS, PBGZ_MODE_FAST));
-    EXPECT_FALSE(CoderFactory::eligibleProfile(CoderType::RANS, PBGZ_MODE_ARCHIVE));
+    EXPECT_FALSE(CoderFactory::eligibleProfile(CoderType::RANS, PBGZ_MODE_DEFAULT));
 
-    EXPECT_FALSE(CoderFactory::eligible(CoderType::BWT_CM, PBGZ_MODE_ARCHIVE, 7));
-    EXPECT_TRUE(CoderFactory::eligible(CoderType::BWT_CM, PBGZ_MODE_ARCHIVE, 8));
-    EXPECT_TRUE(CoderFactory::eligible(CoderType::FC, PBGZ_MODE_ARCHIVE, 1));
+    EXPECT_FALSE(CoderFactory::eligible(CoderType::BWT_CM, PBGZ_MODE_DEFAULT, 7));
+    EXPECT_TRUE(CoderFactory::eligible(CoderType::BWT_CM, PBGZ_MODE_DEFAULT, 8));
+    EXPECT_TRUE(CoderFactory::eligible(CoderType::FC, PBGZ_MODE_DEFAULT, 1));
 
     /* Every creatable coder has a descriptor, and its magic round-trips through
      * the decode-side lookup. */

@@ -185,7 +185,7 @@ pbgz compress input.fastq -O /output/directory/
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
 
-压缩模式：`-m archive`（默认）追求最高压缩率；`-m fast` 对 BAM 使用结构化列路径，速度更快但体积略大。
+压缩模式：`-m default`（默认）追求最高压缩率；`-m fast` 对 BAM 使用结构化列路径，速度更快但体积略大。`archive` 模式名仅预留，当前不支持输入。
 
 #### 解压文件
 
@@ -295,7 +295,7 @@ pbgz sort input.sam -b -o sorted.bam
 - `-n, --refunpack`: 不将压缩后的参考序列打包进归档；解压时需要提供参考基因组
 - `-t, --threads`: 指定线程数（1-1024，默认为CPU核心数）
 - `-l, --level`: 压缩级别（1-9，1最快，9压缩比最好，默认5）
-- `-m, --mode`: 压缩模式：`archive`（默认，最高压缩率）或 `fast`（BAM 结构化列路径）
+- `-m, --mode`: 压缩模式：`default`（默认，最高压缩率）或 `fast`（BAM 结构化列路径）
 - `-e, --remove`: 压缩成功后删除原文件
 - `-f, --force`: 强制覆盖输出文件
 - `-i, --index`: 压缩时创建 `.pbgzi` 索引（仅 SAM/BAM）
@@ -409,7 +409,7 @@ pbgz decompress sample.bam.pbgz -r hg38.fa -X /path/to/indexes -b -o sample.out.
    - 级别 7-9: 压缩率最高，速度较慢
 3. **多线程**: 根据CPU核心数设置合适的线程数
 4. **复用参考索引**: 使用 `pbgz makeref` 生成一次 `.ni` 文件并通过 `--ni` 复用，或通过 `-N`/`-X` 复用 FAI/GZI 索引（可由 `samtools faidx` 生成）
-5. **选择压缩模式**: 默认 `-m archive` 压缩率最高，`-m fast` 适合更快的 BAM 压缩
+5. **选择压缩模式**: 默认 `-m default` 压缩率最高，`-m fast` 适合更快的 BAM 压缩
 
 #### 解压优化
 

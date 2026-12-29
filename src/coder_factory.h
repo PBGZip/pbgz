@@ -108,7 +108,7 @@ struct QualDecoderArgs {
 enum CoderProfile : uint32_t {
     CODER_PROFILE_NONE    = 0u,
     CODER_PROFILE_FAST    = 1u << 0,
-    CODER_PROFILE_ARCHIVE = 1u << 1,
+    CODER_PROFILE_DEFAULT = 1u << 1,
 };
 
 /* How the engine compression level maps onto a coder. */
@@ -176,7 +176,7 @@ public:
     static std::shared_ptr<coder> makeEncoder(CoderType type, coder_io* io);
 
     /* Resolve a field's encoder for the active -m mode: fast always uses the field's fast
-       default (coder_rans), archive keeps the caller's historical coder. */
+       default (coder_rans), default keeps the caller's historical coder. */
     static CoderType fieldCoderForMode(uint32_t fieldIdx, uint8_t mode, CoderType archiveCoder);
 
     /* Build an encoder through fieldCoderForMode(), applying the level and replacing a coder

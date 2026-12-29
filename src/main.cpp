@@ -88,7 +88,7 @@ static PbgzArg pbgzArgs =
     {'i', "index", no_argument, "make index"},
     {'s', "stat", no_argument, "show statistics data"},
     {'v', "verbose", no_argument, "show codec selection per field and compression speed (MB/s)"},
-    {'m', "mode", required_argument, "<archive|fast> compression mode. archive: highest ratio, textual BAM/SAM path (default); fast: structured column path for BAM, quicker but slightly larger. use for compress"},
+    {'m', "mode", required_argument, "<default|fast> compression mode. default: highest ratio, textual BAM/SAM path (default); fast: structured column path for BAM, quicker but slightly larger. use for compress"},
 };
 
 /* A sibling NI index is eligible for implicit selection only when it is a readable regular
@@ -1257,12 +1257,19 @@ int main(int argc, char** argv) {
             parameter.verbose = true;
             break;
         case 'm': {
-            /* Default archive; explicit "fast" changes it. */
-            parameter.mode = PBGZ_MODE_ARCHIVE;
-            if (optarg != nullptr && (strcmp(optarg, "fast") == 0 || strcmp(optarg, "f") == 0)) {
+            /* Default to the highest-ratio mode; explicit "fast" selects the fast profile. */
+            parameter.mode = PBGZ_MODE_DEFAULT;
+            if (optarg != nullptr && (strcmp(optarg, "default") == 0 || strcmp(optarg, "d") == 0)) {
+                parameter.mode = PBGZ_MODE_DEFAULT;
+            } else if (optarg != nullptr && (strcmp(optarg, "fast") == 0 || strcmp(optarg, "f") == 0)) {
                 parameter.mode = PBGZ_MODE_FAST;
-            } else if (optarg != nullptr && (strcmp(optarg, "archive") != 0 && strcmp(optarg, "a") != 0)) {
-                fprintf(stdout, "Unknown mode '%s' (expected archive|fast); using archive.\n", optarg);
+            } else if (optarg != nullptr && (strcmp(optarg, "archive") == 0 || strcmp(optarg, "a") == 0)) {
+                fprintf(stderr, "Compression mode 'archive' is reserved and not implemented; use default or fast.\n");
+                return 1;
+            } else {
+                fprintf(stderr, "Unsupported compression mode '%s' (supported: default|fast).\n",
+                        optarg != nullptr ? optarg : "");
+                return 1;
             }
             break;
         }

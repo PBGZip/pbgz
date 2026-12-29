@@ -265,7 +265,7 @@ static uint32_t trialProbeStart()
 }
 
 /* Fixed verdict for a field whose fast path has exactly one coder: no trial is run, so no
-   archive-profile coder is exercised during preprocessing. */
+   default-profile coder is exercised during preprocessing. */
 static FieldCodecSelection fixedSelection(CoderType type, uint32_t sampleLen)
 {
     FieldCodecSelection sel;
@@ -2658,7 +2658,7 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
                               bufSize, qualPriorExpected, samTargetLike]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + SAM_QUAL);
                 /* Fast mode uses coder_rans for QUAL; the dedicated QUAL trial only
-                   chooses among archive-profile coders (qual/fcv2/qcm). */
+                   chooses among default-profile coders (qual/fcv2/qcm). */
                 if (mode == PBGZ_MODE_FAST) {
                     info.fields[SAM_QUAL] =
                         fixedSelection(CoderType::RANS, (uint32_t)bufSize);
@@ -2892,9 +2892,9 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                 {
                     PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_QUAL_SELECT);
                     std::vector<CoderType> qualCandidates =
-                        bamFieldCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE);
+                        bamFieldCandidates(SAM_QUAL, PBGZ_MODE_DEFAULT);
                     const std::vector<CoderType> qualExtra =
-                        bamFieldExtremeCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE, compressLevel);
+                        bamFieldExtremeCandidates(SAM_QUAL, PBGZ_MODE_DEFAULT, compressLevel);
                     qualCandidates.insert(qualCandidates.end(), qualExtra.begin(), qualExtra.end());
                     info.fields[SAM_QUAL] = QualSelector::select(qualRecs, qualFreq, compressLevel,
                                                                  qualCandidates, qualPriorExpected,

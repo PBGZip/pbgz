@@ -197,11 +197,11 @@ CompressEngine::~CompressEngine() {
 }
 
 BlockReader* CompressEngine::createBlockReader() {
-    /* BAM always uses the structured column reader, for both -m archive and
+    /* BAM always uses the structured column reader, for both -m default and
        -m fast.  The mode now selects the encoder profile inside BamActuator;
        SAM files continue to use the text reader and SamActuator. */
     /* pbgzAsOpaque: read a pbgz file as opaque binary instead of decoding it. bgzfThreads
-       sizes the parallel BAM inflate stage separately for fast/archive mode (see
+       sizes the parallel BAM inflate stage separately for fast/default mode (see
        bamInflateThreadNum). */
     BlockReader* blockReader = BlockFactory::createBlockReader(
         ioReader, parameter.compressLevel, true, /*bamStruct=*/true, true,
@@ -808,7 +808,7 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
         return;
     }
     if (blockPtr->isRawBam()) {
-        /* Archive-mode raw-record block: render and MD5 are done by the render pool. */
+        /* Default-mode raw-record block: render and MD5 are done by the render pool. */
         return;
     }
     PBGZ_PROF_SCOPE(pbgzprof::READ_MD5);
@@ -816,7 +816,7 @@ void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
                                  (size_t)blockPtr->getDataLen()));
 }
 
-/* Archive-mode BAM render stage: BAM->SAM conversion and per-block MD5 run on a
+/* Default-mode BAM render stage: BAM->SAM conversion and per-block MD5 run on a
    dedicated thread pool, off the reader and the compressing workers. */
 void CompressEngine::engineReaderReady(BlockReader* blockReader) {
     if (renderStageEnabled) {

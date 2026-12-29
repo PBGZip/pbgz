@@ -185,7 +185,7 @@ pbgz compress input.fastq -O /output/directory/
 pbgz compress input.fastq -o output.pbgz -t 8 -l 6
 ```
 
-Compression modes: `-m archive` (default) keeps the highest compression ratio; `-m fast` uses the structured column path for BAM, which is quicker but slightly larger.
+Compression modes: `-m default` (default) keeps the highest compression ratio; `-m fast` uses the structured column path for BAM, which is quicker but slightly larger. The `archive` mode name is reserved for future use and is not accepted.
 
 #### Decompress Files
 
@@ -247,7 +247,7 @@ Index resolution rules:
 - **No `-N` / `-X`**: look for `<reference>.ni` beside the reference first; if absent, look for `<reference>.fai`. For BGZF FASTA, a matching `<reference>.gzi` (or `.gti`) is also required.
 - **`-N <path>`**: if the path is a valid NI file, use NI; otherwise treat it as an FAI file. For a BGZF reference, the GZI index is looked for beside the FAI file; a missing GZI index is an error.
 - **`-X <dir>`**: search the specified directory, preferring `<dir>/<reference>.ni`, then `<dir>/<reference>.fai`. For BGZF FASTA, FAI and GZI must both exist in that directory; if only one is present, the command fails.
-- **Demand loading**: for BAM/SAM decompression and `-n` compression, FAI/GZI indexes reserve a full-size squash buffer and fill 4 MB reference blocks on first use instead of reading the whole FASTA up front; blocks are never evicted, so random access reads each block at most once. NI and FAI produce identical archive bytes for the same mode.
+- **Demand loading**: for BAM/SAM compression (with or without `-n`) and decompression, FAI/GZI indexes reserve a full-size squash buffer and fill 4 MB reference blocks on first use instead of reading the whole FASTA up front; blocks are never evicted, so random access reads each block at most once. NI and FAI produce identical archive bytes for the same mode.
 
 ```bash
 # Build and use the native PBGZ reference index
@@ -295,7 +295,7 @@ pbgz sort input.sam -b -o sorted.bam
 - `-n, --refunpack`: Do not embed the compressed reference in the archive; the reference is needed at decompression
 - `-t, --threads`: Specify thread count (1-1024, default is number of CPU cores)
 - `-l, --level`: Compression level (1-9, 1 is fastest, 9 is best compression ratio, default 5)
-- `-m, --mode`: Compression mode: `archive` (default, highest ratio) or `fast` (structured column path for BAM)
+- `-m, --mode`: Compression mode: `default` (default, highest ratio) or `fast` (structured column path for BAM)
 - `-e, --remove`: Delete original file after successful compression
 - `-f, --force`: Force overwrite output file
 - `-i, --index`: Create a `.pbgzi` index during compression (SAM/BAM only)
@@ -411,7 +411,7 @@ pbgz decompress sample.bam.pbgz -r hg38.fa -X /path/to/indexes -b -o sample.out.
    - Level 7-9: Highest compression ratio, slower speed
 3. **Multi-threading**: Set appropriate thread count based on number of CPU cores
 4. **Reuse reference index**: Use `pbgz makeref` once to create a `.ni` file and pass it with `--ni`, or reuse a FAI/GZI index (`samtools faidx`) with `-N` or `-X`
-5. **Choose compression mode**: Use the default `-m archive` for best ratio, or `-m fast` for quicker BAM compression
+5. **Choose compression mode**: Use the default `-m default` for best ratio, or `-m fast` for quicker BAM compression
 
 #### Decompression Optimization
 

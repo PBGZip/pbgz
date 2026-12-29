@@ -625,9 +625,9 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
                                          bool priorTree,
                                          bool targetScenario)
 {
-    std::vector<CoderType> candidates = samFieldCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE);
+    std::vector<CoderType> candidates = samFieldCandidates(SAM_QUAL, PBGZ_MODE_DEFAULT);
     const std::vector<CoderType> extra =
-        samFieldExtremeCandidates(SAM_QUAL, PBGZ_MODE_ARCHIVE, compressLevel);
+        samFieldExtremeCandidates(SAM_QUAL, PBGZ_MODE_DEFAULT, compressLevel);
     candidates.insert(candidates.end(), extra.begin(), extra.end());
     return select(records, freqByByte, compressLevel, candidates, priorTree, targetScenario);
 }

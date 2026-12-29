@@ -243,7 +243,7 @@ public:
         bamPrebuilt = value;
     }
 
-    /* Archive-mode BAM block: payload is raw records, worker renders to SAM text. */
+    /* Default-mode BAM block: payload is raw records, worker renders to SAM text. */
     bool isRawBam() const {
         return rawBam;
     }
@@ -287,7 +287,7 @@ private:
     bool md5Ready = false;
     std::shared_ptr<BamColumns> bamCols;
     bool bamPrebuilt = false;      /* payload already is a BAM byte stream (see setBamPrebuilt) */
-    bool rawBam = false;           /* archive-mode block carries raw BAM records, worker renders to SAM text */
+    bool rawBam = false;           /* default-mode block carries raw BAM records, worker renders to SAM text */
     std::shared_ptr<const std::vector<BamRef>> bamRefs; /* BAM ref table for worker-side rendering */
     int32_t qnameVerdictSnapshot = kVerdictUnset;
     int32_t qualCoderSnapshot = kVerdictUnset;

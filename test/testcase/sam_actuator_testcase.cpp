@@ -929,7 +929,7 @@ TEST_F(SamActuatorTest, testSeqExceptionRunFormStream) {
      */
     ASSERT_NE(engine.getPreprocessInfoMut(), nullptr);
     ASSERT_EQ(CodecSelector::analyze(pInBlock, 0, *engine.getPreprocessInfoMut(),
-                                     para.compressLevel, PBGZ_MODE_ARCHIVE, &refGene), 0);
+                                     para.compressLevel, PBGZ_MODE_DEFAULT, &refGene), 0);
     ASSERT_EQ(engine.getPreprocessInfoMut()->nposForm.load(), 2);
 
     SamCodecActuator actuator(pInBlock, pOutBlock, &engine, &refGene);
