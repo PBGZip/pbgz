@@ -748,7 +748,8 @@ bool Reference::loadFromFaiFile(const std::string& faiFile, const std::string& g
 }
 
 bool Reference::readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint64_t offset,
-                                     size_t len, uint8_t* out) {
+                                     size_t len, uint8_t* out, std::unique_ptr<uint8_t[]>& rawScratch,
+                                     size_t& rawCapacity) {
     if (len == 0) {
         return true;
     }
@@ -775,14 +776,25 @@ bool Reference::readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint
     }
     const uint64_t startByte = (uint64_t)start128;
     const size_t rawLen = (size_t)(end128 - start128);
-    std::vector<uint8_t> raw(rawLen);
+    if (rawLen > rawCapacity) {
+        rawScratch.reset(new (std::nothrow) uint8_t[rawLen]);
+        if (!rawScratch) {
+            rawCapacity = 0;
+            return false;
+        }
+        rawCapacity = rawLen;
+    }
+    uint8_t* raw = rawScratch.get();
     if (st.bgzf != nullptr) {
+        /* A BGZF handle carries seek state, so only the seek+read is serialized.
+           The line stripping and squash encode below still run concurrently. */
+        std::lock_guard<std::mutex> bgzfLock(st.bgzfMutex);
         if (bgzf_useek(st.bgzf, (off_t)startByte, SEEK_SET) != 0) {
             return false;
         }
         size_t done = 0;
         while (done < rawLen) {
-            const ssize_t n = bgzf_read(st.bgzf, raw.data() + done, rawLen - done);
+            const ssize_t n = bgzf_read(st.bgzf, raw + done, rawLen - done);
             if (n <= 0) {
                 return false;
             }
@@ -794,7 +806,7 @@ bool Reference::readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint
         }
         size_t done = 0;
         while (done < rawLen) {
-            const ssize_t n = pread(st.fd, raw.data() + done, rawLen - done,
+            const ssize_t n = pread(st.fd, raw + done, rawLen - done,
                                     (off_t)(startByte + done));
             if (n < 0) {
                 if (errno == EINTR) {
@@ -808,17 +820,30 @@ bool Reference::readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint
             done += (size_t)n;
         }
     }
-    /* The FAI offset spans complete FASTA lines; remove CR/LF so out holds exactly
-       the requested contiguous bases. */
+    /* The FAI offset spans complete FASTA lines.  Strip the per-line endings with
+       a line-wise copy instead of a branch per base; FASTAs use a fixed line
+       layout (lineBytes includes the CR/LF bytes). */
+    const size_t lineEnding = (size_t)(fi.lineBytes - fi.lineBases);
     size_t outN = 0;
-    for (uint8_t c : raw) {
-        if (c == '\n' || c == '\r') {
-            continue;
-        }
-        if (outN >= len) {
+    size_t rawPos = 0;
+    uint64_t inLine = offset % fi.lineBases;
+    while (outN < len) {
+        const size_t lineLeft = (size_t)std::min<uint64_t>(fi.lineBases - inLine, len - outN);
+        if (rawPos >= rawLen || lineLeft == 0) {
             return false;
         }
-        out[outN++] = c;
+        const size_t take = std::min<size_t>(lineLeft, rawLen - rawPos);
+        std::memcpy(out + outN, raw + rawPos, take);
+        outN += take;
+        rawPos += take;
+        if (outN == len) {
+            break;
+        }
+        if (rawPos + lineEnding > rawLen) {
+            return false;
+        }
+        rawPos += lineEnding;
+        inLine = 0;
     }
     return outN == len;
 }
@@ -838,7 +863,12 @@ bool Reference::loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t
     if (basesN > (uint64_t)std::numeric_limits<size_t>::max()) {
         return false;
     }
-    std::vector<uint8_t> bases((size_t)basesN);
+    std::unique_ptr<uint8_t[]> bases(new (std::nothrow) uint8_t[(size_t)basesN]);
+    if (!bases) {
+        return false;
+    }
+    std::unique_ptr<uint8_t[]> rawScratch;
+    size_t rawCapacity = 0;
     size_t lo = 0, hi = refSequences.size();
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
@@ -854,7 +884,7 @@ bool Reference::loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t
     size_t seqIndex = lo - 1;
     size_t done = 0;
     uint64_t pos = baseStart;
-    while (done < bases.size()) {
+    while (done < (size_t)basesN) {
         if (seqIndex >= refSequences.size()) {
             return false;
         }
@@ -869,19 +899,20 @@ bool Reference::loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t
         }
         const uint64_t local = pos - span.offset;
         const size_t take = (size_t)std::min<uint64_t>(
-            (uint64_t)(bases.size() - done), span.length - local);
+            (uint64_t)((size_t)basesN - done), span.length - local);
         if (take == 0) {
             ++seqIndex;
             continue;
         }
-        if (!readFaiSequenceRange(st, seqIndex, local, take, bases.data() + done)) {
+        if (!readFaiSequenceRange(st, seqIndex, local, take, bases.get() + done,
+                                  rawScratch, rawCapacity)) {
             return false;
         }
         done += take;
         pos += take;
         ++seqIndex;
     }
-    const int64_t written = actgSquash(bases.data(), (int64_t)bases.size(), out);
+    const int64_t written = actgSquash(bases.get(), (int64_t)basesN, out);
     return written == (int64_t)len;
 }
 
@@ -2113,20 +2144,93 @@ bool Reference::allocateLazySquash(SquashCacheState& st)
                   (unsigned long long)len);
         return false;
     }
-    std::unique_ptr<std::atomic<uint8_t>[]> loaded(
-        new (std::nothrow) std::atomic<uint8_t>[(size_t)blocks]);
-    if (!loaded) {
-        LOG_ERROR("Memory allocation failed for lazy reference block flags (%llu blocks)",
+    std::unique_ptr<SquashCacheState::BlockState[]> blockStates(
+        new (std::nothrow) SquashCacheState::BlockState[(size_t)blocks]);
+    if (!blockStates) {
+        LOG_ERROR("Memory allocation failed for lazy reference block states (%llu blocks)",
                   (unsigned long long)blocks);
         return false;
     }
-    for (size_t i = 0; i < (size_t)blocks; ++i) {
-        loaded[i].store(0, std::memory_order_relaxed);
-    }
     st.data = std::move(data);
-    st.loaded = std::move(loaded);
+    st.blocks = std::move(blockStates);
     st.blockCount = (size_t)blocks;
+    st.activeLoads = 0;
+    const size_t requested = (st.source == SquashCacheState::Source::FAI_FILE) ? 4 : 8;
+    st.maxConcurrentLoads = std::max<size_t>(1, std::min<size_t>((size_t)parallel, requested));
     return true;
+}
+
+/* Load one demand block if needed.  Ready blocks take no lock; different blocks
+   load concurrently (bounded by maxConcurrentLoads), and waiters for the same
+   block sleep on that block's condition variable instead of a global mutex. */
+bool Reference::ensureSquashBlockLoaded(SquashCacheState& st, size_t bi)
+{
+    if (st.blocks == nullptr || bi >= st.blockCount) {
+        return false;
+    }
+    SquashCacheState::BlockState& block = st.blocks[bi];
+    const uint8_t fastState = block.state.load(std::memory_order_acquire);
+    if (fastState == 2) {
+        return true;
+    }
+    if (fastState == 3) {
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(block.mutex);
+    for (;;) {
+        const uint8_t state = block.state.load(std::memory_order_acquire);
+        if (state == 2) {
+            return true;
+        }
+        if (state == 3) {
+            return false;
+        }
+        if (state == 0) {
+            block.state.store(1, std::memory_order_release);
+            lock.unlock();
+            bool loaded = false;
+            {
+                {
+                    std::unique_lock<std::mutex> limitLock(st.loadLimitMutex);
+                    st.loadLimitCv.wait(limitLock, [&st]() {
+                        return st.activeLoads < st.maxConcurrentLoads;
+                    });
+                    st.activeLoads++;
+                }
+                struct ActiveLoadGuard {
+                    SquashCacheState& cache;
+                    ~ActiveLoadGuard() {
+                        {
+                            std::lock_guard<std::mutex> guard(cache.loadLimitMutex);
+                            cache.activeLoads--;
+                        }
+                        cache.loadLimitCv.notify_one();
+                    }
+                } guard{st};
+
+                const int64_t blockStart = (int64_t)bi * st.blockBytes;
+                const int64_t remain = st.squashLen - blockStart;
+                if (remain > 0) {
+                    const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
+                    uint8_t* dst = st.data.get() + blockStart;
+                    if (st.source == SquashCacheState::Source::FAI_FILE) {
+                        loaded = loadFaiSquashBlock(st, blockStart, blen, dst);
+                    } else {
+                        loaded = pread(st.fd, dst, blen, st.squashOffset + blockStart) ==
+                                 (ssize_t)blen;
+                    }
+                }
+            }
+            lock.lock();
+            block.state.store(loaded ? 2 : 3, std::memory_order_release);
+            block.done.notify_all();
+            return loaded;
+        }
+        block.done.wait(lock, [&block]() {
+            return block.state.load(std::memory_order_acquire) != 1;
+        });
+    }
 }
 
 /* Get ACTG bases of specified length at specified position */
@@ -2138,7 +2242,7 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
         return false;
     }
     SquashCacheState& st = *squashCacheState;
-    if (st.data == nullptr || st.loaded == nullptr || st.blockBytes <= 0) {
+    if (st.data == nullptr || st.blocks == nullptr || st.blockBytes <= 0) {
         return false;
     }
     if (st.source == SquashCacheState::Source::NI_FILE && st.fd < 0) {
@@ -2158,28 +2262,8 @@ bool Reference::readSquashBytes(int64_t byteOff, size_t len, uint8_t* out)
         if (bi >= st.blockCount) {
             return false;
         }
-        if (st.loaded[bi].load(std::memory_order_acquire) == 0) {
-            std::lock_guard<std::mutex> lock(st.mutex);
-            if (st.loaded[bi].load(std::memory_order_relaxed) == 0) {
-                const int64_t blockStart = (int64_t)bi * st.blockBytes;
-                const int64_t remain = st.squashLen - blockStart;
-                if (remain <= 0) {
-                    return false;
-                }
-                const size_t blen = (size_t)std::min<int64_t>(st.blockBytes, remain);
-                uint8_t* dst = st.data.get() + blockStart;
-                bool loaded = false;
-                if (st.source == SquashCacheState::Source::FAI_FILE) {
-                    loaded = loadFaiSquashBlock(st, blockStart, blen, dst);
-                } else {
-                    loaded = pread(st.fd, dst, blen, st.squashOffset + blockStart) ==
-                             (ssize_t)blen;
-                }
-                if (!loaded) {
-                    return false;
-                }
-                st.loaded[bi].store(1, std::memory_order_release);
-            }
+        if (!ensureSquashBlockLoaded(st, (size_t)bi)) {
+            return false;
         }
         std::memcpy(out + done, st.data.get() + abs, take);
         done += take;

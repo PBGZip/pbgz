@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <htslib/bgzf.h>
 
@@ -183,4 +184,113 @@ TEST_F(FaiReferenceTest, FaiNonDemandLoadsFullSquash) {
     ASSERT_EQ(indexed.getSquashLength(), full.getSquashLength());
     EXPECT_EQ(0, memcmp(indexed.getSquash(), full.getSquash(), full.getSquashLength()));
     EXPECT_EQ(indexed.getFastaChecksum(), full.getFastaChecksum());
+}
+
+TEST_F(FaiReferenceTest, ConcurrentDemandReadsMatchFullReference) {
+    Reference full(fastaPath_, 1);
+    ASSERT_TRUE(full.makeIndex());
+    Reference demand(fastaPath_, 4);
+    demand.setFaiFile(faiPath_);
+    demand.setDemandMode(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+
+    const uint64_t total = s1_.size() + s2_.size();
+    std::atomic<bool> failed(false);
+    std::vector<std::thread> readers;
+    for (uint32_t tid = 0; tid < 8; ++tid) {
+        readers.emplace_back([&, tid]() {
+            uint8_t expected[32], got[32];
+            for (uint64_t step = 0; step < 200 && !failed.load(); ++step) {
+                const uint64_t pos = (tid * 37 + step * 11) % total;
+                const uint32_t len = (uint32_t)std::min<uint64_t>(17, total - pos);
+                full.getStretchActg(expected, len, pos);
+                demand.getStretchActg(got, len, pos);
+                if (memcmp(expected, got, len) != 0) {
+                    failed.store(true);
+                    break;
+                }
+                full.getStretch2Bits1Char(expected, len, pos);
+                demand.getStretch2Bits1Char(got, len, pos);
+                if (memcmp(expected, got, len) != 0) {
+                    failed.store(true);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    EXPECT_FALSE(failed.load());
+}
+
+TEST_F(FaiReferenceTest, ConcurrentDemandReadsAcrossBlocksMatchFullReference) {
+    /* Exceed one 4 MB squash block (16,777,216 bases) so readers touch two
+       independent demand blocks at the same time. */
+    const size_t basesCount = (4u << 20) * 4 + 4096;
+    const std::string path = dir_ + "/two_blocks.fa";
+    const std::string faiPath = path + ".fai";
+    static const char pattern[] = "ACGTNACGTN";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << ">chr1\n";
+        char line[81];
+        for (size_t i = 0; i < basesCount; i += 80) {
+            const size_t n = std::min<size_t>(80, basesCount - i);
+            for (size_t j = 0; j < n; ++j) {
+                line[j] = pattern[(i + j) % 10];
+            }
+            out.write(line, (std::streamsize)n);
+            out.put('\n');
+        }
+    }
+    {
+        std::ofstream out(faiPath, std::ios::binary);
+        out << "chr1\t" << basesCount << "\t6\t80\t81\n";
+    }
+
+    Reference full(path, 1);
+    ASSERT_TRUE(full.makeSquashIndex());
+    Reference demand(path, 4);
+    demand.setFaiFile(faiPath);
+    demand.setDemandMode(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+    ASSERT_EQ(demand.getSquashLength(), full.getSquashLength());
+    EXPECT_EQ(demand.getSquash(), nullptr);
+    EXPECT_GT(demand.getSquashLength(), (int64_t)(4u << 20));
+
+    const uint64_t blockBases = (uint64_t)(4u << 20) * 4;
+    const uint64_t positions[] = {
+        0, blockBases - 7, blockBases - 1, blockBases, blockBases + 1,
+        blockBases + 17, (uint64_t)basesCount - 19, (uint64_t)basesCount - 1
+    };
+    std::atomic<bool> failed(false);
+    std::vector<std::thread> readers;
+    for (size_t tid = 0; tid < 8; ++tid) {
+        readers.emplace_back([&, tid]() {
+            uint8_t expected[32], got[32];
+            for (size_t step = 0; step < 64 && !failed.load(); ++step) {
+                const uint64_t pos = positions[(step + tid) % 8];
+                const uint32_t len = (uint32_t)std::min<uint64_t>(
+                    (step % 4 == 0) ? 24 : 7, (uint64_t)basesCount - pos);
+                if (len == 0) continue;
+                full.getStretchActg(expected, len, pos);
+                demand.getStretchActg(got, len, pos);
+                if (memcmp(expected, got, len) != 0) {
+                    failed.store(true);
+                    break;
+                }
+                full.getStretch2Bits1Char(expected, len, pos);
+                demand.getStretch2Bits1Char(got, len, pos);
+                if (memcmp(expected, got, len) != 0) {
+                    failed.store(true);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    EXPECT_FALSE(failed.load());
 }

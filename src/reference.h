@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <stdint.h>
 #include <string>
 #include <memory>
@@ -287,19 +288,36 @@ private:
         int64_t squashOffset = 0;
         int64_t squashLen = 0;
         int64_t blockBytes = 4LL << 20;   /* 4 MB squash = 16M bases per load block */
+        /* Each block has its own state/mutex so different blocks can be loaded in
+           parallel while the same block is only loaded once.  Ready blocks are
+           read without taking any lock (acquire load of state == 2). */
+        struct BlockState {
+            std::atomic<uint8_t> state;
+            std::mutex mutex;
+            std::condition_variable done;
+            BlockState() : state(0) {}
+        };
         std::unique_ptr<uint8_t[]> data;
-        std::unique_ptr<std::atomic<uint8_t>[]> loaded;
+        std::unique_ptr<BlockState[]> blocks;
         size_t blockCount = 0;
-        std::mutex mutex;
+        /* Bound concurrent block decodes so 16 compression workers do not
+           allocate 16 large FAI scratch buffers at once. */
+        std::mutex loadLimitMutex;
+        std::condition_variable loadLimitCv;
+        size_t activeLoads = 0;
+        size_t maxConcurrentLoads = 1;
+        std::mutex bgzfMutex;
         ~SquashCacheState();
     };
     std::shared_ptr<SquashCacheState> squashCacheState;
     bool allocateLazySquash(SquashCacheState& st);
+    bool ensureSquashBlockLoaded(SquashCacheState& st, size_t bi);
     bool readSquashBytes(int64_t byteOff, size_t len, uint8_t* out);
     bool loadFromFaiFile(const std::string& faiFile, const std::string& gziFile, bool demand);
     bool loadFaiSquashBlock(SquashCacheState& st, int64_t byteOff, size_t len, uint8_t* out);
     bool readFaiSequenceRange(SquashCacheState& st, size_t seqIndex, uint64_t offset,
-                              size_t len, uint8_t* out);
+                              size_t len, uint8_t* out, std::unique_ptr<uint8_t[]>& rawScratch,
+                              size_t& rawCapacity);
     bool resolveFaiGziPath();
 
     // One byte per squash byte, set to 1 once covered by a read; written by worker threads.
