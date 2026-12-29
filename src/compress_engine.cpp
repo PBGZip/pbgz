@@ -904,11 +904,26 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     }
 
     /* Total input length in the units the samples were taken in (uncompressed); 0 means
-       unknown (piped input). Only the reader thread knows it. */
+       unknown (piped input). Only the reader thread knows it.
+       A seekable BAM/BGZF input reports its *compressed* size, while the samples come
+       from the uncompressed blocks; extrapolating with the compressed size would
+       under-estimate the QUAL volume by the BGZF ratio (~4-6x for BAM). Estimate the
+       uncompressed size from the BGZF member headers instead. */
     uint64_t inputTotalBytes = 0;
     SeekableReader* fileReader = dynamic_cast<SeekableReader*>(ioReader);
     if (fileReader != nullptr && fileReader->getFileSize() > 0) {
-        inputTotalBytes = (uint64_t)fileReader->getFileSize();
+        const uint64_t rawSize = (uint64_t)fileReader->getFileSize();
+        int64_t uncompressed = 0;
+        if (parameter.inputFile != STDIN) {
+            uncompressed = PathUtil::estimateGzUncompressedSize(parameter.inputFile);
+            if (uncompressed <= 0) {
+                uncompressed = PathUtil::getGzUncompressedSize(parameter.inputFile);
+            }
+        }
+        inputTotalBytes = (uncompressed > 0) ? (uint64_t)uncompressed : rawSize;
+        if (uncompressed > 0 && parameter.verbose) {
+            LOG_INFO("Input length estimated at %lld bytes uncompressed.", (long long)uncompressed);
+        }
     } else if (parameter.inputFile != STDIN) {
         const int64_t uncompressed = PathUtil::getGzUncompressedSize(parameter.inputFile);
         if (uncompressed > 0) {
