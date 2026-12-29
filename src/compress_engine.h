@@ -51,13 +51,13 @@ public:
     /* Build the file-level OPTION layout plan on its own thread (see buildSamOptionPlan). */
     void startSamOptionPlan(RoughIOBlock* blockPtr);
 
-    /* Archive-mode BAM: launch the SAM render (conversion) thread pool. */
+    /* Default-mode BAM: launch the SAM render (conversion) thread pool. */
     virtual void engineReaderReady(BlockReader* blockReader) override;
 
-    /* Archive-mode BAM: divert raw-record blocks into the render stage. */
+    /* Default-mode BAM: divert raw-record blocks into the render stage. */
     virtual void dispatchInputBlock(RoughIOBlock* blockPtr) override;
 
-    /* Archive-mode BAM: flush + join the render stage before the coder end markers. */
+    /* Default-mode BAM: flush + join the render stage before the coder end markers. */
     virtual void renderStageDrain() override;
 
 protected:

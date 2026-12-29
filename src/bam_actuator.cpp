@@ -813,10 +813,10 @@ int32_t BamCodecActuator::encodeColumn(uint32_t fieldIdx, CoderType fallback, co
     }
     std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), name);
     std::shared_ptr<coder> coder;
-    if (compressMode() == PBGZ_MODE_ARCHIVE) {
+    if (compressMode() == PBGZ_MODE_DEFAULT) {
         /* Honour the trial verdict, then fall back for coder_fc's whole-block
            size window (small columns cannot use it). */
-        CoderType picked = pickedCoder(fieldIdx, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+        CoderType picked = pickedCoder(fieldIdx, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
         if (picked == CoderType::FC && (size <= kBamFcMin || size >= FC_MAX_LEN)) {
             picked = CoderType::BWT_CM;
         }
@@ -885,7 +885,7 @@ public:
             }
         } seedGuard{seedPre, seedBid};
 
-        if (owner_.compressMode() != PBGZ_MODE_ARCHIVE || cols->tags.empty()) {
+        if (owner_.compressMode() != PBGZ_MODE_DEFAULT || cols->tags.empty()) {
             return encodeRawTags(streamMeta);
         }
         detectDerivedTags();
@@ -1843,7 +1843,7 @@ int32_t BamCodecActuator::encodeTagsColumn(Json::Value& streamMeta)
 int32_t BamCodecActuator::encodeQnameColumn(const uint8_t* qnameStream, size_t qnameStreamSize,
                                             uint32_t nRecords, Json::Value& streamMeta)
 {
-    if (compressMode() != PBGZ_MODE_ARCHIVE) {
+    if (compressMode() != PBGZ_MODE_DEFAULT) {
         return encodeQnameChunk(qnameStream, qnameStreamSize, nRecords, 0, streamMeta);
     }
     /* Only a block that mixes QNAME formats loses context: the common (plain) shape has
@@ -1934,7 +1934,7 @@ int32_t BamCodecActuator::encodeQnameChunk(const uint8_t* qnameStream, size_t qn
                                            uint32_t nRecords, uint32_t qbase,
                                            Json::Value& streamMeta)
 {
-    if (compressMode() == PBGZ_MODE_ARCHIVE) {
+    if (compressMode() == PBGZ_MODE_DEFAULT) {
         /* One pass over the newline-separated column into the SAM-shaped buffer; no
            per-record std::string (10k allocations per block). */
         const auto qbT0 = pbgzprof::nowOrZero();
@@ -2070,8 +2070,8 @@ int32_t BamCodecActuator::encodeRawBwtColumn(uint32_t fieldIdx, const uint8_t* d
 {
     std::shared_ptr<coder_io> io = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), name);
     std::shared_ptr<coder> coder;
-    if (compressMode() == PBGZ_MODE_ARCHIVE) {
-        CoderType picked = pickedCoder(fieldIdx, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+    if (compressMode() == PBGZ_MODE_DEFAULT) {
+        CoderType picked = pickedCoder(fieldIdx, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
         if (picked == CoderType::FC && (size <= kBamFcMin || size >= FC_MAX_LEN)) {
             picked = CoderType::BWT_CM;
         }
@@ -2194,7 +2194,7 @@ int32_t BamCodecActuator::encodePosColumn(Json::Value& streamMeta)
         putUvarint(buf, (uint64_t)d);
         prev = val;
     }
-    CoderType coderType = pickedCoder(SAM_POS, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+    CoderType coderType = pickedCoder(SAM_POS, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
     if (coderType != CoderType::ARITH) {
         coderType = CoderType::BWT_CM;
     }
@@ -2515,7 +2515,7 @@ int32_t BamCodecActuator::encodeCigarText(Json::Value& streamMeta)
 
 int32_t BamCodecActuator::encodeCigarColumn(Json::Value& streamMeta)
 {
-    if (compressMode() == PBGZ_MODE_ARCHIVE) {
+    if (compressMode() == PBGZ_MODE_DEFAULT) {
         return encodeCigarText(streamMeta);
     }
     /* One varint per BAM cigar op, plus the per-record op count as its own column. */
@@ -2538,7 +2538,7 @@ int32_t BamCodecActuator::encodeCigarColumn(Json::Value& streamMeta)
 
 int32_t BamCodecActuator::encodeLseqColumn(Json::Value& streamMeta)
 {
-    if (compressMode() != PBGZ_MODE_ARCHIVE) {
+    if (compressMode() != PBGZ_MODE_DEFAULT) {
         /* Fast keeps the plain length column. */
         std::vector<uint8_t> stream;
         stream.reserve(cols->lSeq.size() * 2);
@@ -2777,7 +2777,7 @@ int32_t BamCodecActuator::encodeSeqNoRefRaw(Json::Value& meta)
                 }
                 CoderType rawCoder = CoderType::FC;
                 bool noPack = false;
-                if (compressMode() == PBGZ_MODE_ARCHIVE && engineCompressLevel() < 9 &&
+                if (compressMode() == PBGZ_MODE_DEFAULT && engineCompressLevel() < 9 &&
                     !hasN) {
                     /* BAM no-ref raw SEQ uses the same per-block probe as SAM.  BAM files
                        are BGZF-compressed and roughly half the byte size of their SAM text,
@@ -3040,7 +3040,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
     };
 
     if (!anyRef) {
-        if (compressMode() == PBGZ_MODE_ARCHIVE) {
+        if (compressMode() == PBGZ_MODE_DEFAULT) {
             if (noRef) {
                 std::vector<SeqConsensusWindow> windows;
                 const auto consT0 = pbgzprof::nowOrZero();
@@ -3067,7 +3067,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
         pbgzEngine->markReferenceUsed();
     }
 
-    const bool xorPayload = (compressMode() == PBGZ_MODE_ARCHIVE);
+    const bool xorPayload = (compressMode() == PBGZ_MODE_DEFAULT);
     const PreprocessInfo* preInfo = (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     const bool splitIns = xorPayload && anyRef && preInfo != nullptr &&
                           preInfo->seqSplitMode.load(std::memory_order_relaxed) == 1;
@@ -3093,7 +3093,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
         (legacyCoder == CoderType::ARITH_K || legacyCoder == CoderType::ARITH_CTX)) {
         legacyCoder = CoderType::FC;
     }
-    if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() && !diffRaw.empty() && !splitIns) {
+    if (compressMode() == PBGZ_MODE_DEFAULT && !diff.empty() && !diffRaw.empty() && !splitIns) {
         /* Mirror the SAM path's per-block layout choice: try the legacy whole-diff
            stream and the raw-split layout, and keep the raw split only when it is
            clearly smaller.  The split layout pins its match stream to BWT_CM, which
@@ -3188,7 +3188,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
         }
         return finishSeqColumn((int32_t)savedOut->getDataLen(), streamMeta);
     }
-    if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() && !diffRaw.empty()) {
+    if (compressMode() == PBGZ_MODE_DEFAULT && !diff.empty() && !diffRaw.empty()) {
         return finishSeqColumn(encodeSeqSplitDiffColumn(diff, diffRaw, streamMeta, matchCoder,
                                                         splitIns ? &insBuf : nullptr, true),
                                streamMeta);
@@ -3198,7 +3198,7 @@ int32_t BamCodecActuator::encodeSeqColumnRef(Json::Value& streamMeta)
     }
     return finishSeqColumn(encodeSeqDiffColumn(diff, streamMeta, xorPayload, matchCoder,
                                                splitIns ? &insBuf : nullptr,
-                                               compressMode() == PBGZ_MODE_ARCHIVE),
+                                               compressMode() == PBGZ_MODE_DEFAULT),
                            streamMeta);
 }
 
@@ -3348,7 +3348,7 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
        (reference matches), so the zero runs and the surviving bytes travel in two
        entropy-coded streams.  A non-sparse diff keeps the single whole-column form. */
     const SeqRleSplit rle = splitSeqMatchStream(diff.data(), (uint32_t)diff.size());
-    if (allowCoderProbe && !rle.useRle && compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty() &&
+    if (allowCoderProbe && !rle.useRle && compressMode() == PBGZ_MODE_DEFAULT && !diff.empty() &&
         matchCoder != CoderType::BWT_CM && engineCompressLevel() < 9) {
         /* The file-level verdict is taken on a pre-selection sample that can be unlike a
            real block (SRR11303786: the sample keeps coder_fc while every block's order-1
@@ -3362,7 +3362,7 @@ int32_t BamCodecActuator::encodeSeqDiffColumn(const std::vector<uint8_t>& diff,
     } else {
         markSeqProbeDoneForBlock();
     }
-    if (compressMode() == PBGZ_MODE_ARCHIVE && !diff.empty()) {
+    if (compressMode() == PBGZ_MODE_DEFAULT && !diff.empty()) {
         if (rle.useRle) {
             /* BWT_CM is forced here, as in the SAM path: encodeColumn() would apply the
                file-level SEQ verdict (coder_fc on ctvt_17T3) to the RLE run stream,
@@ -3897,7 +3897,7 @@ int32_t BamCodecActuator::encodeSeqConsensus(const std::vector<SeqConsensusWindo
 
 int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
 {
-    if (compressMode() == PBGZ_MODE_ARCHIVE) {
+    if (compressMode() == PBGZ_MODE_DEFAULT) {
         /* SAM archive's QUAL path: frequency table + a record-level QUAL coder.
            coder_qual uses each record's SEQ as context; this is the same encoder
            that SamActuator uses for its archive QUAL column. */
@@ -3947,7 +3947,7 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
             return (ca != cb) ? (ca > cb) : (a.first < b.first);
         });
 
-        CoderType picked = pickedCoder(SAM_QUAL, CoderType::QUAL, PBGZ_MODE_ARCHIVE);
+        CoderType picked = pickedCoder(SAM_QUAL, CoderType::QUAL, PBGZ_MODE_DEFAULT);
         const PreprocessInfo* preInfo =
             (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
         const FieldCodecSelection* sel =
@@ -4409,8 +4409,8 @@ int32_t BamCodecActuator::encodeFlagColumn(Json::Value& streamMeta)
             return (uint32_t)io.data_len;
         };
         auto canReuseTrial = [&](size_t sz) -> bool {
-            if (compressMode() != PBGZ_MODE_ARCHIVE) return false;
-            CoderType picked = pickedCoder(SAM_FLAG, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            if (compressMode() != PBGZ_MODE_DEFAULT) return false;
+            CoderType picked = pickedCoder(SAM_FLAG, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
             if (picked == CoderType::FC && (sz <= kBamFcMin || sz >= FC_MAX_LEN)) {
                 picked = CoderType::BWT_CM;
             }
@@ -4538,7 +4538,7 @@ int32_t BamCodecActuator::encodeRnameNextColumns(Json::Value& streamMeta)
             std::vector<uint8_t> buf(d.size() * 2 + (1u << 20));
             std::shared_ptr<coder_io> io = std::make_shared<coder_io>(
                 buf.data(), (int32_t)buf.size(), &ioErrSink, "RNEXT");
-            CoderType picked = pickedCoder(SAM_RNEXT, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            CoderType picked = pickedCoder(SAM_RNEXT, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
             if (picked == CoderType::FC && (d.size() <= kBamFcMin || d.size() >= FC_MAX_LEN)) {
                 picked = CoderType::BWT_CM;
             }
@@ -4628,8 +4628,8 @@ int32_t BamCodecActuator::encodeMapqColumn(Json::Value& streamMeta)
             return (uint32_t)io.data_len;
         };
         auto canReuseTrial = [&](size_t sz) -> bool {
-            if (compressMode() != PBGZ_MODE_ARCHIVE) return false;
-            CoderType picked = pickedCoder(SAM_MAPQ, CoderType::BWT_CM, PBGZ_MODE_ARCHIVE);
+            if (compressMode() != PBGZ_MODE_DEFAULT) return false;
+            CoderType picked = pickedCoder(SAM_MAPQ, CoderType::BWT_CM, PBGZ_MODE_DEFAULT);
             if (picked == CoderType::FC && (sz <= kBamFcMin || sz >= FC_MAX_LEN)) {
                 picked = CoderType::BWT_CM;
             }

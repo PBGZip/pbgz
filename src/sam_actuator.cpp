@@ -637,7 +637,7 @@ int32_t SamCodecActuator::preAnalysis() {
         return -1;
     }
 
-    /* Archive-mode reader offload: render a raw-record BAM block into SAM text before the usual passes. */
+    /* Default-mode reader offload: render a raw-record BAM block into SAM text before the usual passes. */
     if (inBlockPtr->isRawBam()) {
         if (0 != bamRenderRawBlockToText(inBlockPtr)) {
             LOG_ERROR("SAM block(%ld): failed to render raw BAM records to text.",
@@ -894,7 +894,7 @@ int32_t SamCodecActuator::encodeQnameColumn(uint32_t& fieldSrcLen, Json::Value& 
     }
 
     /* Fast mode writes QNAME as one column through coder_rans; the affix/qname layouts are
-       archive-profile coders and would be rejected at encoder construction anyway. */
+       default-profile coders and would be rejected at encoder construction anyway. */
     if (compressMode() == PBGZ_MODE_FAST) {
         LOG_DEBUG("Id will compress in all (fast mode).");
         return compressIdFieldInAll(fieldSrcLen, fieldMeta);
@@ -3687,7 +3687,7 @@ int32_t SamCodecActuator::encodeSeqMatchBlock(
            no-reference branch reads every record from the same stream. */
         const bool rawSplitCandidate =
             !splitRawBuf.empty() && !splitMatchBuf.empty() && !rle.useRle &&
-            seqAnyUsedReference && compressMode() == PBGZ_MODE_ARCHIVE &&
+            seqAnyUsedReference && compressMode() == PBGZ_MODE_DEFAULT &&
             (baseNCount != 0 || engineCompressLevel() >= 9);
         const uint32_t splitDstBefore = outBlockPtr->getDataLen();
         const Json::Value::ArrayIndex splitStreamsBefore = metaStreams.size();

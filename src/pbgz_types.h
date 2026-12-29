@@ -15,11 +15,13 @@
 #include <string>
 #include <unistd.h>
 
-/* Compression mode: archive (default) uses the high-ratio textual SAM/BAM path; fast
-   uses the structured column path, quicker on BAM but trading a little ratio. */
+/* Compression mode: default uses the high-ratio textual SAM/BAM path; fast uses the
+   structured column path, quicker on BAM but trading a little ratio.  archive is
+   reserved for a future profile and is not implemented (and not accepted by the CLI). */
 enum {
-    PBGZ_MODE_ARCHIVE = 0,
-    PBGZ_MODE_FAST    = 1
+    PBGZ_MODE_DEFAULT = 0,
+    PBGZ_MODE_FAST    = 1,
+    PBGZ_MODE_ARCHIVE = 2   /* reserved, not implemented */
 };
 
 typedef struct PbgzParameter{
@@ -35,7 +37,7 @@ typedef struct PbgzParameter{
     std::string gziIndexFile;        // BGZF GZI index paired with FAI
     std::string indexDir;            // -X: directory searched for NI/FAI/GZI indexes
     bool isUnpackRef;  
-    uint8_t mode;              /* PBGZ_MODE_ARCHIVE or PBGZ_MODE_FAST */
+    uint8_t mode;              /* PBGZ_MODE_DEFAULT or PBGZ_MODE_FAST; archive reserved */
     uint32_t threadNum; 
     uint8_t compressLevel;
     bool isRemoveOriginFile;    // Whether to remove source file
@@ -52,6 +54,7 @@ typedef struct PbgzParameter{
         isDecToBam = false;
         isOverwriteOutFile = false;
         isUnpackRef = false;
+        mode = PBGZ_MODE_DEFAULT;
         threadNum = sysconf(_SC_NPROCESSORS_ONLN);
         compressLevel = 5;
         isRemoveOriginFile = false;

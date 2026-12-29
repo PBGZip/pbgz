@@ -98,7 +98,7 @@ bool supportsAffix(uint32_t fileType, uint32_t fieldIdx)
         return samFieldCandidate(fieldIdx, CoderType::AFFIX_MATCH);
     }
     return isFastqType(fileType) && fastqFieldCandidate(fieldIdx, CoderType::AFFIX_MATCH,
-                                                        PBGZ_MODE_ARCHIVE);
+                                                        PBGZ_MODE_DEFAULT);
 }
 
 /*---------------------------------------------------------------------------
@@ -109,14 +109,14 @@ bool supportsAffix(uint32_t fileType, uint32_t fieldIdx)
    the lead on a strictly smaller result. Kept here so candidate lists can be any order. */
 const CoderDescriptor kCoderDescriptors[] = {
     /* type,                  profiles,               trialLineBased, trialCandidate, trialUsesLevel, minLevel, priority, levelPolicy,                 create,       supports */
-    {CoderType::BWT_CM,       CODER_PROFILE_ARCHIVE,  false,          true,           true,           8,        30,       CoderLevelPolicy::SET_LEVEL, createBwtCm,  supportsAny,  false, false},
-    {CoderType::FC,           CODER_PROFILE_ARCHIVE,  false,          true,           false,          1,        10,       CoderLevelPolicy::NONE,      createFc,     supportsAny,  false, true},
-    {CoderType::AFFIX_MATCH,  CODER_PROFILE_ARCHIVE,  true,           true,           false,          1,        20,       CoderLevelPolicy::NONE,      createAffix,  supportsAffix, true, false},
-    {CoderType::ARITH,        CODER_PROFILE_ARCHIVE,  false,          true,           false,          1,        40,       CoderLevelPolicy::SET_LEVEL, createArith,  supportsAny,  false, false},
-    {CoderType::ARITH_K,      CODER_PROFILE_ARCHIVE,  false,          false,          false,          1,        41,       CoderLevelPolicy::NONE,      createArithK, supportsAny,  false, true},
+    {CoderType::BWT_CM,       CODER_PROFILE_DEFAULT,  false,          true,           true,           8,        30,       CoderLevelPolicy::SET_LEVEL, createBwtCm,  supportsAny,  false, false},
+    {CoderType::FC,           CODER_PROFILE_DEFAULT,  false,          true,           false,          1,        10,       CoderLevelPolicy::NONE,      createFc,     supportsAny,  false, true},
+    {CoderType::AFFIX_MATCH,  CODER_PROFILE_DEFAULT,  true,           true,           false,          1,        20,       CoderLevelPolicy::NONE,      createAffix,  supportsAffix, true, false},
+    {CoderType::ARITH,        CODER_PROFILE_DEFAULT,  false,          true,           false,          1,        40,       CoderLevelPolicy::SET_LEVEL, createArith,  supportsAny,  false, false},
+    {CoderType::ARITH_K,      CODER_PROFILE_DEFAULT,  false,          false,          false,          1,        41,       CoderLevelPolicy::NONE,      createArithK, supportsAny,  false, true},
     /* SEQ-only fast context coder: order-2 arithmetic context model. It is only listed
        in the SAM SEQ candidate row, so no other field can select it. */
-    {CoderType::ARITH_CTX,      CODER_PROFILE_ARCHIVE,  false,          true,           false,          1,        45,       CoderLevelPolicy::NONE,      createArithCtx, supportsAny,  false, true},
+    {CoderType::ARITH_CTX,      CODER_PROFILE_DEFAULT,  false,          true,           false,          1,        45,       CoderLevelPolicy::NONE,      createArithCtx, supportsAny,  false, true},
     {CoderType::RANS,         CODER_PROFILE_FAST,     false,          true,           false,          1,        50,       CoderLevelPolicy::NONE,      createRans,   supportsAny,  false, false},
 
     /* coder_lzma was removed as too slow (see the header comment). */
@@ -124,20 +124,20 @@ const CoderDescriptor kCoderDescriptors[] = {
     /* coder_qcm is an order-2 context model for the quality column. It is an ordinary
        byte-stream coder applicable to any field; only the QUAL candidate list offers it.
        Last in trial order (priority 60) so a tie keeps the incumbent. */
-    {CoderType::QCM,          CODER_PROFILE_ARCHIVE,  false,          true,           false,          1,        60,       CoderLevelPolicy::NONE,      createQcm,    supportsAny,  false, false},
+    {CoderType::QCM,          CODER_PROFILE_DEFAULT,  false,          true,           false,          1,        60,       CoderLevelPolicy::NONE,      createQcm,    supportsAny,  false, false},
 
     /* coder_qname codes a whole name per line (dedicated QNAME path, see
        compressIdFieldQname). Never a trial candidate; its row lets a stream be rebuilt by
        magic alone (see makeFieldDecoder). */
-    {CoderType::QNAME,        CODER_PROFILE_ARCHIVE,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      createQname,  supportsAny,  false, false},
+    {CoderType::QNAME,        CODER_PROFILE_DEFAULT,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      createQname,  supportsAny,  false, false},
     /* The dedup layout's flag/distance stream; selected by the QNAME encoder, never a trial. */
-    {CoderType::QNAME_DEDUP,  CODER_PROFILE_ARCHIVE,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      createQnameDedup, supportsAny, false, false},
+    {CoderType::QNAME_DEDUP,  CODER_PROFILE_DEFAULT,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      createQnameDedup, supportsAny, false, false},
 
     /* QUAL (coder_qual) and FCV2 (coder_fcv2) do not inherit coder and need record-level
        input, so they have no create function here; their rows only record that they are
-       archive coders. */
-    {CoderType::FCV2,         CODER_PROFILE_ARCHIVE,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      nullptr,      supportsFcv2, false, false},
-    {CoderType::QUAL,         CODER_PROFILE_ARCHIVE,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      nullptr,      supportsAny,  false, false},
+       default-profile coders. */
+    {CoderType::FCV2,         CODER_PROFILE_DEFAULT,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      nullptr,      supportsFcv2, false, false},
+    {CoderType::QUAL,         CODER_PROFILE_DEFAULT,  false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      nullptr,      supportsAny,  false, false},
 
     /* coder_simple_rc was removed (lossy); kept only as an enum placeholder. */
     {CoderType::SIMPLE_RC,    CODER_PROFILE_NONE,     false,          false,          false,          1,        0,        CoderLevelPolicy::NONE,      nullptr,      supportsAny,  false, false},
@@ -177,7 +177,7 @@ bool CoderFactory::eligibleProfile(CoderType type, uint8_t mode)
     if (d == nullptr) {
         return false;
     }
-    const uint32_t bit = (mode == PBGZ_MODE_FAST) ? CODER_PROFILE_FAST : CODER_PROFILE_ARCHIVE;
+    const uint32_t bit = (mode == PBGZ_MODE_FAST) ? CODER_PROFILE_FAST : CODER_PROFILE_DEFAULT;
     return (d->profiles & bit) != 0;
 }
 

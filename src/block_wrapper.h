@@ -313,10 +313,10 @@ class PbgzBlockWriter;
  *
  * One libdeflate inflate worker sustains ~665 MB/s through the parallel BGZF
  * pipeline on the reference host. Fast mode consumes input faster per coding
- * thread, so it gets a higher inflate-worker ratio than archive mode:
+ * thread, so it gets a higher inflate-worker ratio than default mode:
  * - fast: one inflate worker per 4 coding threads (rounded up, at least one):
  *   t=16 -> 4, t=32 -> 8.
- * - archive: one inflate worker per 6 coding threads (rounded up, at least
+ * - default: one inflate worker per 6 coding threads (rounded up, at least
  *   one): t=16 -> 3, t=32 -> 6. Large BAM tests favored 3 workers for lowest
  *   archive wall time; the extra CPU cost is accepted.
  */

@@ -50,7 +50,7 @@ public:
      * unknown); mode selects per-field candidate lists; reference enables the SEQ trial.
      */
     static int32_t analyze(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
-                           uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_ARCHIVE,
+                           uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_DEFAULT,
                            Reference* reference = nullptr);
 
     /*
@@ -59,7 +59,7 @@ public:
      * currently mirrors the SAM table but is maintained independently.
      */
     static int32_t analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
-                              uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_ARCHIVE,
+                              uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_DEFAULT,
                               Reference* reference = nullptr);
 
     /*

@@ -1445,7 +1445,7 @@ int32_t FastqCodecActuator::compressQuality() {
     std::shared_ptr<coder_io> qualityIo = makeCoderIo(outBlockPtr->getCurrent(), outBlockPtr->getRemain(), "QUAL");
 
     const uint8_t mode = (pbgzEngine != nullptr) ? pbgzEngine->getParameter().mode
-                                                : (uint8_t)PBGZ_MODE_ARCHIVE;
+                                                : (uint8_t)PBGZ_MODE_DEFAULT;
     CoderType pickedQualCoder = fastqFieldDefaultCoder(FQ_QUAL, mode, CoderType::QUAL);
     const PreprocessInfo* preInfo = (pbgzEngine != nullptr) ? pbgzEngine->getPreprocessInfo() : nullptr;
     if (preInfo != nullptr) {

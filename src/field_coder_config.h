@@ -20,7 +20,7 @@
 
 /*
  * Per-field encoder configuration table for SAM, split by compression profile:
- * archive (candidates/fallback) for -m archive, fast (fastCandidates/fastFallback)
+ * default (candidates/fallback) for -m default, fast (fastCandidates/fastFallback)
  * for -m fast. Changing a field's candidates or default touches only this table;
  * actual selectability is the intersection with CoderFactory's descriptor table.
  *
@@ -29,7 +29,7 @@
  */
 
 struct FieldCoderConfig {
-    /* Archive profile (default -m archive). */
+    /* Default profile (-m default). */
     std::vector<CoderType> candidates;
     CoderType fallback;
 
@@ -134,11 +134,11 @@ inline const std::vector<CoderType>& samFieldCandidates(uint32_t fieldIdx, uint8
 }
 
 /* Extra candidate a row takes on at the top compression level (-l9, the extreme-ratio
-   path): coder_bwt_cm for SEQ/QUAL when the archive row does not list it already. */
+   path): coder_bwt_cm for SEQ/QUAL when the default row does not list it already. */
 inline std::vector<CoderType> extremeBwtCmCandidate(const std::vector<CoderType>& base,
                                                    uint8_t mode, uint8_t level)
 {
-    if (level < 9 || mode != PBGZ_MODE_ARCHIVE ||
+    if (level < 9 || mode != PBGZ_MODE_DEFAULT ||
         std::find(base.begin(), base.end(), CoderType::BWT_CM) != base.end()) {
         return {};
     }
@@ -146,7 +146,7 @@ inline std::vector<CoderType> extremeBwtCmCandidate(const std::vector<CoderType>
 }
 
 /* Extra candidates a field takes on at the top compression level (-l9, the extreme-ratio path):
-   coder_bwt_cm for SEQ and QUAL, which do not list it in the default archive row. */
+   coder_bwt_cm for SEQ and QUAL, which do not list it in the default row. */
 inline std::vector<CoderType> samFieldExtremeCandidates(uint32_t fieldIdx, uint8_t mode, uint8_t level)
 {
     if (fieldIdx != SAM_SEQ && fieldIdx != SAM_QUAL) {
@@ -162,10 +162,10 @@ inline bool samFieldCandidate(uint32_t fieldIdx, CoderType type, uint8_t mode)
     return std::find(list.begin(), list.end(), type) != list.end();
 }
 
-/* Archive-profile membership (historical accessor; the QUAL path uses it). */
+/* Default-profile membership (historical accessor; the QUAL path uses it). */
 inline bool samFieldCandidate(uint32_t fieldIdx, CoderType type)
 {
-    return samFieldCandidate(fieldIdx, type, PBGZ_MODE_ARCHIVE);
+    return samFieldCandidate(fieldIdx, type, PBGZ_MODE_DEFAULT);
 }
 
 /* Whether the QUAL column may use this coder: the QUAL selector trials exactly the coders
@@ -217,7 +217,7 @@ inline CoderType fastqFieldDefaultCoder(uint32_t fieldIdx, uint8_t mode, CoderTy
     return (mode == PBGZ_MODE_FAST) ? cfg->fastFallback : cfg->fallback;
 }
 
-/* Archive-profile default coder; returns the caller-supplied fallback when nothing is registered. */
+/* Default-profile default coder; returns the caller-supplied fallback when nothing is registered. */
 inline CoderType samFieldDefaultCoder(uint32_t fieldIdx, CoderType fallback)
 {
     const FieldCoderConfig* cfg = samFieldCoderConfig(fieldIdx);
@@ -268,7 +268,7 @@ inline bool bamFieldCandidate(uint32_t fieldIdx, CoderType type, uint8_t mode)
 
 inline bool bamFieldCandidate(uint32_t fieldIdx, CoderType type)
 {
-    return bamFieldCandidate(fieldIdx, type, PBGZ_MODE_ARCHIVE);
+    return bamFieldCandidate(fieldIdx, type, PBGZ_MODE_DEFAULT);
 }
 
 inline CoderType bamFieldDefaultCoder(uint32_t fieldIdx, CoderType fallback)
