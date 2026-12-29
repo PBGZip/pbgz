@@ -1675,7 +1675,7 @@ bool Reference::loadSquashAndMatched() {
                 supportMax / 1024 / 1024, (refGeneSquashlen << 2) / 1024 / 1024);
     }
 
-    if (!demandMode) {
+    if (!demandMode || demandTrackMatched) {
         refGeneSquashMatchedlen = refGeneSquashlen; /* One byte per squash byte: matched flag. */
         /* safeAlloc zeroes the buffer, i.e. nothing matched yet. */
         refGeneSquashMatched = MemoryUtil::safeAlloc<std::atomic<uint8_t>>(refGeneSquashMatchedlen);
@@ -2085,7 +2085,13 @@ void Reference::updateMatchedGene(uint64_t actgPos, uint32_t matchLength) {
 
 /* Get reference squash buffer */
 const uint8_t* Reference::getSquash() const {
-    return this->refGeneSquash;
+    if (this->refGeneSquash != nullptr) {
+        return this->refGeneSquash;
+    }
+    if (demandMode && squashCacheState != nullptr && squashCacheState->materialized) {
+        return squashCacheState->data.get();
+    }
+    return nullptr;
 }
 
 /* Get reference squash buffer length */
@@ -2112,13 +2118,15 @@ const std::string& Reference::getFastaChecksum() {
 
 /* Clear unmatched reference to zero */
 void Reference::sanitizeRefSquash(int64_t startSquashPos, int64_t len) {
-    if (refGeneSquashMatched == nullptr) {
+    const uint8_t* base = getSquash();
+    if (base == nullptr || refGeneSquashMatched == nullptr) {
         return;
     }
+    uint8_t* squash = const_cast<uint8_t*>(base);
     uint64_t e = startSquashPos + len;
     for (uint64_t n = startSquashPos; n < e; n++) {
-        *(refGeneSquash + n) = refGeneSquashMatched[n].load(std::memory_order_relaxed)
-                                   ? (*(refGeneSquash + n)) : 0;
+        squash[n] = refGeneSquashMatched[n].load(std::memory_order_relaxed)
+                        ? squash[n] : 0;
     }
 }
 
@@ -2157,6 +2165,55 @@ bool Reference::allocateLazySquash(SquashCacheState& st)
     st.activeLoads = 0;
     const size_t requested = (st.source == SquashCacheState::Source::FAI_FILE) ? 4 : 8;
     st.maxConcurrentLoads = std::max<size_t>(1, std::min<size_t>((size_t)parallel, requested));
+    return true;
+}
+
+/* Materialize every remaining lazy block.  Reference packing needs the full
+   contiguous squash even when the data path only touched part of the reference;
+   different blocks are filled in parallel using the same per-block loaders. */
+bool Reference::materializeDemandSquash()
+{
+    if (!demandMode || squashCacheState == nullptr) {
+        return refGeneSquash != nullptr;
+    }
+    SquashCacheState& st = *squashCacheState;
+    if (st.materialized) {
+        return st.data != nullptr;
+    }
+    if (st.data == nullptr || st.blocks == nullptr || st.blockCount == 0) {
+        return false;
+    }
+    const size_t workers = std::max<size_t>(
+        1, std::min<size_t>((size_t)parallel, st.maxConcurrentLoads));
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    auto worker = [&]() {
+        while (ok.load(std::memory_order_relaxed)) {
+            const size_t bi = next.fetch_add(1, std::memory_order_relaxed);
+            if (bi >= st.blockCount) {
+                break;
+            }
+            if (!ensureSquashBlockLoaded(st, bi)) {
+                ok.store(false, std::memory_order_relaxed);
+                break;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    for (size_t i = 1; i < workers; ++i) {
+        threads.emplace_back(worker);
+    }
+    worker();
+    for (auto& t : threads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    if (!ok.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    st.materialized = true;
     return true;
 }
 
@@ -2380,7 +2437,16 @@ void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) 
     if (outLen == 0) {
         return;
     }
-    if (demandMode && refGeneSquash == nullptr) {
+    const uint8_t* squash = refGeneSquash;
+    if (squash == nullptr && demandMode && squashCacheState != nullptr &&
+        squashCacheState->materialized) {
+        squash = squashCacheState->data.get();
+    }
+    if (squash == nullptr) {
+        if (!demandMode) {
+            std::memset(out, 0, outLen);
+            return;
+        }
         const int64_t byteOff = (int64_t)(actgPos >> 2);
         const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
         static thread_local std::vector<uint8_t> tmp;
@@ -2392,7 +2458,7 @@ void Reference::getStretchActg(uint8_t *out, uint32_t outLen, uint64_t actgPos) 
         squashStretchActg(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
         return;
     }
-    squashStretchActg(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
+    squashStretchActg(out, outLen, squash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }
 
 /* Convert to ACTG based on the last 2 bits of each byte */
@@ -2422,7 +2488,16 @@ void Reference::getStretch2Bits1Char(uint8_t *out, uint32_t outLen, uint64_t act
     if (outLen == 0) {
         return;
     }
-    if (demandMode && refGeneSquash == nullptr) {
+    const uint8_t* squash = refGeneSquash;
+    if (squash == nullptr && demandMode && squashCacheState != nullptr &&
+        squashCacheState->materialized) {
+        squash = squashCacheState->data.get();
+    }
+    if (squash == nullptr) {
+        if (!demandMode) {
+            std::memset(out, 0, outLen);
+            return;
+        }
         const int64_t byteOff = (int64_t)(actgPos >> 2);
         const int64_t lastByte = (int64_t)((actgPos + (uint64_t)outLen - 1) >> 2);
         static thread_local std::vector<uint8_t> tmp;
@@ -2434,5 +2509,5 @@ void Reference::getStretch2Bits1Char(uint8_t *out, uint32_t outLen, uint64_t act
         squashStretch2Bits(out, outLen, tmp.data(), (uint32_t)(actgPos & 0x3));
         return;
     }
-    squashStretch2Bits(out, outLen, refGeneSquash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
+    squashStretch2Bits(out, outLen, squash + (actgPos >> 2), (uint32_t)(actgPos & 0x3));
 }

@@ -294,3 +294,34 @@ TEST_F(FaiReferenceTest, ConcurrentDemandReadsAcrossBlocksMatchFullReference) {
     }
     EXPECT_FALSE(failed.load());
 }
+
+TEST_F(FaiReferenceTest, DemandMaterializeMatchesFullAndSanitizesMatchedRanges) {
+    Reference full(fastaPath_, 4);
+    ASSERT_TRUE(full.makeSquashIndex());
+
+    Reference demand(fastaPath_, 4);
+    demand.setFaiFile(faiPath_);
+    demand.setDemandMode(true);
+    demand.setDemandTrackMatched(true);
+    ASSERT_TRUE(demand.makeSquashIndex());
+    EXPECT_EQ(demand.getSquash(), nullptr);
+
+    uint8_t got[8];
+    demand.getStretch2Bits1Char(got, 8, 0);
+    demand.updateMatchedGene(0, 8);  /* first 8 bases = first 2 squash bytes */
+
+    ASSERT_TRUE(demand.materializeDemandSquash());
+    ASSERT_NE(demand.getSquash(), nullptr);
+    ASSERT_EQ(demand.getSquashLength(), full.getSquashLength());
+    EXPECT_EQ(0, memcmp(full.getSquash(), demand.getSquash(), full.getSquashLength()));
+
+    const int64_t len = full.getSquashLength();
+    demand.sanitizeRefSquash(0, len);
+    ASSERT_GE(len, 3);
+    EXPECT_EQ(0, memcmp(full.getSquash(), demand.getSquash(), 2));
+    for (int64_t i = 2; i < len; ++i) {
+        EXPECT_EQ(0, demand.getSquash()[i]) << "byte " << i;
+    }
+    /* Repeated materialization is a no-op. */
+    EXPECT_TRUE(demand.materializeDemandSquash());
+}

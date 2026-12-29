@@ -1348,9 +1348,14 @@ bool CompressEngine::initReference() {
         const bool needIndex =
             (parameter.inputFile == STDIN) ||
             !BlockUtil::isSAMBlock(BlockUtil::detectInputFileType(parameter.inputFile));
-        /* --refunpack (-n) does not pack the reference, so a BAM/SAM run can read the
-           NI squash on demand instead of loading it whole. */
-        pRefGene->setDemandMode(parameter.isUnpackRef && !needIndex);
+        /* BAM/SAM references are loaded on demand from NI/FAI for both modes:
+           with -n the lazy blocks are used until EOF; without -n the remaining
+           blocks are materialized only when the reference is packed into the
+           archive, so startup no longer pays the full reference load. */
+        pRefGene->setDemandMode(!needIndex);
+        /* A packed reference is sanitized against the matched-position bitmap;
+           keep that bitmap in demand mode too (unpacked -n skips it). */
+        pRefGene->setDemandTrackMatched(!needIndex && !parameter.isUnpackRef);
         const bool ok = needIndex ? pRefGene->makeIndex() : pRefGene->makeSquashIndex();
         if (!ok) {
             LOG_ERROR("Build reference index from %s failed.", parameter.referenceGenic.c_str());
@@ -1378,6 +1383,12 @@ uint32_t CompressEngine::calcPackRefeBlockSize() {
 /*  Save reference genome */
 int64_t CompressEngine::packReference(int64_t &maxBlockLen, int64_t &totalEncLen, bool isSanitizeRef,
                                       bool syncAux) {
+    if (pRefGene == nullptr || !pRefGene->materializeDemandSquash() ||
+        pRefGene->getSquash() == nullptr) {
+        LOG_ERROR("Failed to materialize reference squash for packing.");
+        taskFailed.store(true);
+        return 0;
+    }
     int64_t block = 0, offset = 0;
     std::vector<std::thread> tpools;
 
@@ -1553,16 +1564,17 @@ void CompressEngine::setDataBlockPosition(uint32_t blockId) {
         refeMeta["fasta_name"] = PathUtil::getFileName(pRefGene->getFastaFileName());
         refeMeta["fasta_len"] = (Json::Value::Int64)(PathUtil::getFileSize(pRefGene->getFastaFileName()));
         /* A demand-loaded NI/FAI reference has no FASTA checksum pass in the FAI case
-           (and performing one would defeat demand loading).  Keep archive metadata
-           identical for both index types by leaving the hash empty in that mode;
-           packed references still carry the full FASTA checksum. */
+           (and performing one would defeat demand loading).  Unpacked archives keep
+           the hash empty for both index types; packed archives carry it when the
+           index metadata provides it (NI), otherwise leave it empty. */
         const bool indexDemand = pRefGene->isDemandMode() &&
                                  (pRefGene->loadedFromNiFile() ||
                                   pRefGene->loadedFromFaiFile());
         const ChecksumType refeHashType = pRefGene->getFastaChecksumType();
         refeMeta[kChecksumMethodKey] = checksumTypeTag(refeHashType);
-        const std::string refeHash = indexDemand ? std::string()
-                                                 : pRefGene->getFastaChecksum();
+        const bool unpackedDemand = indexDemand && parameter.isUnpackRef;
+        const std::string refeHash = unpackedDemand ? std::string()
+                                                    : pRefGene->getFastaChecksum();
         if (refeHashType == ChecksumType::FarmHash128) {
             refeMeta["fasta_hash"] = refeHash;
         } else {
