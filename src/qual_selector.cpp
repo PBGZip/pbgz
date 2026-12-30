@@ -715,10 +715,18 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
         }
     }
     /* Wide quality alphabets and long reads use the dedicated long-read fcv2
-       tiers (escape leaf + cycleWrap) instead of being rejected outright. */
+       tiers (escape leaf + cycleWrap) instead of being rejected outright.
+       A constant quality alphabet (single symbol) has nothing for the context
+       models to model: keep the old path that omits fcv2 so such files pay no
+       extra trial time and produce identical output. */
     const bool longReadOrWide = (qualityAlphabet > (uint32_t)FCV2_TREE_CAP) ||
                                 (meanLen >= (uint64_t)QUAL_LONG_READ_LEN);
     std::vector<CoderType> activeCandidates = candidates;
+    if (longReadOrWide && qualityAlphabet <= 1 && contains(activeCandidates, CoderType::FCV2)) {
+        activeCandidates.erase(
+            std::remove(activeCandidates.begin(), activeCandidates.end(), CoderType::FCV2),
+            activeCandidates.end());
+    }
 
     /* Only the coders the caller's candidate row lists are trialled. */
     const bool tryQual  = contains(activeCandidates, CoderType::QUAL);
