@@ -284,6 +284,12 @@ struct PreprocessInfo {
        the affix layout. */
     std::atomic<int32_t> qnameUseAffix;
 
+    /* File-level gate set by the first-block QNAME layout trial: 1 when the
+       chosen dedup layout also has sparse numeric tail segments (RNAS x/y shape),
+       so later blocks may use the sparse segment layout and context-coded flags.
+       0 keeps the existing QNAME code path untouched. */
+    std::atomic<int32_t> qnameSparseNumeric;
+
     /* QUAL coder override from the reader-side multi-block confirmation; -1 means use the
        file-level fields[SAM_QUAL] verdict. Written only by CodecSelector::confirmQualCoder
        and read by compressQuality, so a late switch is safe: every block records its own
@@ -472,7 +478,7 @@ struct PreprocessInfo {
 
     /* Initializers follow the declaration order of the members. */
     PreprocessInfo() : fileType(TYPE_UNKNOW), state(PreprocessState::IDLE), sampleBytes(0), scannedBytes(0),
-                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1),
+                       qualPriorTrainingBytes(0), seqMatchCoder(-1), seqSplitMode(-1), tagLayout(-1), bamTrialMode(-1), bamTrialBlocks(0), bamColSum(0), bamBinSum(0), tagTextSkip(-1), seqSelfRefMode(-1), seqMatchTrialDone(0), nposForm(-1), qnameUseAffix(-1), qnameSparseNumeric(0),
                        qnameAffixSize(0), qnameQnameSize(0), qnameDedupSize(0), qnameTrialBytes(0), qnameTrialLines(0),
                        qnameConfirmBlocks(0), qnameInitialBlockId(UINT32_MAX), qnameConfirmed(true),
                        seqFastEligible(-1), seqChosenCoder(-1),
@@ -533,6 +539,7 @@ struct PreprocessInfo {
         }
         nposForm.store(-1, std::memory_order_relaxed);
         qnameUseAffix.store(-1, std::memory_order_relaxed);
+        qnameSparseNumeric.store(0, std::memory_order_relaxed);
         qualCoderOverride.store(-1, std::memory_order_relaxed);
         qualConfirmIncumbent = 0;
         qualConfirmChallenger = 0;
@@ -648,6 +655,16 @@ struct PreprocessInfo {
     void setQnameUseAffix(int32_t useAffix)
     {
         qnameUseAffix.store(useAffix, std::memory_order_release);
+    }
+
+    void setQnameSparseNumeric(bool enabled)
+    {
+        qnameSparseNumeric.store(enabled ? 1 : 0, std::memory_order_release);
+    }
+
+    bool qnameSparseNumericEnabled() const
+    {
+        return qnameSparseNumeric.load(std::memory_order_acquire) != 0;
     }
 
     /* QUAL coder chosen by the multi-block confirmation, or -1 for the initial verdict. */

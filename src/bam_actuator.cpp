@@ -354,6 +354,47 @@ static bool bamQnameInitStreams(const Json::Value& splitMeta, const uint8_t*& cu
             }
             s.counter.reset(m["intw"].asUInt(), m["intk"].asUInt());
             s.counterLeft = m["numv"].asUInt();
+        } else if (s.mode == "sparsed") {
+            uint32_t pos = 0;
+            uint32_t num = 0;
+            if (!readVarint(payload, dst, pos, num) || num < 2 || num > kMaxSparseEntries) {
+                LOG_ERROR("BAM QNAME: sparse sub-stream %u has a bad dictionary count", (unsigned)i);
+                return false;
+            }
+            if (s.padw >= 24) {
+                return false;
+            }
+            uint64_t acc = 0;
+            s.dict.reserve(num);
+            for (uint32_t e = 0; e < num; ++e) {
+                uint64_t delta = 0;
+                if (!readVarint64(payload, dst, pos, delta) || acc > UINT64_MAX - delta) {
+                    LOG_ERROR("BAM QNAME: sparse sub-stream %u has a truncated dictionary", (unsigned)i);
+                    return false;
+                }
+                acc += delta;
+                std::string text;
+                if (!bamQnameAppendValue(text, acc, s.padw)) {
+                    return false;
+                }
+                text.push_back((char)s.sep);
+                s.dict.push_back(std::move(text));
+            }
+            if (pos > dst || dst - pos < 8) {
+                return false;
+            }
+            const uint32_t intw = m["intw"].asUInt();
+            const uint32_t intk = m["intk"].asUInt();
+            if (intk != 0 || intw < 1 || intw > 13) {
+                return false;
+            }
+            s.rc.input((char*)(payload + pos), (char*)(payload + dst));
+            s.rc.StartDecode();
+            if (s.rc.err != 0) {
+                return false;
+            }
+            s.model.reset(intw, intk);
+            s.modelActive = true;
         } else if (s.mode == "hexd") {
             s.alpha = m["hexa"].asString();
             s.minLen = m["hexn"].asUInt();
@@ -405,6 +446,17 @@ static bool bamQnameDecodeSegment(BamQnameSubStream& s, std::string& out)
             return false;
         }
         out.push_back((char)s.sep);
+        return true;
+    }
+    if (s.mode == "sparsed") {
+        if (!s.modelActive) {
+            return false;
+        }
+        const uint64_t idx = s.model.decode(s.rc);
+        if (s.rc.err != 0 || idx >= s.dict.size()) {
+            return false;
+        }
+        out += s.dict[(size_t)idx];
         return true;
     }
     if (s.mode == "intd" || s.mode == "intu") {
@@ -2020,8 +2072,10 @@ int32_t BamCodecActuator::encodeQnameChunk(const uint8_t* qnameStream, size_t qn
                     encLen = encodeQnameByQname(in, outBlockPtr, &ioErrSink, 0, qmeta,
                                                 fieldSrcLen);
                 } else if (verdict == 2 && splittable) {
+                    const bool optimize =
+                        (preInfo != nullptr) && preInfo->qnameSparseNumericEnabled();
                     encLen = encodeQnameDedup(in, analysis, outBlockPtr, &ioErrSink, 0, qmeta,
-                                              fieldSrcLen);
+                                              fieldSrcLen, optimize);
                 } else if (splittable) {
                     encLen = encodeQnameSplit(in, analysis, outBlockPtr, &ioErrSink, 0, qmeta,
                                               fieldSrcLen);

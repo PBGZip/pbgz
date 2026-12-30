@@ -1894,6 +1894,11 @@ static bool selectQnameLayoutFromColumn(const uint8_t* buffer, const std::vector
     sel.bestCompLen = (bestLen > 0) ? (uint32_t)bestLen : 0;
     info.fields[SAM_QNAME] = sel;
     info.setQnameUseAffix(layout);
+    /* The sparse numeric QNAME path is a file-level gate: only a dedup layout whose
+       sampled tail segments are numeric and sparse enters it.  Other files keep the
+       exact old encoder path for every block. */
+    info.setQnameSparseNumeric(layout == 2 &&
+                               qnameSparseNumericFits(in, analysis, QNAME_TRIAL_LINES));
 
     /* Seed the reader-thread confirmation. A full 20k-line first sample needs no
        second stage; the default 10k-read block does. */

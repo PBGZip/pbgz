@@ -200,6 +200,40 @@ void buildFastqBlock(RoughIOBlock* block, uint32_t numRecords, uint32_t readLen)
     block->setBlockType(FASTQ_GEN2);
 }
 
+/* Build a block of SAM lines whose QNAMEs follow an Illumina colon shape with
+   either sparse (RNAS-like) or dense tail coordinates; every generated name is
+   emitted twice to make the dedup layout win. */
+void buildSparseQnameBlock(RoughIOBlock* block, bool sparse)
+{
+    uint8_t* buffer = block->getBuffer();
+    std::vector<size_t>& npos = block->getNpos();
+    std::mt19937 rng(2026);
+    uint32_t offset = 0;
+    std::vector<std::string> names;
+    names.reserve(6000);
+    for (uint32_t pair = 0; pair < 6000; ++pair) {
+        const int tile = 1101 + (int)(pair % 40);
+        const int x = sparse ? (1000 + (int)(rng() % 400) * 20)
+                             : (1000 + (int)(rng() % 14000));
+        const int y = sparse ? (1000 + (int)(rng() % 300) * 20)
+                             : (1000 + (int)(rng() % 12000));
+        names.push_back("VH00830:5:AAAMVLKHV:" + std::to_string(1 + (pair & 1u)) +
+                        ":" + std::to_string(tile) + ":" + std::to_string(x) + ":" +
+                        std::to_string(y));
+    }
+    for (uint32_t copy = 0; copy < 2; ++copy) {
+        for (uint32_t pair = 0; pair < names.size(); ++pair) {
+            std::string line = names[pair] + "\t0\tchr1\t" + std::to_string(pair + 1) +
+                               "\t60\t10M\t=\t1\t10\tACGTACGTAC\tIIIIIIIIII\n";
+            memcpy(buffer + offset, line.data(), line.size());
+            offset += (uint32_t)line.size();
+            npos.push_back(offset - 1);
+        }
+    }
+    block->setDataLen(offset);
+    block->setBlockType(SAM);
+}
+
 } // namespace
 
 class CodecSelectorTest : public ::testing::Test {
@@ -816,4 +850,32 @@ TEST_F(CodecSelectorTest, TrialWinnerPolicyByLevel)
     /* Levels below 8 keep the deterministic size-only verdict. */
     EXPECT_EQ(CodecSelector::chooseTrialWinner(sel, 5, chosenLen), CoderType::FC);
     EXPECT_EQ(chosenLen, 1000u);
+}
+
+/* The sparse numeric QNAME path is gated strictly by data shape: it opens only
+ * for a dedup layout with sparse numeric tail segments, and stays closed for the
+ * same layout with dense coordinates. */
+TEST_F(CodecSelectorTest, QnameSparseGateFollowsSegmentShape)
+{
+    {
+        RoughIOBlock block(4 << 20);
+        buildSparseQnameBlock(&block, true);
+        PreprocessInfo info;
+        ASSERT_EQ(CodecSelector::analyze(&block, (1ull << 30), info), 0);
+        ASSERT_EQ(info.fields[SAM_QNAME].status, FieldStatus::SELECTED);
+        EXPECT_EQ(info.fields[SAM_QNAME].selectedCoder, CoderType::AFFIX_MATCH);
+        // The dedup layout wins on repeated names; the sparse tail opens the gate.
+        EXPECT_EQ(info.qnameUseAffix.load(), 2);
+        EXPECT_TRUE(info.qnameSparseNumericEnabled());
+    }
+    {
+        RoughIOBlock block(4 << 20);
+        buildSparseQnameBlock(&block, false);
+        PreprocessInfo info;
+        ASSERT_EQ(CodecSelector::analyze(&block, (1ull << 30), info), 0);
+        ASSERT_EQ(info.fields[SAM_QNAME].status, FieldStatus::SELECTED);
+        // Dense coordinates must not enter the sparse path even under dedup.
+        EXPECT_FALSE(info.qnameSparseNumericEnabled());
+        EXPECT_EQ(info.qnameUseAffix.load(), 2);
+    }
 }

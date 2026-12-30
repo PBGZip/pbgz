@@ -317,8 +317,10 @@ int32_t SamCodecActuator::compressIdFieldQname(uint32_t& fieldSrcLen, Json::Valu
 }
 
 int32_t SamCodecActuator::compressIdFieldDedup(uint32_t& fieldSrcLen, Json::Value& fieldMeta) {
+    const PreprocessInfo* pre = preprocessInfoMut();
+    const bool optimize = (pre != nullptr) && pre->qnameSparseNumericEnabled();
     return encodeQnameDedup(qnameColumnInput(), idAnalysis, outBlockPtr, &ioErrSink, 0, fieldMeta,
-                            fieldSrcLen);
+                            fieldSrcLen, optimize);
 }
 
 
@@ -4884,6 +4886,8 @@ int32_t SamCodecActuator::initIdDecoder(uint32_t i, const Json::Value& idStreamM
                         idStreamMetaItem["mode"].asString() == "intu";
     const bool isNumeric = idStreamMetaItem.isMember("mode") &&
                            idStreamMetaItem["mode"].asString() == "numeric";
+    const bool isSparse = idStreamMetaItem.isMember("mode") &&
+                          idStreamMetaItem["mode"].asString() == "sparsed";
     (void)isNumeric;
         if (isConst) {
             /* The payload is the segment's own text, stored once for the whole block. */
@@ -4894,8 +4898,8 @@ int32_t SamCodecActuator::initIdDecoder(uint32_t i, const Json::Value& idStreamM
         } else if (isHex) {
             /* The payload is uniform character codes: no coder of its own either. */
             idDecoders.push_back(nullptr);
-        } else if (isCnt) {
-            /* The payload is a coded delta sequence: neither text nor a varint buffer. */
+        } else if (isCnt || isSparse) {
+            /* The payload is a coded sequence: neither text nor a varint buffer. */
             idDecoders.push_back(nullptr);
         } else if (isInt || isIntu) {
             /* The payload is the value-domain stream itself (no outer coder). */
@@ -4939,6 +4943,8 @@ int32_t SamCodecActuator::initIdStreamState(uint32_t i, const Json::Value& idStr
                         idStreamMetaItem["mode"].asString() == "dict";
     const bool isHex = idStreamMetaItem.isMember("mode") &&
                        idStreamMetaItem["mode"].asString() == "hexd";
+    const bool isSparse = idStreamMetaItem.isMember("mode") &&
+                          idStreamMetaItem["mode"].asString() == "sparsed";
     (void)dstLength;
         uint8_t* nbuf = nullptr;
         uint32_t nlen = 0;
@@ -5045,6 +5051,90 @@ int32_t SamCodecActuator::initIdStreamState(uint32_t i, const Json::Value& idStr
                     return -1;
                 }
                 wp += writeVarint(nbuf + wp, (uint32_t)acc);
+            }
+            nlen = wp;
+        } else if (isSparse) {
+            /* Sparse numeric dictionary: delta-coded sorted values, then one
+               adaptive full-bit tree index per line.  Expand the indices into the
+               absolute varint form the dictionary reconstruction branch reads. */
+            const uint8_t* p = inBlockPtr->getBuffer() + readOffset;
+            uint32_t pos = 0;
+            uint32_t num = 0;
+            if (!readVarint(p, dstLength, pos, num) || num < 2 || num > kMaxSparseEntries) {
+                LOG_ERROR("Decode id sparse sub-stream(%u): bad dictionary count", i);
+                return -1;
+            }
+            const uint32_t padw = idStreamMetaItem.isMember("padw")
+                                      ? idStreamMetaItem["padw"].asUInt() : 0;
+            if (padw >= 24) {
+                LOG_ERROR("Decode id sparse sub-stream(%u): bad pad width", i);
+                return -1;
+            }
+            const uint8_t sep = (i < idAnalysis.symbols.size())
+                                    ? (uint8_t)idAnalysis.symbols[i] : (uint8_t)'\t';
+            uint64_t acc = 0;
+            dictEntries.reserve(num);
+            for (uint32_t e = 0; e < num; ++e) {
+                uint64_t delta = 0;
+                if (!readVarint64(p, dstLength, pos, delta) || acc > UINT64_MAX - delta) {
+                    LOG_ERROR("Decode id sparse sub-stream(%u): truncated dictionary", i);
+                    return -1;
+                }
+                acc += delta;
+                char tmp[32];
+                const int n = (padw > 0)
+                                  ? snprintf(tmp, sizeof(tmp), "%0*llu", (int)padw,
+                                             (unsigned long long)acc)
+                                  : snprintf(tmp, sizeof(tmp), "%llu",
+                                             (unsigned long long)acc);
+                if (n <= 0 || n >= (int)sizeof(tmp)) {
+                    LOG_ERROR("Decode id sparse sub-stream(%u): bad dictionary value", i);
+                    return -1;
+                }
+                std::string text(tmp, (size_t)n);
+                text.push_back((char)sep);
+                dictEntries.push_back(std::move(text));
+            }
+            if (pos > dstLength || dstLength - pos < 8) {
+                LOG_ERROR("Decode id sparse sub-stream(%u): missing index stream", i);
+                return -1;
+            }
+            const uint32_t intw = idStreamMetaItem["intw"].asUInt();
+            const uint32_t intk = idStreamMetaItem["intk"].asUInt();
+            if (intk != 0 || intw < 1 || intw > 13) {
+                LOG_ERROR("Decode id sparse sub-stream(%u): bad index tree width", i);
+                return -1;
+            }
+            const uint8_t* ip = p + pos;
+            const uint32_t ilen = dstLength - pos;
+            RangeCoder idxRc;
+            idxRc.input((char*)ip, (char*)(ip + ilen));
+            idxRc.StartDecode();
+            if (idxRc.err != 0) {
+                LOG_ERROR("Decode id sparse sub-stream(%u) failed", i);
+                return -1;
+            }
+            id_int::Model idxModel;
+            idxModel.reset(intw, intk);
+            const uint32_t numValues = idStreamMetaItem["numv"].asUInt();
+            if (numValues > (UINT32_MAX - 8) / 5) {
+                LOG_ERROR("Decode id sparse sub-stream(%u): too many values", i);
+                return -1;
+            }
+            const uint32_t ibufLen = numValues * 5 + 8;
+            nbuf = MemoryUtil::safeAlloc<uint8_t>(ibufLen);
+            if (nbuf == nullptr) {
+                return -1;
+            }
+            uint32_t wp = 0;
+            for (uint32_t k = 0; k < numValues; ++k) {
+                const uint64_t idx = idxModel.decode(idxRc);
+                if (idxRc.err != 0 || idx >= num || wp + 5 > ibufLen) {
+                    MemoryUtil::safeFree(nbuf);
+                    LOG_ERROR("Decode id sparse sub-stream(%u): bad index", i);
+                    return -1;
+                }
+                wp += writeVarint(nbuf + wp, (uint32_t)idx);
             }
             nlen = wp;
         } else if (isHex) {

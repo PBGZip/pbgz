@@ -58,11 +58,15 @@ public:
         return p;
     }
 
-    int32_t encode(const std::vector<uint8_t>& payload, uint32_t lines, uint32_t reps)
+    int32_t encode(const std::vector<uint8_t>& payload, uint32_t lines, uint32_t reps,
+                   int ctxBits = 0)
     {
         coder_io io(packed_, BUFFER_SIZE);
         io.meta["lines"] = (Json::Value::UInt)lines;
         io.meta["reps"] = (Json::Value::UInt)reps;
+        if (ctxBits > 0) {
+            io.meta["ctx"] = (Json::Value::UInt)ctxBits;
+        }
         coder_qname_dedup enc(&io);
         enc.encode_line(payload.data(), (uint32_t)payload.size());
         enc.encode_flush();
@@ -124,4 +128,38 @@ TEST_F(QNameDedupCoderTest, RejectsAMismatchedShape)
     coder_qname_dedup dec(&io);
     /* one byte short of the advertised shape */
     EXPECT_LT(dec.decode_line(roundtrip_, (uint32_t)payload.size() - 1, UINT8_MAX, false), 0);
+}
+
+/* Optional 4-bit prior-flag context (meta "ctx") must round-trip and beat the
+   order-0 flag model on a structured repeat pattern. */
+TEST_F(QNameDedupCoderTest, ContextCodedFlagsRoundtripAndWin)
+{
+    const uint32_t lines = 4096;
+    const uint32_t reps = 2048;
+    std::vector<uint8_t> payload((size_t)lines + (size_t)reps * 3, 0);
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < lines; ++i) {
+        if ((i & 1u) != 0 && written < reps) {
+            payload[i] = 1;
+            const uint32_t dist = 1 + (i % 17);
+            payload[lines + written] = (uint8_t)dist;
+            payload[lines + reps + written] = (uint8_t)(dist >> 8);
+            payload[lines + 2 * reps + written] = 0;
+            ++written;
+        }
+    }
+    const int32_t oldLen = encode(payload, lines, reps, 0);
+    ASSERT_GT(oldLen, 0);
+    const int32_t ctxLen = encode(payload, lines, reps, 4);
+    ASSERT_GT(ctxLen, 0);
+    EXPECT_LT(ctxLen, oldLen);
+
+    coder_io io(packed_, ctxLen);
+    io.meta["lines"] = (Json::Value::UInt)lines;
+    io.meta["reps"] = (Json::Value::UInt)reps;
+    io.meta["ctx"] = 4;
+    coder_qname_dedup dec(&io);
+    ASSERT_EQ(dec.decode_line(roundtrip_, (uint32_t)payload.size(), UINT8_MAX, false),
+              (int32_t)payload.size());
+    EXPECT_EQ(memcmp(roundtrip_, payload.data(), payload.size()), 0);
 }

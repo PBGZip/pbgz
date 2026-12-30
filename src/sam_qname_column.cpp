@@ -16,6 +16,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "coder/coder_affix_match.h"
 #include "coder/coder_bwt_cm.h"
@@ -422,6 +423,7 @@ struct IdValueLayout {
     bool counter = false;
     bool model = false;
     bool uniform = false;
+    bool sparse = false;       /* "sparsed": sorted delta dictionary + index tree */
     bool textWroteOut = false;
     uint32_t srcLength = 0;    /* the varint layout's size, which is what the decoder expands to */
     uint32_t dstLength = 0;
@@ -431,7 +433,163 @@ struct IdValueLayout {
     uint32_t uniBase = 0;
     uint32_t uniTotal = 0;
     uint32_t padWidth = 0;     /* zero-pad the decoded value back to this width */
+    uint32_t sparseEntries = 0;
+    uint32_t sparseWidth = 0;
+    uint32_t sparseRows = 0;
 };
+
+/* Shared shape test for the sparse numeric layout: a small distinct set over
+   a much wider value span, with every value fitting the 32-bit dictionary form. */
+static bool sparseNumericShapeOk(size_t distinct, uint64_t minValue, uint64_t maxValue,
+                                 size_t count)
+{
+    if (distinct < kSparseMinDistinct || distinct > kMaxSparseEntries || count == 0) {
+        return false;
+    }
+    const uint64_t span = (maxValue >= minValue) ? (maxValue - minValue + 1) : 0;
+    if (span < (uint64_t)distinct * (uint64_t)kSparseMinSpanFactor) {
+        return false;
+    }
+    return true;
+}
+
+static bool parseSparseNumericPayload(const std::string& text, uint64_t& value)
+{
+    if (text.empty()) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (size_t k = 0; k < text.size(); ++k) {
+        const char ch = text[k];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint64_t d = (uint64_t)(ch - '0');
+        if (v > (UINT64_MAX - d) / 10) {
+            return false;
+        }
+        v = v * 10 + d;
+    }
+    if (v > 0xFFFFFFFFull) {
+        return false;
+    }
+    value = v;
+    return true;
+}
+
+/* Whether a segment payload list has the sparse numeric shape. */
+static bool sparseNumericShapePayloads(const std::vector<std::string>& payloads)
+{
+    if (payloads.empty()) {
+        return false;
+    }
+    std::unordered_set<uint64_t> distinct;
+    distinct.reserve(std::min<size_t>(payloads.size(), (size_t)kMaxSparseEntries * 2));
+    uint64_t minValue = UINT64_MAX;
+    uint64_t maxValue = 0;
+    for (size_t k = 0; k < payloads.size(); ++k) {
+        uint64_t v = 0;
+        if (!parseSparseNumericPayload(payloads[k], v)) {
+            return false;
+        }
+        if (v < minValue) minValue = v;
+        if (v > maxValue) maxValue = v;
+        if (distinct.insert(v).second && distinct.size() > kMaxSparseEntries) {
+            return false;
+        }
+    }
+    return sparseNumericShapeOk(distinct.size(), minValue, maxValue, payloads.size());
+}
+
+/* Build the "sparsed" layout: sorted numeric dictionary as delta varints,
+   followed by one full-bit adaptive tree code per value index. */
+static bool buildIdSparseLayout(const std::vector<uint64_t>& values, uint32_t padWidth,
+                                std::vector<uint8_t>& out, IdValueLayout& layout)
+{
+    if (values.empty()) {
+        return false;
+    }
+    std::unordered_map<uint64_t, uint32_t> counts;
+    counts.reserve(std::min<size_t>(values.size(), (size_t)kMaxSparseEntries * 2));
+    uint64_t minValue = UINT64_MAX;
+    uint64_t maxValue = 0;
+    for (size_t k = 0; k < values.size(); ++k) {
+        const uint64_t v = values[k];
+        if (v > 0xFFFFFFFFull) {
+            return false;
+        }
+        if (v < minValue) minValue = v;
+        if (v > maxValue) maxValue = v;
+        const auto it = counts.find(v);
+        if (it == counts.end()) {
+            if (counts.size() >= kMaxSparseEntries) {
+                return false;
+            }
+            counts.emplace(v, 1);
+        } else {
+            ++it->second;
+        }
+    }
+    if (!sparseNumericShapeOk(counts.size(), minValue, maxValue, values.size())) {
+        return false;
+    }
+
+    std::vector<uint64_t> dict;
+    dict.reserve(counts.size());
+    for (const auto& kv : counts) {
+        dict.push_back(kv.first);
+    }
+    std::sort(dict.begin(), dict.end());
+    std::unordered_map<uint64_t, uint32_t> indexOf;
+    indexOf.reserve(dict.size() * 2);
+    for (uint32_t i = 0; i < dict.size(); ++i) {
+        indexOf.emplace(dict[i], i);
+    }
+    const uint32_t width = id_int::widthFor((uint64_t)dict.size() - 1);
+    if (width < 1 || width > 13) {
+        return false;
+    }
+
+    out.clear();
+    appendVarint(out, (uint32_t)dict.size());
+    uint64_t prev = 0;
+    for (size_t i = 0; i < dict.size(); ++i) {
+        appendVarint64(out, dict[i] - prev);
+        prev = dict[i];
+    }
+    const size_t dictLen = out.size();
+    const size_t cap = dictLen + values.size() * 4 + (1u << 16);
+    out.resize(cap, 0);
+
+    RangeCoder rc;
+    rc.output((char*)out.data() + dictLen, (char*)out.data() + cap);
+    rc.StartEncode();
+    id_int::Model model;
+    model.reset(width, 0);
+    for (size_t k = 0; k < values.size(); ++k) {
+        const auto it = indexOf.find(values[k]);
+        if (it == indexOf.end()) {
+            return false;
+        }
+        model.encode(rc, it->second);
+    }
+    rc.FinishEncode();
+    if (rc.err != 0) {
+        return false;
+    }
+    const size_t total = dictLen + (size_t)rc.size_out();
+    if (total == 0 || total > cap) {
+        return false;
+    }
+    out.resize(total);
+    layout.sparse = true;
+    layout.dstLength = (uint32_t)total;
+    layout.sparseEntries = (uint32_t)dict.size();
+    layout.sparseWidth = width;
+    layout.sparseRows = (uint32_t)values.size();
+    layout.padWidth = padWidth;
+    return true;
+}
 
 /* What the scan of an all-digit segment produced: values, deltas, varints and test facts. */
 struct IdValueScan {
@@ -768,7 +926,8 @@ static IdValueLayout buildIdValueLayouts(const std::vector<std::string>& texts,
                                          const std::vector<std::string>& payloads,
                                          bool allNumeric, bool constMode, coder_io* io,
                                          RoughIOBlock* outBlock, int64_t segBlockStart,
-                                         coder_err_sink* sink, uint32_t padWidth)
+                                         coder_err_sink* sink, uint32_t padWidth,
+                                         bool allowSparse)
 {
     IdValueLayout layout;
     /* An all-digit segment travels as correlated varints, modelled values, or decimal text. */
@@ -815,6 +974,29 @@ static IdValueLayout buildIdValueLayouts(const std::vector<std::string>& texts,
             outBlock->setDataLen(segBlockStart);
         }
     }
+    /* Sparse numeric layout (only enabled by the file-level gate): try it
+       against the winner above and keep it only when strictly smaller. */
+    if (allowSparse && scan.ok) {
+        std::vector<uint8_t> sparseBuf;
+        IdValueLayout sparse;
+        if (buildIdSparseLayout(scan.values, padWidth, sparseBuf, sparse)) {
+            uint32_t curLen = 0;
+            if (layout.wrote) {
+                curLen = layout.dstLength;
+            } else if (layout.textWroteOut) {
+                curLen = (uint32_t)(outBlock->getDataLen() - segBlockStart);
+            }
+            if (curLen == 0 || sparse.dstLength < curLen) {
+                memcpy(io->data, sparseBuf.data(), sparse.dstLength);
+                io->data_len = sparse.dstLength;
+                io->meta = Json::Value(Json::objectValue);
+                io->meta["magic"] = "int_field";
+                layout = sparse;
+                layout.textWroteOut = false;
+                outBlock->setDataLen(segBlockStart);
+            }
+        }
+    }
     MemoryUtil::safeFree(varBuf);
     layout.padWidth = padWidth;
     return layout;
@@ -832,6 +1014,7 @@ struct IdSplitWinner {
         IntUniform,   /* "intu" */
         Dict,         /* "dict" */
         Hex,          /* "hexd" */
+        Sparse,       /* "sparsed" sparse numeric dictionary + index tree */
     };
     Kind kind = Text;
     uint32_t dstLength = 0;
@@ -978,6 +1161,9 @@ static IdSplitWinner settleIdSplitLayout(const IdSplitSegments& seg, bool constM
         /* The value layout wrote its payload itself and settled the data length already. */
         outBlock->setDataLen(segBlockStart + value.dstLength);
         winner.dstLength = value.dstLength;
+    } else if (value.sparse) {
+        outBlock->setDataLen(segBlockStart + value.dstLength);
+        winner.dstLength = value.dstLength;
     } else {
         if (!value.textWroteOut) {
             if (!value.numeric) {
@@ -1023,6 +1209,8 @@ static IdSplitWinner settleIdSplitLayout(const IdSplitSegments& seg, bool constM
         winner.kind = IdSplitWinner::IntUniform;
     } else if (value.model) {
         winner.kind = IdSplitWinner::IntModel;
+    } else if (value.sparse) {
+        winner.kind = IdSplitWinner::Sparse;
     } else {
         winner.kind = IdSplitWinner::Text;
     }
@@ -1095,6 +1283,17 @@ static Json::Value buildIdSplitMeta(const IdSplitWinner& winner, uint32_t splitI
             meta["padw"] = (Json::Value::UInt)value.padWidth;
         }
         break;
+    case IdSplitWinner::Sparse:
+        meta["mode"] = "sparsed";
+        meta["dictn"] = (Json::Value::UInt)value.sparseEntries;
+        meta["numv"] = (Json::Value::UInt)value.sparseRows;
+        meta["intw"] = (Json::Value::UInt)value.sparseWidth;
+        meta["intk"] = 0;
+        meta["coder"]["magic"] = "int_field";
+        if (value.padWidth > 0) {
+            meta["padw"] = (Json::Value::UInt)value.padWidth;
+        }
+        break;
     case IdSplitWinner::Text:
     default:
         break;   /* the legacy textual layout carries no "mode" */
@@ -1161,10 +1360,32 @@ static bool qnameDigitSplitFits(const QnameColumnInput& in, const IdSplitAnalysi
     return used > 0 && !prefix.empty();
 }
 
+bool qnameSparseNumericFits(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
+                            uint32_t trialLines)
+{
+    if (in.buffer == nullptr || in.npos == nullptr || in.fieldTabs == nullptr ||
+        analysis.unavailable || analysis.symbols.size() < 3) {
+        return false;
+    }
+    if (qnameDigitSplitFits(in, analysis, trialLines, nullptr)) {
+        return false;
+    }
+    const uint32_t nseg = (uint32_t)analysis.symbols.size();
+    for (uint32_t idx = nseg - 2; idx < nseg; ++idx) {
+        const IdSplitSegments seg = collectIdSplitSegments(
+            idx, trialLines, *in.npos, in.buffer, analysis.positions,
+            analysis.symbols, in.headEndLine, false, nullptr);
+        if (!seg.allNumeric || !sparseNumericShapePayloads(seg.payloads)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int32_t encodeQnameSplit(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
                          RoughIOBlock* outBlock, coder_err_sink* sink, uint32_t trialLines,
                          Json::Value& fieldMeta, uint32_t& fieldSrcLen,
-                         const std::vector<uint8_t>* lineKeep)
+                         const std::vector<uint8_t>* lineKeep, bool allowSparse)
 {
     // One sub-stream per split symbol
     Json::Value streamMeta;
@@ -1203,7 +1424,8 @@ int32_t encodeQnameSplit(const QnameColumnInput& in, const IdSplitAnalysis& anal
         const IdValueLayout value = buildIdValueLayouts(seg.texts, seg.payloads,
                                                         seg.allNumeric && !noSepStream, constMode,
                                                         idIo.get(), outBlock, segBlockStart, sink,
-                                                        seg.padWidth);
+                                                        seg.padWidth,
+                                                        allowSparse && !digitSplit && !noSepStream);
 
         const IdSplitWinner winner = settleIdSplitLayout(seg, constMode, constText, value, dict, hex,
                                                          idIo.get(), outBlock, segBlockStart);
@@ -1241,7 +1463,7 @@ int32_t encodeQnameSplit(const QnameColumnInput& in, const IdSplitAnalysis& anal
    an inline textual marker costs more than the affix coder's whole name. */
 int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
                          RoughIOBlock* outBlock, coder_err_sink* sink, uint32_t trialLines,
-                         Json::Value& fieldMeta, uint32_t& fieldSrcLen)
+                         Json::Value& fieldMeta, uint32_t& fieldSrcLen, bool optimize)
 {
     const std::vector<size_t>& npos = *in.npos;
     const uint32_t lineNum = (uint32_t)npos.size();
@@ -1297,7 +1519,7 @@ int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& anal
     Json::Value splitMeta;
     uint32_t splitSrc = 0;
     const int32_t splitLen = encodeQnameSplit(in, analysis, outBlock, sink, trialLines, splitMeta,
-                                              splitSrc, &keep);
+                                              splitSrc, &keep, optimize);
     if (splitLen < 0) {
         return -1;
     }
@@ -1317,6 +1539,10 @@ int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& anal
     std::shared_ptr<coder_io> dupIo = makeColumnIo(outBlock, "QNAME dedup", sink);
     dupIo->meta["lines"] = (Json::Value::UInt)rec;
     dupIo->meta["reps"] = (Json::Value::UInt)reps;
+    if (optimize) {
+        /* Gated RNAS-like path: 4-bit prior-flag context for the repeat flags. */
+        dupIo->meta["ctx"] = 4;
+    }
     std::shared_ptr<coder_qname_dedup> dupCoder =
         std::make_shared<coder_qname_dedup>(dupIo.get());
     dupCoder->encode_line(payload.data(), (uint32_t)payload.size());
@@ -1332,6 +1558,9 @@ int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& anal
     dupMeta["dstlen"] = (Json::Value::UInt)dupIo->data_len;
     dupMeta["lines"] = (Json::Value::UInt)rec;
     dupMeta["reps"] = (Json::Value::UInt)reps;
+    if (optimize) {
+        dupMeta["ctx"] = 4;
+    }
     dupMeta["coder"] = dupIo->meta;
 
     fieldMeta["qnameDedup"] = (Json::Value::UInt)2;
