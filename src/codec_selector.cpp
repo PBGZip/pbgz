@@ -278,38 +278,16 @@ static FieldCodecSelection fixedSelection(CoderType type, uint32_t sampleLen)
     return sel;
 }
 
-/*
- * How much compressed size a faster coder may give away to win a trial.
- *
- * Level 8 balances ratio against speed but leans toward ratio: only a coder at
- * least 3x faster and within 0.5% of the smallest output may replace it (the
- * historical global guard was 1% / 2x, which let speed win too often). Level 9
- * selects solely by compressed size and ignores timing completely. Other levels
- * keep the existing deterministic size-only verdict.
- */
-struct TrialSpeedTrade {
-    bool   enabled;
-    double maxPenaltyPct;
-    double minFactor;
-};
-
-static TrialSpeedTrade trialSpeedTrade(uint8_t compressLevel)
-{
-    if (compressLevel == 8) {
-        return { true, 0.5, 3.0 };
-    }
-    return { false, 0.0, 0.0 };
-}
-
-/* Winner among the trialled candidates under the level's size/speed policy.
-   Ties keep the first trial in the fixed priority order unless the L8 speed
-   guard replaces the size winner with a clearly faster near-equal coder. */
-static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint8_t compressLevel,
-                                 uint32_t& outLen)
+/* Winner among the trialled candidates: smallest compressed output only.
+   Timing is recorded for reporting but never influences the choice, so worker
+   scheduling or machine load cannot change the archive bytes.  Ties keep the
+   first trial in the fixed priority order.  Kept as a level-taking API for
+   compatibility with callers and tests; every level uses the same rule. */
+static CoderType pickTrialWinner(const FieldCodecSelection& sel,
+                                 [[maybe_unused]] uint8_t compressLevel, uint32_t& outLen)
 {
     CoderType best = CoderType::FC;
     uint32_t bestLen = UINT32_MAX;
-    uint32_t bestUs = 0;
     for (uint32_t i = 0; i < sel.trialCount; ++i) {
         if (sel.trialLen[i] == 0) {
             continue;
@@ -317,36 +295,9 @@ static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint8_t compres
         if (sel.trialLen[i] < bestLen) {
             bestLen = sel.trialLen[i];
             best = sel.trialCoder[i];
-            bestUs = sel.trialUs[i];
         }
     }
     outLen = (bestLen == UINT32_MAX) ? 0 : bestLen;
-
-    const TrialSpeedTrade trade = trialSpeedTrade(compressLevel);
-    if (!trade.enabled || bestLen == UINT32_MAX || bestUs == 0) {
-        return best;
-    }
-    const double limit = (double)bestLen * (1.0 + trade.maxPenaltyPct / 100.0) * (1.0 + 1e-12);
-    CoderType fastest = best;
-    uint32_t fastestLen = bestLen;
-    uint32_t fastestUs = bestUs;
-    for (uint32_t i = 0; i < sel.trialCount; ++i) {
-        if (sel.trialLen[i] == 0 || sel.trialUs[i] == 0) {
-            continue;
-        }
-        if ((double)sel.trialLen[i] > limit) {
-            continue;
-        }
-        if (sel.trialUs[i] < fastestUs) {
-            fastestUs = sel.trialUs[i];
-            fastestLen = sel.trialLen[i];
-            fastest = sel.trialCoder[i];
-        }
-    }
-    if (fastest != best && (double)fastestUs * trade.minFactor <= (double)bestUs) {
-        outLen = fastestLen;
-        return fastest;
-    }
     return best;
 }
 

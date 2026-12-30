@@ -20,6 +20,7 @@
 
 #include <limits>
 #include <algorithm>
+#include <mutex>
 
 #include "coder.h"
 #include "fc/rangecoder.h"
@@ -162,13 +163,10 @@ uint8_t g_adaptShift[16];
 /* Faster steady-state schedule (counterMode 1): 2+n/4, i.e. step 1/4 -> 1/32. */
 uint8_t g_fastAdaptShift[16];
 
-bool g_tablesReady = false;
-
 void initTables()
 {
-    if (g_tablesReady) {
-        return;
-    }
+    static std::once_flag once;
+    std::call_once(once, []() {
     for (int i = 0; i < 4096; i++) {
         double v = 4096.0 / (1.0 + exp(-(i - 2048) / 256.0));
         if (v < 1)    v = 1;
@@ -197,7 +195,7 @@ void initTables()
     g_baseSym[(int)'G'] = g_baseSym[(int)'g'] = 2;
     g_baseSym[(int)'T'] = g_baseSym[(int)'t'] = 3;
     g_baseSym[(int)'N'] = g_baseSym[(int)'n'] = 4;
-    g_tablesReady = true;
+    });
 }
 
 inline int squash(int x)
