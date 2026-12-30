@@ -580,7 +580,10 @@ void runInParallel(const std::vector<std::function<void()>>& tasks)
 
 /* One rung's raw measurements, written by the parallel tasks. */
 struct RoundSlots {
-    std::vector<bool>     fcv2Ok;
+    /* byte array, not vector<bool>: the per-candidate trial tasks run in
+       parallel and write distinct indices, which a bit-packed vector<bool>
+       cannot do safely. */
+    std::vector<uint8_t>  fcv2Ok;
     std::vector<uint32_t> fcv2Len;
     std::vector<uint32_t> fcv2Us;
     bool     qualOk = false;
@@ -801,7 +804,7 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
     auto runProbe = [&](uint32_t probe) -> QualRoundResult {
         const size_t count = recordsForBudget(records, probe);
         RoundSlots slot;
-        slot.fcv2Ok.assign(cfgs.size(), false);
+        slot.fcv2Ok.assign(cfgs.size(), 0);
         slot.fcv2Len.assign(cfgs.size(), 0);
         slot.fcv2Us.assign(cfgs.size(), 0);
         std::vector<std::function<void()>> tasks;

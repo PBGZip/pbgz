@@ -4273,8 +4273,12 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
         }
     }
     /* Turning the verdict into an encoder is CoderFactory::makeQualEncoder's job; the prior's absolute address goes into the meta. */
+    const bool allowQualPrior = (inBlockPtr == nullptr) || inBlockPtr->isQualPriorAllowed();
+    if (pbgzEngine != nullptr && allowQualPrior) {
+        pbgzEngine->waitForQualPrior();
+    }
     AuxPayloadPtr qualPriorBlob =
-        (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
+        (pbgzEngine != nullptr && allowQualPrior) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
     bool qualPriorLoaded = false;
     QualCoderArgs qualCoderArgs;
     qualCoderArgs.freqTable = qualFreqTable.empty() ? nullptr : &qualFreqTable;
@@ -4285,7 +4289,8 @@ int32_t SamCodecActuator::compressQuality(uint32_t fieldIdx, uint32_t& fieldSrcL
                                                                          : nullptr;
     qualCoderArgs.priorBlob = qualPriorBlob.get();
     qualCoderArgs.priorLoaded = &qualPriorLoaded;
-    qualPriorAddress = (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
+    qualPriorAddress =
+        (pbgzEngine != nullptr && allowQualPrior) ? pbgzEngine->getQualPriorAddress() : -1;
 
     qualT1 = pbgzprof::nowOrZero();
     std::shared_ptr<qual_record_encoder> qualEncoder =

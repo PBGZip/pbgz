@@ -1453,9 +1453,15 @@ int32_t FastqCodecActuator::compressQuality() {
     }
 
     /* The prior's absolute address travels in the stream meta; registered only when actually loaded. */
-    AuxPayloadPtr qualPriorBlob = (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
+    const bool allowPrior = (inBlockPtr == nullptr) || inBlockPtr->isQualPriorAllowed();
+    if (pbgzEngine != nullptr && allowPrior) {
+        pbgzEngine->waitForQualPrior();
+    }
+    AuxPayloadPtr qualPriorBlob =
+        (pbgzEngine != nullptr && allowPrior) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
     bool qualPriorLoaded = false;
-    int64_t qualPriorAddress = (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
+    int64_t qualPriorAddress =
+        (pbgzEngine != nullptr && allowPrior) ? pbgzEngine->getQualPriorAddress() : -1;
 
     const FieldCodecSelection* qualSel = (preInfo != nullptr) ? preInfo->getField(FQ_QUAL) : nullptr;
     QualCoderArgs qualCoderArgs;

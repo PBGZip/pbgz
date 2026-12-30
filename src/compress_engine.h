@@ -206,7 +206,12 @@ private:
     uint32_t pretrainBlockCount = 0;
     uint32_t pretrainTarget = 0;
     bool pretraining = false;
-    bool priorDeferred = false;
+    std::atomic<bool> priorDeferred{false};
+    bool priorFinalReady = false;
+    /* Block id of the first data block dispatched in the deferred-prior path:
+       it is the deterministic no-prior block; every later block waits for the
+       prior to be published so worker scheduling cannot change the archive. */
+    int64_t qualPriorDeferredBlockId = -1;
 
     /* Publication latch: signaled once the prior is published or decided absent; coder
        threads wait in workStartBarrier. */
@@ -235,6 +240,8 @@ public:
     int64_t getQualPriorAddress() const override {
         return qualPriorOffset.load(std::memory_order_acquire);
     }
+
+    void waitForQualPrior() override;
 
     AuxPayloadPtr getQualPrior(int64_t /*packageIndex*/) override {
         if (getQualPriorAddress() < 0) {

@@ -736,10 +736,25 @@ int32_t CompressEngine::actuatorProc(Actuator* actuator, RoughIOBlock* inBlockPt
  * Per-block input-only work done before the block is queued: block MD5 and SAM header
  * chromosome pre-parse.
  */
+void CompressEngine::waitForQualPrior() {
+    if (!priorDeferred.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(priorMutex);
+    priorCv.wait(lk, [this] {
+        return priorFinalReady || !priorDeferred.load(std::memory_order_acquire);
+    });
+}
+
 void CompressEngine::preDispatchBlock(RoughIOBlock* blockPtr) {
     if (blockPtr == nullptr) {
         return;
     }
+    /* Deferred-prior path: the first data block is deterministically coded
+       without the prior; later blocks wait for publication (waitForQualPrior)
+       instead of racing the reader thread. */
+    blockPtr->setQualPriorAllowed(!priorDeferred ||
+                                  blockPtr->getBlockId() != qualPriorDeferredBlockId);
     const BlockType type = blockPtr->getBlockType();
     if (!BlockUtil::isSAMBlock(type) && !BlockUtil::isFastqBlock(type) && type != BINARY) {
         return;
@@ -1044,14 +1059,15 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
 
     /* Prior is worth training: enter cross-block pretraining; finalizePretrain later
        trains and publishes it. For unknown input size (pipe), do not block workers
-       until the prior is trained: blocks before publication simply omit the prior,
-       and the prior block is emitted inline before any block that uses it. */
+       until the prior is trained: blocks dispatched before publication omit the prior,
+       and the prior block is emitted inline before any later block uses it. */
     if (preprocessInfo.wantQualPrior()) {
         pretrainTarget = (parameter.threadNum > 0) ? parameter.threadNum : 1;
         pretraining = true;
         pretrainBlockCount = 0;
         if (inputTotalBytes == 0) {
             priorDeferred = true;
+            qualPriorDeferredBlockId = (inBlockPtr != nullptr) ? inBlockPtr->getBlockId() : -1;
             preprocessInfo.markDone();
             signalPriorSettled();
         }
@@ -1061,7 +1077,12 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
     /* No prior: emit (no-op when empty), mark done, release the coder threads. */
     emitQualPrior();
     preprocessInfo.markDone();
-    signalPriorSettled();
+    {
+        std::lock_guard<std::mutex> lk(priorMutex);
+        priorFinalReady = true;
+        priorSettled = true;
+    }
+    priorCv.notify_all();
 
     if (parameter.verbose) {
         fprintf(stderr, "[pipeline] coder decision complete, starting parallel compression (%u threads)\n", parameter.threadNum);
@@ -1095,11 +1116,14 @@ void CompressEngine::finalizePretrain(bool atEof) {
         qualPriorAccum = {};
         priorDeferred = false;
         preprocessInfo.markDone();
-        signalPriorSettled();
+        {
+            std::lock_guard<std::mutex> lk(priorMutex);
+            priorFinalReady = true;
+            priorSettled = true;
+        }
+        priorCv.notify_all();
         return;
     }
-    priorDeferred = false;
-
     uint64_t trainedBytes = 0;
     QualFcv2Params qualParams;
     /* The fcv2 tier comes from SAM_QUAL or FQ_QUAL depending on the format. */
@@ -1126,7 +1150,13 @@ void CompressEngine::finalizePretrain(bool atEof) {
 
     emitQualPrior();
     preprocessInfo.markDone();
-    signalPriorSettled();
+    {
+        std::lock_guard<std::mutex> lk(priorMutex);
+        priorDeferred = false;
+        priorFinalReady = true;
+        priorSettled = true;
+    }
+    priorCv.notify_all();
 
     if (parameter.verbose) {
         fprintf(stderr, "[pipeline] prior published, starting parallel compression (%u threads)\n", parameter.threadNum);
@@ -1162,6 +1192,7 @@ void CompressEngine::abortWorkStart() {
     {
         std::lock_guard<std::mutex> lk(priorMutex);
         priorSettled = true;
+        priorFinalReady = true;
     }
     priorCv.notify_all();
 }

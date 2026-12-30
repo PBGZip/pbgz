@@ -4030,13 +4030,17 @@ int32_t BamCodecActuator::encodeQualColumn(Json::Value& streamMeta)
             args.fcv2Params = &sel->fcv2Params;
         }
         /* fcv2 with a trained prior: same snapshot the SAM path writes. */
+        const bool allowQualPrior = (inBlockPtr == nullptr) || inBlockPtr->isQualPriorAllowed();
+        if (pbgzEngine != nullptr && allowQualPrior) {
+            pbgzEngine->waitForQualPrior();
+        }
         AuxPayloadPtr priorBlob =
-            (pbgzEngine != nullptr) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
+            (pbgzEngine != nullptr && allowQualPrior) ? pbgzEngine->getQualPrior(0) : AuxPayloadPtr();
         bool priorLoaded = false;
         args.priorBlob = priorBlob.get();
         args.priorLoaded = &priorLoaded;
         int64_t priorAddress =
-            (pbgzEngine != nullptr) ? pbgzEngine->getQualPriorAddress() : -1;
+            (pbgzEngine != nullptr && allowQualPrior) ? pbgzEngine->getQualPriorAddress() : -1;
         const auto qualT1 = pbgzprof::nowOrZero();
         std::shared_ptr<qual_record_encoder> enc =
             CoderFactory::makeQualEncoder(picked, io.get(), args,
