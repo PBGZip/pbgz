@@ -785,3 +785,35 @@ TEST_F(CodecSelectorTest, ConfirmQnameLayoutKeepsQnameForConcatenatedNames)
     EXPECT_TRUE(info.qnameConfirmed);
     EXPECT_EQ(info.qnameUseAffix.load(), 0);
 }
+
+/* Trial winner policy by level: L8 allows only a clearly faster coder within a tiny
+ * size penalty to win, while L9 ignores timing and selects strictly by compressed size. */
+TEST_F(CodecSelectorTest, TrialWinnerPolicyByLevel)
+{
+    FieldCodecSelection sel;
+    sel.sampleLen = 100000;
+    sel.addTrial(CoderType::FC, 1000, 1000);     /* smallest, slower */
+    sel.addTrial(CoderType::RANS, 1005, 10);     /* within 0.5%, 100x faster */
+    uint32_t chosenLen = 0;
+
+    EXPECT_EQ(CodecSelector::chooseTrialWinner(sel, 9, chosenLen), CoderType::FC);
+    EXPECT_EQ(chosenLen, 1000u);
+    EXPECT_EQ(CodecSelector::chooseTrialWinner(sel, 8, chosenLen), CoderType::RANS);
+    EXPECT_EQ(chosenLen, 1005u);
+
+    /* Outside the 0.5% size guard or below the 3x speed threshold stays on the size winner. */
+    FieldCodecSelection tooBig;
+    tooBig.addTrial(CoderType::FC, 1000, 1000);
+    tooBig.addTrial(CoderType::RANS, 1006, 10);
+    EXPECT_EQ(CodecSelector::chooseTrialWinner(tooBig, 8, chosenLen), CoderType::FC);
+    EXPECT_EQ(chosenLen, 1000u);
+
+    FieldCodecSelection notFastEnough;
+    notFastEnough.addTrial(CoderType::FC, 1000, 1000);
+    notFastEnough.addTrial(CoderType::RANS, 1005, 400);
+    EXPECT_EQ(CodecSelector::chooseTrialWinner(notFastEnough, 8, chosenLen), CoderType::FC);
+
+    /* Levels below 8 keep the deterministic size-only verdict. */
+    EXPECT_EQ(CodecSelector::chooseTrialWinner(sel, 5, chosenLen), CoderType::FC);
+    EXPECT_EQ(chosenLen, 1000u);
+}

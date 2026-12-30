@@ -30,7 +30,7 @@
 #include "field_coder_config.h"
 #include "log/logger.h"
 
-/* Mean record length at/above which fcv2 is not trialled; the fcv2 model count is fixed. */
+/* Mean record length at/above which long-read fcv2 tiers (cycleWrap) are used. */
 const uint32_t QUAL_LONG_READ_LEN = 500;
 
 /* Whether a candidate list a caller passed in holds this coder. */
@@ -290,6 +290,7 @@ QualFcv2Params toQualParams(const Fcv2Cfg& cfg)
     p.prevShift = cfg.prevShift;
     p.useDedup = cfg.useDedup;
     p.counterMode = cfg.counterMode;
+    p.cycleWrap = cfg.cycleWrap;
     return p;
 }
 
@@ -313,6 +314,41 @@ std::vector<Fcv2Cfg> shippedFcv2Cfgs(uint8_t compressLevel)
             continue;
         }
         cfgs.push_back(FCV2_PRESETS[i].cfg);
+    }
+    return cfgs;
+}
+
+/* Long-read / wide-alphabet fcv2 tiers.  They keep the short-read presets
+   untouched (so short-read archives stay byte-identical) and wrap the position
+   context modulo cycleMax instead of collapsing every position past 128 into
+   one bin.  prevShift 2 keeps the 92-quality alphabet's order-2 context table
+   bounded while still tracking local quality changes. */
+std::vector<Fcv2Cfg> longReadFcv2Cfgs(uint32_t qualityAlphabet)
+{
+    std::vector<Fcv2Cfg> cfgs;
+    Fcv2Cfg a;
+    a.cycleMax = 128;
+    a.cycleBucket = 8;
+    a.prevShift = 2;
+    a.cycleWrap = true;
+    cfgs.push_back(a);
+    Fcv2Cfg b = a;
+    b.cycleBucket = 24;
+    cfgs.push_back(b);
+    Fcv2Cfg c = a;
+    c.cycleBucket = 8;
+    c.prevShift = 1;
+    cfgs.push_back(c);
+    if (qualityAlphabet <= 8) {
+        /* Small alphabets make the exact previous symbol a cheap, informative
+           context (the short-read presets use prevShift 0 for the same reason). */
+        Fcv2Cfg exact = a;
+        exact.prevShift = 0;
+        exact.cycleBucket = 4;
+        cfgs.push_back(exact);
+        Fcv2Cfg exactWide = exact;
+        exactWide.cycleBucket = 8;
+        cfgs.push_back(exactWide);
     }
     return cfgs;
 }
@@ -667,21 +703,19 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
     /* The sample's mean record length prunes the fcv2 candidate set. */
     const uint64_t meanLen = (uint64_t)sampleLen / (uint64_t)records.size();
 
-    /* Drop fcv2 when its Huffman tree cannot be built (alphabet > FCV2_TREE_CAP) or on long
-       reads, where coder_qual / coder_qcm win. */
+    /* Count the quality alphabet: wide alphabets (> FCV2_TREE_CAP) and long reads
+       switch fcv2 to the dedicated long-read stream tier. */
     uint32_t qualityAlphabet = 0;
     for (size_t b = 0; b < freqByByte.size(); ++b) {
         if (freqByByte[b] > 0) {
             ++qualityAlphabet;
         }
     }
+    /* Wide quality alphabets and long reads use the dedicated long-read fcv2
+       tiers (escape leaf + cycleWrap) instead of being rejected outright. */
+    const bool longReadOrWide = (qualityAlphabet > (uint32_t)FCV2_TREE_CAP) ||
+                                (meanLen >= (uint64_t)QUAL_LONG_READ_LEN);
     std::vector<CoderType> activeCandidates = candidates;
-    if ((qualityAlphabet > (uint32_t)FCV2_TREE_CAP || meanLen >= (uint64_t)QUAL_LONG_READ_LEN) &&
-        contains(activeCandidates, CoderType::FCV2)) {
-        activeCandidates.erase(
-            std::remove(activeCandidates.begin(), activeCandidates.end(), CoderType::FCV2),
-            activeCandidates.end());
-    }
 
     /* Only the coders the caller's candidate row lists are trialled. */
     const bool tryQual  = contains(activeCandidates, CoderType::QUAL);
@@ -699,7 +733,9 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
     if (tryFcv2) {
         fcv2Features = computeQualFeatures(records, freqByByte);
         haveFcv2Features = true;
-        if (targetScenario) {
+        if (longReadOrWide) {
+            cfgs = longReadFcv2Cfgs(qualityAlphabet);
+        } else if (targetScenario) {
             /* Feature candidates plus the shipped presets.  The presets are the
                anchor that makes the choice no worse than the previous behaviour
                even when the ~1 MB probe mis-ranks the bucket values; the trial
@@ -934,6 +970,29 @@ FieldCodecSelection QualSelector::select(const std::vector<QualSampleRecord>& re
     if (tryFcv2 && finalSet && final.fcv2Ok && haveFcv2Features) {
         final.fcv2Cfg.counterMode =
             (fcv2Features.alphabet >= 25 && fcv2Features.cycStd < 2.0) ? 1 : 0;
+    }
+
+    /* A marginal trial win for the new long-read fcv2 path can flip on the full
+       file because the probe is only a few MB.  Keep the incumbent coder when
+       fcv2 leads by less than 0.5%; L9 still selects strictly by trial size. */
+    if (longReadOrWide && compressLevel < 9 && finalSet && final.bestCoder == CoderType::FCV2) {
+        const double kLongFcv2Margin = 0.005;
+        CoderType altCoder = CoderType::FCV2;
+        uint32_t altLen = UINT32_MAX;
+        const auto considerAlt = [&](bool ok, uint32_t len, CoderType type) {
+            if (ok && len > 0 && len < altLen) {
+                altLen = len;
+                altCoder = type;
+            }
+        };
+        considerAlt(final.qualOk, final.qualLen, CoderType::QUAL);
+        considerAlt(final.cmOk, final.cmLen, CoderType::BWT_CM);
+        considerAlt(final.qcmOk, final.qcmLen, CoderType::QCM);
+        if (altLen != UINT32_MAX &&
+            (double)(altLen - final.bestLen) / (double)altLen < kLongFcv2Margin) {
+            final.bestLen = altLen;
+            final.bestCoder = altCoder;
+        }
     }
 
     sel.decidedLen = finalSet ? settleProbe : sampleLen;

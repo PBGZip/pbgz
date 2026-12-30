@@ -26,7 +26,7 @@ struct QualSampleRecord {
     bool        rev;    /* strand direction, taken from bit 0x10 of FLAG, used by fcv2 to recover the cycle index */
 };
 
-/* Mean record length at which a file counts as long-read; fcv2 is dropped at or above it. */
+/* Mean record length at/above which the long-read fcv2 tier (cycleWrap) is used. */
 extern const uint32_t QUAL_LONG_READ_LEN;
 
 class QualSelector {

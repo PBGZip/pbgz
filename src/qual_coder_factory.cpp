@@ -85,6 +85,7 @@ std::shared_ptr<qual_record_encoder> CoderFactory::makeQualEncoder(CoderType pic
             cfg.prevShift = args.fcv2Params->prevShift;
             cfg.useDedup = args.fcv2Params->useDedup;
             cfg.counterMode = args.fcv2Params->counterMode;
+            cfg.cycleWrap = args.fcv2Params->cycleWrap;
         }
         /* Turn the carried frequency rank into a monotonically decreasing weight. */
         std::vector<uint32_t> freqByByte(256, 0);

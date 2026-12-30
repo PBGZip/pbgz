@@ -83,12 +83,13 @@ struct QualFcv2Params {
     int  prevShift   = 1;
     bool useDedup    = false;
     int  counterMode = 0;
+    bool cycleWrap   = false;
 
     bool operator==(const QualFcv2Params& o) const
     {
         return cycleMax == o.cycleMax && cycleBucket == o.cycleBucket &&
                prevShift == o.prevShift && useDedup == o.useDedup &&
-               counterMode == o.counterMode;
+               counterMode == o.counterMode && cycleWrap == o.cycleWrap;
     }
     bool operator!=(const QualFcv2Params& o) const { return !(*this == o); }
 };

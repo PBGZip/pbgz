@@ -33,6 +33,11 @@ const int FCV2_MODEL_COUNT = 5;
 
 /* Huffman tree cap of the value alphabet; the coder's internal TREE_CAP. */
 const int FCV2_TREE_CAP = 64;
+/* Wide-alphabet streams encode symbols beyond the Huffman cap through a
+   reserved escape leaf plus an order-0 extra-symbol tree.  The byte-oriented
+   quality alphabet has at most 256 values. */
+const int FCV2_MAX_ALPHA = 256;
+const int FCV2_ESCAPE_LEAF = FCV2_TREE_CAP - 1;
 
 /*
  * fcv2 stream header version, written as the stream's first symbol. Bump when
@@ -44,6 +49,10 @@ const uint8_t FCV2_STREAM_VERSION = 3;
    selected.  Version 3 stays byte-identical for the shipped schedule; version 4
    appends the mode byte. */
 const uint8_t FCV2_STREAM_VERSION_TUNED = 4;
+
+/* Wide-alphabet / long-read stream version: supports alpha up to 256 via an
+   escape leaf and a cycle-wrap flag for reads longer than cycleMax. */
+const uint8_t FCV2_STREAM_VERSION_LONG = 5;
 
 /*
  * Parameter tiers of the fcv2 context model; chosen per data by QualSelector
@@ -59,12 +68,15 @@ struct Fcv2Cfg {
     bool useDedup    = false;
     /* Counter-adaptation schedule: 0 = shipped, 1 = faster steady state. */
     int  counterMode = 0;
+    /* Long-read cycle handling: wrap the read position modulo cycleMax instead
+       of clamping every position >= cycleMax to the last bin. */
+    bool cycleWrap   = false;
 
     bool operator==(const Fcv2Cfg& o) const
     {
         return cycleMax == o.cycleMax && cycleBucket == o.cycleBucket &&
                prevShift == o.prevShift && useDedup == o.useDedup &&
-               counterMode == o.counterMode;
+               counterMode == o.counterMode && cycleWrap == o.cycleWrap;
     }
     bool operator!=(const Fcv2Cfg& o) const { return !(*this == o); }
 };
@@ -97,7 +109,7 @@ inline const char* fcv2PresetName(const Fcv2Cfg& cfg)
         const Fcv2Cfg& p = FCV2_PRESETS[i].cfg;
         if (cfg.cycleMax == p.cycleMax && cfg.cycleBucket == p.cycleBucket &&
             cfg.prevShift == p.prevShift && cfg.useDedup == p.useDedup &&
-            cfg.counterMode == p.counterMode) {
+            cfg.counterMode == p.counterMode && cfg.cycleWrap == p.cycleWrap) {
             return FCV2_PRESETS[i].name;
         }
     }
@@ -106,9 +118,9 @@ inline const char* fcv2PresetName(const Fcv2Cfg& cfg)
 
 /*
  * The alphabet is data-derived: only the quality values that occur in the block
- * are admitted, in ascending byte order. A byte outside it is skipped by
- * encode_record, not rejected. The tree cap (FCV2_TREE_CAP) is a real ceiling:
- * a block exceeding it leaves alphaSize at 0 and the coder unusable.
+ * are admitted. Short alphabets keep ascending byte order; wide alphabets
+ * (> FCV2_TREE_CAP) are ordered by descending frequency and encode the symbols
+ * beyond the first FCV2_TREE_CAP-1 through the reserved escape leaf.
  */
 class coder_fcv2 {
 public:
