@@ -477,6 +477,7 @@ public:
         for (int i = 0; i < 512; i++) extraTree[i] = COUNTER_INIT;
     }
 
+    template <bool TRAIN = false>
     inline void encodeExtra(FcRangeCoder& ranger, int value, const uint8_t* shiftTab)
     {
         const int bits = extraBitCount(alphaSize);
@@ -486,7 +487,12 @@ public:
             int p = counterProb(extraTree[node]);
             if (p < 1) p = 1;
             if (p > 4095) p = 4095;
-            if (bit) ranger.EncodeBit1<12>(p); else ranger.EncodeBit0<12>(p);
+            if constexpr (!TRAIN) {
+                if (bit) ranger.EncodeBit1<12>(p); else ranger.EncodeBit0<12>(p);
+            } else {
+                (void)ranger;
+                (void)p;
+            }
             counterUpdate(extraTree[node], !bit, shiftTab);
             node = node * 2 + bit;
         }
@@ -877,13 +883,14 @@ bool coder_fcv2::export_model(std::vector<uint8_t>& out) const
     return impl->exportModel(out);
 }
 
-void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
-                               const uint8_t* seq, uint32_t seqLen)
+template <bool TRAIN>
+static void fcv2EncodeRecordBody(fcv2_impl* d, const uint8_t* qual, uint32_t len, bool rev,
+                                 const uint8_t* seq, uint32_t seqLen)
 {
-    fcv2_impl* d = impl.get();
     if (d->alphaSize == 0 || qual == nullptr || len == 0) {
         return;
     }
+    if constexpr (!TRAIN) {
     if (!d->encodeStarted) {
         d->rc.InitEncoder(d->io->data, d->io->data_capacity);
         /* Format version first, then the parameters.  Version 3 stays exactly
@@ -923,9 +930,10 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         d->io->m = coder_io::MENC;
         d->io->appen_magic("coder_fcv2");
     }
+    }
 
     int rv = rev ? 1 : 0;
-    {
+    if constexpr (!TRAIN) {
         int p0 = counterProb(d->revCounter);
         if (p0 < 1)    p0 = 1;
         if (p0 > 4095) p0 = 4095;
@@ -934,20 +942,22 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         } else {
             d->rc.EncodeBit0<12>(p0);
         }
-        counterUpdate(d->revCounter, !rv, d->cm.adaptShift);
     }
+    counterUpdate(d->revCounter, !rv, d->cm.adaptShift);
 
     /* Adjacent duplicate read dedup: 1 bit when identical, else the whole string. */
     if (d->cfg.useDedup) {
         bool isDup = (len == d->prevQualLen) &&
                      (d->prevQualLen == 0 || memcmp(qual, d->prevQual.data(), len) == 0);
-        int p0 = counterProb(d->dupCounter);
-        if (p0 < 1)    p0 = 1;
-        if (p0 > 4095) p0 = 4095;
-        if (isDup) {
-            d->rc.EncodeBit1<12>(p0);
-        } else {
-            d->rc.EncodeBit0<12>(p0);
+        if constexpr (!TRAIN) {
+            int p0 = counterProb(d->dupCounter);
+            if (p0 < 1)    p0 = 1;
+            if (p0 > 4095) p0 = 4095;
+            if (isDup) {
+                d->rc.EncodeBit1<12>(p0);
+            } else {
+                d->rc.EncodeBit0<12>(p0);
+            }
         }
         counterUpdate(d->dupCounter, !isDup, d->cm.adaptShift);
         if (isDup) {
@@ -992,15 +1002,17 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
             int stretched[FCV2_MODEL_COUNT];
             int* wp = nullptr;
             int p0 = d->predict(base, node, wBucket, slot, stretched, wp);
-            if (bit) {
-                d->rc.EncodeBit1<12>(p0);
-            } else {
-                d->rc.EncodeBit0<12>(p0);
+            if constexpr (!TRAIN) {
+                if (bit) {
+                    d->rc.EncodeBit1<12>(p0);
+                } else {
+                    d->rc.EncodeBit0<12>(p0);
+                }
             }
             d->update(slot, stretched, wp, p0, !bit);
         }
         if (escaped) {
-            d->encodeExtra(d->rc, sym - directCount, d->cm.adaptShift);
+            d->encodeExtra<TRAIN>(d->rc, sym - directCount, d->cm.adaptShift);
         }
         prev2 = prev;
         prev = sym;
@@ -1013,6 +1025,18 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         d->prevQual.resize(len);
     }
     memcpy(d->prevQual.data(), qual, len);
+}
+
+void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
+                               const uint8_t* seq, uint32_t seqLen)
+{
+    fcv2EncodeRecordBody<false>(impl.get(), qual, len, rev, seq, seqLen);
+}
+
+void coder_fcv2::train_record(const uint8_t* qual, uint32_t len, bool rev,
+                              const uint8_t* seq, uint32_t seqLen)
+{
+    fcv2EncodeRecordBody<true>(impl.get(), qual, len, rev, seq, seqLen);
 }
 
 int32_t coder_fcv2::encode_flush()

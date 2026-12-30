@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <map>
 #include <tuple>
@@ -655,6 +656,18 @@ static inline bool bamIsActg(uint8_t ch)
 {
     return ch == 'A' || ch == 'C' || ch == 'T' || ch == 'G';
 }
+
+/* Table form for the per-base reference-diff hot loop: 0..3 is the ACTG base
+   code, 0xFF marks a non-ACTG byte that must travel as an exception. */
+static const std::array<uint8_t, 256> kBamActgCodeTable = []() {
+    std::array<uint8_t, 256> t{};
+    t.fill(0xFF);
+    t[(uint8_t)'A'] = 0;
+    t[(uint8_t)'C'] = 1;
+    t[(uint8_t)'T'] = 2;
+    t[(uint8_t)'G'] = 3;
+    return t;
+}();
 
 static inline uint32_t cigLen(uint32_t v) { return v >> 4; }
 static inline uint32_t cigOp(uint32_t v) { return v & 0xf; }
@@ -3071,6 +3084,7 @@ void BamCodecActuator::buildSeqReferenceDiff(bool noRef, int64_t refMaxBase, boo
     const auto seqPrepT0 = pbgzprof::nowOrZero();
     diff.reserve(cols->seq.size());
     std::vector<uint8_t> refBuf;
+    const uint8_t* const actgCode = kBamActgCodeTable.data();
     size_t sOff = 0;
     size_t cOff = 0;
     for (uint32_t r = 0; r < cols->nRecords; ++r) {
@@ -3103,34 +3117,56 @@ void BamCodecActuator::buildSeqReferenceDiff(bool noRef, int64_t refMaxBase, boo
                 if (canRef) {
                     if (refBuf.size() < (size_t)n + 4) refBuf.resize(n + 4);
                     pRefeGene->getStretch2Bits1Char(refBuf.data(), n, (uint64_t)rl);
-                    for (uint32_t k = 0; k < n; ++k) {
-                        const uint8_t ch = cols->seq[sOff + rd + k];
-                        if (bamIsActg(ch)) {
-                            diff.push_back(xorPayload
-                                               ? (bamActgCode(ch) ^ (uint8_t)(refBuf[k] & 3))
-                                               : (ch == (uint8_t)kBamRefActg4[refBuf[k] & 3]
-                                                      ? 0 : ch));
-                        } else {
-                            seqExcPos_.push_back((uint32_t)(sOff + rd + k));
-                            seqExcCh_.push_back(ch);
-                            diff.push_back(0);
+                    const size_t at = diff.size();
+                    diff.resize(at + n);
+                    uint8_t* const dst = diff.data() + at;
+                    const uint8_t* const src = cols->seq.data() + sOff + rd;
+                    if (xorPayload) {
+                        for (uint32_t k = 0; k < n; ++k) {
+                            const uint8_t ch = src[k];
+                            const uint8_t code = actgCode[ch];
+                            if (code != 0xFF) {
+                                dst[k] = (uint8_t)(code ^ (refBuf[k] & 3));
+                            } else {
+                                seqExcPos_.push_back((uint32_t)(sOff + rd + k));
+                                seqExcCh_.push_back(ch);
+                                dst[k] = 0;
+                            }
+                        }
+                    } else {
+                        for (uint32_t k = 0; k < n; ++k) {
+                            const uint8_t ch = src[k];
+                            const uint8_t code = actgCode[ch];
+                            if (code != 0xFF) {
+                                dst[k] = (ch == (uint8_t)kBamRefActg4[refBuf[k] & 3])
+                                             ? 0 : ch;
+                            } else {
+                                seqExcPos_.push_back((uint32_t)(sOff + rd + k));
+                                seqExcCh_.push_back(ch);
+                                dst[k] = 0;
+                            }
                         }
                     }
                     rl += n;
                 } else {
-                    for (uint32_t k = 0; k < n; ++k) {
-                        const uint8_t ch = cols->seq[sOff + rd + k];
-                        if (codeRaw) {
-                            if (bamIsActg(ch)) {
-                                diffRaw.push_back(bamActgCode(ch));
+                    const size_t at = diffRaw.size();
+                    diffRaw.resize(at + n);
+                    uint8_t* const dst = diffRaw.data() + at;
+                    const uint8_t* const src = cols->seq.data() + sOff + rd;
+                    if (codeRaw) {
+                        for (uint32_t k = 0; k < n; ++k) {
+                            const uint8_t ch = src[k];
+                            const uint8_t code = actgCode[ch];
+                            if (code != 0xFF) {
+                                dst[k] = code;
                             } else {
                                 seqExcPos_.push_back((uint32_t)(sOff + rd + k));
                                 seqExcCh_.push_back(ch);
-                                diffRaw.push_back(0);
+                                dst[k] = 0;
                             }
-                        } else {
-                            diffRaw.push_back(ch);
                         }
+                    } else {
+                        memcpy(dst, src, n);
                     }
                 }
                 rd += n;
@@ -3139,31 +3175,41 @@ void BamCodecActuator::buildSeqReferenceDiff(bool noRef, int64_t refMaxBase, boo
             case 1: case 4: { /* I S */
                 if (rd + n > len) n = len - rd;
                 if (canRef) {
+                    std::vector<uint8_t>& target = splitIns ? insBuf : diff;
+                    const size_t at = target.size();
+                    target.resize(at + n);
+                    uint8_t* const dst = target.data() + at;
+                    const uint8_t* const src = cols->seq.data() + sOff + rd;
                     for (uint32_t k = 0; k < n; ++k) {
-                        const uint8_t ch = cols->seq[sOff + rd + k];
-                        if (bamIsActg(ch)) {
-                            (splitIns ? insBuf : diff).push_back(xorPayload
-                                                                    ? bamActgCode(ch) : ch);
+                        const uint8_t ch = src[k];
+                        const uint8_t code = actgCode[ch];
+                        if (code != 0xFF) {
+                            dst[k] = xorPayload ? code : ch;
                         } else {
                             seqExcPos_.push_back((uint32_t)(sOff + rd + k));
                             seqExcCh_.push_back(ch);
-                            (splitIns ? insBuf : diff).push_back(0);
+                            dst[k] = 0;
                         }
                     }
                 } else {
-                    for (uint32_t k = 0; k < n; ++k) {
-                        const uint8_t ch = cols->seq[sOff + rd + k];
-                        if (codeRaw) {
-                            if (bamIsActg(ch)) {
-                                diffRaw.push_back(bamActgCode(ch));
+                    const size_t at = diffRaw.size();
+                    diffRaw.resize(at + n);
+                    uint8_t* const dst = diffRaw.data() + at;
+                    const uint8_t* const src = cols->seq.data() + sOff + rd;
+                    if (codeRaw) {
+                        for (uint32_t k = 0; k < n; ++k) {
+                            const uint8_t ch = src[k];
+                            const uint8_t code = actgCode[ch];
+                            if (code != 0xFF) {
+                                dst[k] = code;
                             } else {
                                 seqExcPos_.push_back((uint32_t)(sOff + rd + k));
                                 seqExcCh_.push_back(ch);
-                                diffRaw.push_back(0);
+                                dst[k] = 0;
                             }
-                        } else {
-                            diffRaw.push_back(ch);
                         }
+                    } else {
+                        memcpy(dst, src, n);
                     }
                 }
                 rd += n;

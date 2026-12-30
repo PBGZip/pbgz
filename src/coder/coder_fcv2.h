@@ -174,6 +174,12 @@ public:
     void encode_record(const uint8_t* qual, uint32_t len, bool rev,
                        const uint8_t* seq = nullptr, uint32_t seqLen = 0);
 
+    /* Update the adaptive model for one record without emitting range-coded
+       bytes.  Used only for prior training, whose compressed output is
+       discarded; the resulting model snapshot is identical to encode_record. */
+    void train_record(const uint8_t* qual, uint32_t len, bool rev,
+                      const uint8_t* seq = nullptr, uint32_t seqLen = 0);
+
     /* End of encoding; returns the number of bytes written to io. */
     int32_t encode_flush();
 

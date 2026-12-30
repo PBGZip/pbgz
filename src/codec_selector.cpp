@@ -798,12 +798,12 @@ std::vector<uint8_t> CodecSelector::trainQualPriorModel(const QualPriorAccum& ac
         cfg.cycleWrap = params.cycleWrap;
         coder_fcv2 coder(&io, acc.freqByByte, cfg);
         for (const QualSampleRecord& r : acc.records) {
-            coder.encode_record((const uint8_t*)r.qual.data(),
-                                (uint32_t)r.qual.size(), r.rev,
-                                (const uint8_t*)r.seq.data(), (uint32_t)r.seq.size());
-        }
-        if (coder.encode_flush() <= 0) {
-            return {};
+            /* The compressed stream is discarded; only the adapted model state
+               is needed for the snapshot.  train_record performs the identical
+               model/counter updates without range coding. */
+            coder.train_record((const uint8_t*)r.qual.data(),
+                               (uint32_t)r.qual.size(), r.rev,
+                               (const uint8_t*)r.seq.data(), (uint32_t)r.seq.size());
         }
 
         std::vector<uint8_t> snapshot;
