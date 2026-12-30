@@ -368,10 +368,17 @@ struct PreprocessInfo {
     {
         std::lock_guard<std::mutex> lock(tagTextSkipMutex);
         if (!tagTextSkipSeeded) {
-            tagTextSkip.store(verdict, std::memory_order_relaxed);
+            tagTextSkip.store(verdict, std::memory_order_release);
             tagTextSkipSeeded = true;
         }
         tagTextSkipCv.notify_all();
+    }
+    /* Non-blocking query used by later blocks to skip building text they know
+       the block-1 verdict will discard.  -1 means the verdict is not seeded yet. */
+    bool tryGetTagTextSkip(int32_t& verdict) const
+    {
+        verdict = tagTextSkip.load(std::memory_order_acquire);
+        return verdict >= 0;
     }
     void waitTagTextSkipSeeded()
     {

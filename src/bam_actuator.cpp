@@ -1055,7 +1055,10 @@ private:
     void initLayoutTables() {
         seqMap.clear(); seqs.clear(); typeMap.clear(); typeSeqs.clear();
         recSeqIds.clear(); recTypeIds.clear(); seqTypeCounts.clear();
+        seqIdxLines.clear();
         seqDefs.clear();
+        lastSeqKey.clear(); lastSeqId = UINT32_MAX;
+        lastTypeKey.clear(); lastTypeId = UINT32_MAX;
         canonicalTypes = true;
         sidx.clear(); tidxs.clear(); tagCols.clear(); derivedCols.clear();
         combTyped.clear(); combText.clear(); combTextOk = true;
@@ -1063,12 +1066,22 @@ private:
         recSeqOff = 0; recCigOff = 0;
         key.clear(); typeKey.clear();
         hasIntTag = false;
+        hasDerivedMd = false;
+        hasDerivedNm = false;
+        skipTextOnIntTag = false;
+        omitCombinedText = false;
         tagPre = (owner_.pbgzEngine != nullptr) ? owner_.pbgzEngine->getPreprocessInfoMut() : nullptr;
         tagBlockId = (uint32_t)owner_.inBlockPtr->getBlockId();
         if (tagPre != nullptr && deriveActive && tagBlockId > 64) {
             tagPre->waitTagLayoutWarmup();
         }
         earlyLayout = (tagPre != nullptr) ? tagPre->tagLayout.load(std::memory_order_relaxed) : -1;
+        if (tagPre != nullptr && tagBlockId > 1) {
+            int32_t verdict = -1;
+            if (tagPre->tryGetTagTextSkip(verdict) && verdict == 1) {
+                skipTextOnIntTag = true;
+            }
+        }
         constexpr uint32_t kWarm = 64;
         decideLayout = (tagBlockId >= 1 && tagBlockId <= kWarm);
         if (!deriveActive) {
@@ -1081,6 +1094,9 @@ private:
             wantCombined = decideLayout || earlyLayout == 0;
         }
         buildCombinedData = wantCombined;
+        if (wantCombined) {
+            combTyped.reserve(cols->tags.size());
+        }
         sidx.reserve(cols->nRecords * 2);
     }
 
@@ -1109,7 +1125,6 @@ private:
             key.append((const char*)p, 2);
             key.push_back(seqType);
             typeKey.push_back((char)type);
-            entries.push_back(SeqEntry{{p[0], p[1]}, (uint8_t)seqType});
 
             const bool isMdTag = (type == 'Z' && p[0] == 'M' && p[1] == 'D');
             const bool isNmTag =
@@ -1117,6 +1132,11 @@ private:
                   type == 'i' || type == 'I') &&
                  p[0] == 'N' && p[1] == 'M');
             if (deriveActive && (isMdTag || isNmTag)) {
+                if (isMdTag) {
+                    hasDerivedMd = true;
+                } else {
+                    hasDerivedNm = true;
+                }
                 if (!derivedTried) {
                     derivedTried = true;
                     if (recRefId >= 0 && recLen > 0 && recNOps > 0) {
@@ -1169,6 +1189,117 @@ private:
                 if (!match) {
                     dc.exc += stored;
                     dc.exc.push_back('\n');
+                }
+            } else if (!wantPerTag && buildCombinedData) {
+                /* Combined-only layout: append directly to the combined typed/text
+                   streams.  The per-tag map and its per-record vector copies are
+                   only needed when the per-tag layout is actually trialled. */
+                if (integerType) {
+                    hasIntTag = true;
+                    if (skipTextOnIntTag) {
+                        omitCombinedText = true;
+                    }
+                }
+                switch (type) {
+                    case 'c': {
+                        int8_t v = 0;
+                        memcpy(&v, p + 3, 1);
+                        noteIntType(v);
+                        owner_.putSvarint(combTyped, (int64_t)v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 'C': {
+                        const uint8_t v = p[3];
+                        noteIntType(v);
+                        owner_.putUvarint(combTyped, v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 's': {
+                        int16_t v = 0;
+                        memcpy(&v, p + 3, 2);
+                        noteIntType(v);
+                        owner_.putSvarint(combTyped, (int64_t)v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 'S': {
+                        uint16_t v = 0;
+                        memcpy(&v, p + 3, 2);
+                        noteIntType(v);
+                        owner_.putUvarint(combTyped, v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 'i': {
+                        int32_t v = 0;
+                        memcpy(&v, p + 3, 4);
+                        noteIntType(v);
+                        owner_.putSvarint(combTyped, (int64_t)v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 'I': {
+                        uint32_t v = 0;
+                        memcpy(&v, p + 3, 4);
+                        noteIntType((int64_t)v);
+                        owner_.putUvarint(combTyped, v);
+                        if (!omitCombinedText && combTextOk) {
+                            appendDecimal(combText, (int64_t)v);
+                        }
+                        break;
+                    }
+                    case 'A':
+                        combTyped.push_back(p[3]);
+                        if (!omitCombinedText && combTextOk) {
+                            if (p[3] == '\t' || p[3] == '\n') {
+                                combTextOk = false;
+                            } else {
+                                combText.push_back(p[3]);
+                            }
+                        }
+                        break;
+                    case 'Z': case 'H': {
+                        const size_t vn = (vlen > 0 && p[3 + vlen - 1] == 0) ? vlen - 1 : vlen;
+                        owner_.putUvarint(combTyped, vn);
+                        combTyped.insert(combTyped.end(), p + 3, p + 3 + vn);
+                        if (!omitCombinedText && combTextOk) {
+                            const uint8_t* vs = p + 3;
+                            const size_t tn = vlen - 1;
+                            if (memchr(vs, '\t', tn) != nullptr ||
+                                memchr(vs, '\n', tn) != nullptr) {
+                                LOG_DEBUG("TEXTFAIL tag=%c%c type=%c tab", p[0], p[1], (char)type);
+                                combTextOk = false;
+                            } else {
+                                combText.insert(combText.end(), vs, vs + tn);
+                            }
+                        }
+                        break;
+                    }
+                    case 'f': case 'B':
+                        owner_.putUvarint(combTyped, vlen);
+                        combTyped.insert(combTyped.end(), p + 3, p + 3 + vlen);
+                        if (!omitCombinedText && combTextOk) {
+                            LOG_DEBUG("TEXTFAIL tag=%c%c type=%c", p[0], p[1], (char)type);
+                        }
+                        combTextOk = false;
+                        break;
+                    default:
+                        return rawFallback();
+                }
+                if (!omitCombinedText && combTextOk) {
+                    combText.push_back('\n');
                 }
             } else {
                 const uint32_t colKey = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
@@ -1325,6 +1456,7 @@ private:
         for (uint32_t r = 0; r < cols->nRecords; ++r) {
             p = cols->tags.data() + off;
             end = p + cols->tagsLen[r];
+            const uint8_t* recTagsBegin = p;
             off += cols->tagsLen[r];
             key.clear();
             typeKey.clear();
@@ -1340,46 +1472,73 @@ private:
                 lastParseResult_ = rc;
                 return rc;
             }
-        if (entries.empty() && combTextOk && !deriveActive) {
+        if (recTagsBegin == end && combTextOk && !deriveActive) {
             combText.push_back('\n');
         }
         recSeqOff += recLen;
         recCigOff += recNOps;
 
-        auto it = seqMap.find(key);
         uint32_t id;
-        if (it == seqMap.end()) {
-            if (seqs.size() >= 4096) {
-                return rawFallback();
-            }
-            id = (uint32_t)seqs.size();
-            seqMap.emplace(key, id);
-            seqs.push_back(std::move(entries));
+        if (lastSeqId != UINT32_MAX && key == lastSeqKey) {
+            id = lastSeqId;
         } else {
-            id = it->second;
+            auto it = seqMap.find(key);
+            if (it == seqMap.end()) {
+                if (seqs.size() >= 4096) {
+                    return rawFallback();
+                }
+                id = (uint32_t)seqs.size();
+                seqMap.emplace(key, id);
+                /* Build the sequence entry list only for a newly seen tag
+                   sequence, not for every record. */
+                const uint8_t* q = recTagsBegin;
+                while (q < end) {
+                    const uint8_t type = q[2];
+                    size_t vlen = 0;
+                    if (!bamAuxValueLen(q + 3, end, type, vlen)) {
+                        return rawFallback();
+                    }
+                    const bool integerType = (type == 'c' || type == 'C' || type == 's' ||
+                                              type == 'S' || type == 'i' || type == 'I');
+                    const char seqType = integerType ? 'i' : (char)type;
+                    entries.push_back(SeqEntry{{q[0], q[1]}, (uint8_t)seqType});
+                    q += 3 + vlen;
+                }
+                seqs.push_back(std::move(entries));
+                char idxBuf[16];
+                const int idxLen = snprintf(idxBuf, sizeof(idxBuf), "%d\n", (int)id);
+                seqIdxLines.emplace_back(idxBuf, idxLen > 0 ? (size_t)idxLen : 0);
+            } else {
+                id = it->second;
+            }
+            lastSeqKey = key;
+            lastSeqId = id;
         }
         {
             /* Same index representation as the SAM opt_strip encoder: one decimal
                sequence id per line.  BWT_CM compresses this much better than the
                varint form even though the raw text is longer. */
-            char idxBuf[16];
-            const int idxLen = snprintf(idxBuf, sizeof(idxBuf), "%d\n", (int)id);
-            if (idxLen > 0) {
-                sidx.insert(sidx.end(), idxBuf, idxBuf + idxLen);
-            }
+            const std::string& idxText = seqIdxLines[id];
+            sidx.insert(sidx.end(), idxText.begin(), idxText.end());
         }
         uint32_t tid;
-        auto tit = typeMap.find(typeKey);
-        if (tit == typeMap.end()) {
-            tid = (uint32_t)typeSeqs.size();
-            typeMap.emplace(typeKey, tid);
-            typeSeqs.push_back(typeKey);
+        if (lastTypeId != UINT32_MAX && typeKey == lastTypeKey) {
+            tid = lastTypeId;
         } else {
-            tid = tit->second;
+            auto tit = typeMap.find(typeKey);
+            if (tit == typeMap.end()) {
+                tid = (uint32_t)typeSeqs.size();
+                typeMap.emplace(typeKey, tid);
+                typeSeqs.push_back(typeKey);
+            } else {
+                tid = tit->second;
+            }
+            lastTypeKey = typeKey;
+            lastTypeId = tid;
         }
         recSeqIds.push_back(id);
         recTypeIds.push_back(tid);
-        ++seqTypeCounts[id][tid];
+        ++seqTypeCounts[((uint64_t)id << 32) | (uint64_t)tid];
         }
         pbgzprof::addSince(pbgzprof::TAG_PARSE, tagParseT0);
         lastParseResult_ = 0;
@@ -1474,18 +1633,18 @@ private:
 
     int32_t encodeIdStreams() {
     seqDefs.assign(seqs.size(), 0);
-    for (size_t si = 0; si < seqs.size(); ++si) {
-        uint32_t bestTid = 0, bestCount = 0;
-        auto it = seqTypeCounts.find((uint32_t)si);
-        if (it != seqTypeCounts.end()) {
-            for (const auto& kv : it->second) {
-                if (kv.second > bestCount) {
-                    bestCount = kv.second;
-                    bestTid = kv.first;
-                }
-            }
+    std::vector<uint32_t> bestCounts(seqs.size(), 0);
+    for (const auto& kv : seqTypeCounts) {
+        const uint32_t si = (uint32_t)(kv.first >> 32);
+        const uint32_t tid = (uint32_t)kv.first;
+        if (si >= seqDefs.size()) {
+            continue;
         }
-        seqDefs[si] = bestTid;
+        if (kv.second > bestCounts[si] ||
+            (kv.second == bestCounts[si] && tid < seqDefs[si])) {
+            bestCounts[si] = kv.second;
+            seqDefs[si] = tid;
+        }
     }
     tidxs.clear();
     {
@@ -1708,12 +1867,21 @@ private:
          are large enough that raw can win (SRR37234016: l5 0/705 wins, l8 32 blocks
          win). */
     const uint64_t stripDst = (uint64_t)sidxDst + tagValueDst + derivedDstTotal;
+    /* When a block stores both MD:Z and NM and the reference derivation is
+       active, the strip layout replaces both values with a tiny flag stream
+       while the raw candidate still carries their full per-record text.  On
+       short-read BAMs (e.g. RNAS) the raw BWT trial is pure overhead and loses
+       on every block.  Blocks deriving only NM (minimap2) can still have
+       near-tied raw candidates, so keep their trial. */
+    const bool derivedMdNm = deriveActive && hasDerivedMd && hasDerivedNm;
     const bool skipRawTrial =
-        !deriveActive && cols->nRecords > 0 &&
-        ((owner_.engineCompressLevel() < 8 &&
-          cols->tags.size() >= (size_t)256 * (size_t)cols->nRecords) ||
-         (cols->tags.size() >= (size_t)20 * (size_t)cols->nRecords &&
-          cols->tags.size() < (size_t)48 * (size_t)cols->nRecords));
+        cols->nRecords > 0 &&
+        (derivedMdNm ||
+         (!deriveActive &&
+          ((owner_.engineCompressLevel() < 8 &&
+            cols->tags.size() >= (size_t)256 * (size_t)cols->nRecords) ||
+           (cols->tags.size() >= (size_t)20 * (size_t)cols->nRecords &&
+            cols->tags.size() < (size_t)48 * (size_t)cols->nRecords))));
     if (!skipRawTrial) {
         std::vector<uint8_t> rawLens;
         rawLens.reserve(cols->nRecords * 2);
@@ -1823,13 +1991,22 @@ private:
     int32_t lastParseResult_ = 0;
 
     bool deriveActive = false;
+    bool hasDerivedMd = false;
+    bool hasDerivedNm = false;
+    bool skipTextOnIntTag = false;
+    bool omitCombinedText = false;
     std::unordered_map<std::string, uint32_t> seqMap;
     std::vector<std::vector<SeqEntry>> seqs;
     std::unordered_map<std::string, uint32_t> typeMap;
     std::vector<std::string> typeSeqs;
     std::vector<uint32_t> recSeqIds;
     std::vector<uint32_t> recTypeIds;
-    std::map<uint32_t, std::map<uint32_t, uint32_t>> seqTypeCounts;
+    std::unordered_map<uint64_t, uint32_t> seqTypeCounts;
+    std::vector<std::string> seqIdxLines;
+    std::string lastSeqKey;
+    uint32_t lastSeqId = UINT32_MAX;
+    std::string lastTypeKey;
+    uint32_t lastTypeId = UINT32_MAX;
     std::vector<uint8_t> sidx;
     std::vector<uint8_t> tidxs;
     std::vector<uint32_t> seqDefs;
