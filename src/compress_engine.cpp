@@ -964,15 +964,19 @@ void CompressEngine::fileDecisionProc(RoughIOBlock* inBlockPtr) {
                 cols->clear();
             }
         }
+        const std::vector<ChromosomeInfo>* trialChrs =
+            prefetchedHeaderChromosomes.empty() ? nullptr : &prefetchedHeaderChromosomes;
         analyzeRet = CodecSelector::analyzeBam(inBlockPtr, inputTotalBytes, preprocessInfo,
                                                parameter.compressLevel, parameter.mode,
-                                               getReference());
+                                               getReference(), trialChrs);
     } else {
         /* -m selects the per-field candidate lists; CoderFactory additionally gates them
            by profile/level (see CodecSelector::analyze). */
+        const std::vector<ChromosomeInfo>* trialChrs =
+            prefetchedHeaderChromosomes.empty() ? nullptr : &prefetchedHeaderChromosomes;
         analyzeRet = CodecSelector::analyze(inBlockPtr, inputTotalBytes, preprocessInfo,
                                             parameter.compressLevel, parameter.mode,
-                                            getReference());
+                                            getReference(), trialChrs);
     }
 
     /* Reference is passed down so SEQ is trialled on the payload it will be written as
@@ -1685,6 +1689,15 @@ int32_t CompressEngine::prefetchFirstBlockForMeta() {
                 continue;
             }
             return -1;
+        }
+        /* Leading header blocks are buffered until startReadTask(), after the
+           first data block's file decision.  Parse their @SQ lines into a local
+           table for the SEQ reference trial without touching global SamInfo:
+           the other fields must keep seeing the same sample as before. */
+        if (BlockUtil::isSAMBlock(blockPtr->getBlockType())) {
+            SamUtil::parseHeaderChromosomes(blockPtr->getBuffer(), blockPtr->getDataLen(),
+                                            blockPtr->getNpos(),
+                                            prefetchedHeaderChromosomes);
         }
         if (blockPtr->getBlockId() == 0 && blockPtr->getTotalDataLen() > 0) {
             fileType = blockPtr->getBlockType();

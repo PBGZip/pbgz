@@ -87,4 +87,12 @@ namespace SamUtil {
        the block's newline positions; returns the number of header lines read, 0 when none. */
     int32_t prefetchHeaderChromosomes(const uint8_t* buffer, int64_t dataLen,
                                       const std::vector<size_t>& npos);
+
+    /* Parse leading @SQ lines of a header block into a local chromosome table (same
+       order and running offsets as the global SamInfo table), without touching the
+       global table.  Used by the prefetch-time SEQ trial while the header block is
+       still buffered. */
+    int32_t parseHeaderChromosomes(const uint8_t* buffer, int64_t dataLen,
+                                   const std::vector<size_t>& npos,
+                                   std::vector<ChromosomeInfo>& out);
 }

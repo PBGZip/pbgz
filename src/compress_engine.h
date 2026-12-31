@@ -20,6 +20,7 @@
 #include "pbgz_stat.h"
 #include "block_wrapper.h"
 #include "preprocess_info.h"
+#include "sam_info.h"
 #include "codec_selector.h"
 #include <atomic>
 #include <cstdio>
@@ -222,6 +223,10 @@ private:
     /* Prefetched input state used to finalize base meta before the writer starts. */
     BlockReader* prefetchedReader = nullptr;
     std::deque<RoughIOBlock*> prefetchedBlocks;
+    /* @SQ entries parsed from the buffered header block(s), for the prefetch-time SEQ
+       reference trial only; the global SamInfo table stays untouched until the header
+       block is dispatched, preserving the other fields' sample paths. */
+    std::vector<ChromosomeInfo> prefetchedHeaderChromosomes;
     BlockType prefetchFileType = TYPE_UNKNOW;
     bool prefetchedEof = false;
     /* Index in prefetchedBlocks of the block that triggered fileDecisionProc.

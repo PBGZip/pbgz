@@ -11,6 +11,7 @@
 
 #include "sam_info.h"
 #include <algorithm>   /* std::sort */
+#include <unordered_map>
 #include "log/logger.h"
 
 void SamInfo::addChrNameIndex(const std::string& chrName) {
@@ -121,12 +122,11 @@ int64_t SamInfo::getPositionByIndex(uint32_t index) {
 }
 
 
-int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
+static int32_t parseSqLineFields(const std::string& sqLine, std::string& chrName,
+                                 uint32_t& chrLength) {
     // Parse @SQ line, format: @SQ SN:chr_name LN:length [other optional fields]
-    std::string chrName;
-    uint32_t chrLength = 0;
-    
-    // Parse SN field (chromosome name)
+    chrName.clear();
+    chrLength = 0;
     size_t snPos = sqLine.find("SN:");
     if (snPos != std::string::npos) {
         snPos += 3;
@@ -143,7 +143,7 @@ int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
         LOG_ERROR("Cannot find SN field in @SQ line: %s", sqLine.c_str());
         return -1;
     }
-    
+
     // Parse LN field (chromosome length): positive decimal only, bounded to uint32.
     size_t lnPos = sqLine.find("LN:");
     if (lnPos != std::string::npos) {
@@ -178,10 +178,68 @@ int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
         LOG_ERROR("Cannot find LN field in @SQ line: %s", sqLine.c_str());
         return -1;
     }
-    
-    // Add chromosome information to SamInfo (automatically gets ID internally)
+    return 0;
+}
+
+int32_t SamUtil::parseChromosomeInfo(const std::string& sqLine) {
+    std::string chrName;
+    uint32_t chrLength = 0;
+    if (parseSqLineFields(sqLine, chrName, chrLength) != 0) {
+        return -1;
+    }
     SamInfo::getInstance().addChromosomeInfo(chrName, chrLength);
     return 0;
+}
+
+int32_t SamUtil::parseHeaderChromosomes(const uint8_t* buffer, int64_t dataLen,
+                                        const std::vector<size_t>& npos,
+                                        std::vector<ChromosomeInfo>& out) {
+    if (buffer == nullptr || dataLen <= 0 || buffer[0] != '@') {
+        return 0;
+    }
+    std::unordered_map<std::string, size_t> seen;
+    seen.reserve(out.size() * 2 + 64);
+    for (size_t i = 0; i < out.size(); ++i) {
+        seen.emplace(out[i].name, i);
+    }
+    int32_t headerLines = 0;
+    for (size_t i = 0; i < npos.size(); ++i) {
+        const size_t lineStart = (i == 0) ? 0 : npos[i - 1] + 1;
+        const size_t lineEnd = npos[i];
+        if (lineEnd <= lineStart || lineEnd >= (size_t)dataLen) {
+            break;
+        }
+        if (buffer[lineStart] != '@') {
+            break;
+        }
+        ++headerLines;
+        if (lineEnd > lineStart + 2 && buffer[lineStart + 1] == 'S' &&
+            buffer[lineStart + 2] == 'Q') {
+            std::string name;
+            uint32_t length = 0;
+            if (parseSqLineFields(std::string((const char*)buffer + lineStart,
+                                              lineEnd - lineStart),
+                                  name, length) == 0) {
+                const auto it = seen.find(name);
+                if (it != seen.end()) {
+                    out[it->second].length = length;
+                } else {
+                    ChromosomeInfo info;
+                    info.name = name;
+                    info.length = length;
+                    seen.emplace(name, out.size());
+                    out.push_back(info);
+                }
+            }
+        }
+    }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i].id = (uint16_t)i;
+        out[i].position = pos;
+        pos += out[i].length;
+    }
+    return headerLines;
 }
 
 int32_t SamUtil::prefetchHeaderChromosomes(const uint8_t* buffer, int64_t dataLen,

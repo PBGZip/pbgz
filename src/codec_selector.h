@@ -22,6 +22,7 @@
 class RoughIOBlock;
 class Reference;
 struct BamColumns;
+struct ChromosomeInfo;
 
 /* A per-field sample split into lines, fed line by line to line-based coders
    (coder_affix_match); the trailing tab is included. */
@@ -51,7 +52,8 @@ public:
      */
     static int32_t analyze(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                            uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_DEFAULT,
-                           Reference* reference = nullptr);
+                           Reference* reference = nullptr,
+                           const std::vector<ChromosomeInfo>* headerChrs = nullptr);
 
     /*
      * BAM-specific preprocessing: analyze structured BamColumns directly (no temporary
@@ -60,7 +62,8 @@ public:
      */
     static int32_t analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
                               uint8_t compressLevel = 5, uint8_t mode = PBGZ_MODE_DEFAULT,
-                              Reference* reference = nullptr);
+                              Reference* reference = nullptr,
+                              const std::vector<ChromosomeInfo>* headerChrs = nullptr);
 
     /*
      * Trial-compress one byte stream with every candidate coder and return the result.
@@ -134,7 +137,8 @@ public:
 
 private:
     static int32_t analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
-                              uint8_t compressLevel, uint8_t mode, Reference* reference);
+                              uint8_t compressLevel, uint8_t mode, Reference* reference,
+                              const std::vector<ChromosomeInfo>* headerChrs);
 
     /* FASTQ: ID / SEQ / QUAL / comment, trialled with the FASTQ candidate lists under
        the run's mode and level. QUAL uses QualSelector's dedicated record-level path. */

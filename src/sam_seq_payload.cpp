@@ -114,7 +114,8 @@ uint32_t cigarRefConsumed(const uint8_t* cigar, uint32_t cigarLength)
 /* splitSeqMatchStream lives in seq_stream_util.h. */
 
 bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, uint32_t refConsumed,
-                            Reference* reference, int64_t& refPos)
+                            Reference* reference, const std::vector<ChromosomeInfo>* headerChrs,
+                            int64_t& refPos)
 {
     refPos = 0;
     if (reference == nullptr) {
@@ -124,7 +125,12 @@ bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, ui
     if (chrId == SEQ_CHR_ID_NONE || chrId == SEQ_CHR_ID_UNKNOWN || (flag & SEQ_FLAG_UNMAPPED)) {
         return false;
     }
-    const int64_t chrStartPos = SamInfo::getInstance().getPositionByIndex(chrId);
+    int64_t chrStartPos = -1;
+    if (headerChrs != nullptr) {
+        chrStartPos = (chrId < headerChrs->size()) ? (int64_t)(*headerChrs)[chrId].position : -1;
+    } else {
+        chrStartPos = SamInfo::getInstance().getPositionByIndex(chrId);
+    }
     if (chrStartPos == -1) {
         return false;
     }
@@ -135,6 +141,12 @@ bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, ui
         return false;
     }
     return true;
+}
+
+bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, uint32_t refConsumed,
+                            Reference* reference, int64_t& refPos)
+{
+    return seqRecordUsesReference(chrId, flag, startPos, refConsumed, reference, nullptr, refPos);
 }
 
 /* A contig name reduced to the form @SQ lists and FASTA headers share: lower case, no
@@ -169,7 +181,8 @@ static std::string canonicalContigName(const std::string& name)
     return s;
 }
 
-bool referenceLinesUpWithHeader(const Reference* reference)
+bool referenceLinesUpWithHeader(const Reference* reference,
+                                const std::vector<ChromosomeInfo>& chrs)
 {
     if (reference == nullptr) {
         return false;
@@ -195,7 +208,6 @@ bool referenceLinesUpWithHeader(const Reference* reference)
         refByCanonical.emplace(canonicalContigName(s.name), s);
     }
 
-    const std::vector<ChromosomeInfo>& chrs = SamInfo::getInstance().getAllChromosomeInfo();
     size_t reordered = 0;
     bool nameMatch = true;
     for (const ChromosomeInfo& c : chrs) {
@@ -268,6 +280,14 @@ bool referenceLinesUpWithHeader(const Reference* reference)
     return false;
 }
 
+bool referenceLinesUpWithHeader(const Reference* reference)
+{
+    if (reference == nullptr) {
+        return false;
+    }
+    return referenceLinesUpWithHeader(reference, SamInfo::getInstance().getAllChromosomeInfo());
+}
+
 void warnReferenceNotUsableForSeq()
 {
     static std::atomic<bool> warned{false};
@@ -326,7 +346,8 @@ bool buildSeqReferenceCodedBases(const std::vector<CigarOp>& ops, const uint8_t*
 SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t startPos,
                                        uint32_t refConsumed, const std::vector<CigarOp>& ops,
                                        const uint8_t* seq, uint32_t seqLength,
-                                       Reference* reference, uint8_t* coded, uint8_t* ref2bit)
+                                       Reference* reference, const std::vector<ChromosomeInfo>* headerChrs,
+                                       uint8_t* coded, uint8_t* ref2bit)
 {
     SeqRecordPayload out;
     out.bytes = coded;
@@ -334,7 +355,7 @@ SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t s
 
     int64_t refPos = 0;
     const bool useReference =
-        seqRecordUsesReference(chrId, flag, startPos, refConsumed, reference, refPos);
+        seqRecordUsesReference(chrId, flag, startPos, refConsumed, reference, headerChrs, refPos);
     if (useReference && !ops.empty()) {
         if (buildSeqReferenceCodedBases(ops, seq, seqLength, refPos, reference, ref2bit, coded)) {
             out.usedReference = true;
@@ -350,6 +371,15 @@ SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t s
         out.rawBases = true;
     }
     return out;
+}
+
+SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t startPos,
+                                       uint32_t refConsumed, const std::vector<CigarOp>& ops,
+                                       const uint8_t* seq, uint32_t seqLength,
+                                       Reference* reference, uint8_t* coded, uint8_t* ref2bit)
+{
+    return buildSeqRecordPayload(chrId, flag, startPos, refConsumed, ops, seq, seqLength,
+                                 reference, nullptr, coded, ref2bit);
 }
 
 void seqSquashStretch(const uint8_t* squash, uint8_t* out, uint32_t outLen, uint64_t actgPos)

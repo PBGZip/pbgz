@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "reference.h"
+#include "sam_info.h"
 
 /* One CIGAR operation: the op character and its length. */
 struct CigarOp {
@@ -43,6 +44,12 @@ inline constexpr uint8_t SEQ_FLAG_UNMAPPED = 0x04;
 bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, uint32_t refConsumed,
                             Reference* reference, int64_t& refPos);
 
+/* Same, resolving the chromosome start offset from a trial-local header table instead of the
+   global SamInfo singleton (nullptr uses the global table). */
+bool seqRecordUsesReference(uint16_t chrId, uint16_t flag, uint64_t startPos, uint32_t refConsumed,
+                            Reference* reference, const std::vector<ChromosomeInfo>* headerChrs,
+                            int64_t& refPos);
+
 /* Recompute the BWA/calmd-style MD:Z and NM:i of a mapped record from its alignment and the
    reference: `chrStart` is the chromosome's base offset in the reference (the same value the SEQ
    column addresses), `pos` is the 1-based SAM POS, `seq` is the SEQ text as stored (already in the
@@ -61,6 +68,8 @@ bool deriveMdNm(Reference* reference, int64_t chrStart, uint64_t pos, uint16_t f
    decompresses correctly; see the definition). Returns true when this holds, and also when it
    cannot be checked (an NI-loaded reference carries no names). */
 bool referenceLinesUpWithHeader(const Reference* reference);
+bool referenceLinesUpWithHeader(const Reference* reference,
+                                const std::vector<ChromosomeInfo>& chrs);
 
 /* Tell the user, once per run, that the reference cannot be used for SEQ. */
 void warnReferenceNotUsableForSeq();
@@ -178,6 +187,11 @@ SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t s
                                        uint32_t refConsumed, const std::vector<CigarOp>& ops,
                                        const uint8_t* seq, uint32_t seqLength,
                                        Reference* reference, uint8_t* coded, uint8_t* ref2bit);
+SeqRecordPayload buildSeqRecordPayload(uint16_t chrId, uint16_t flag, uint64_t startPos,
+                                       uint32_t refConsumed, const std::vector<CigarOp>& ops,
+                                       const uint8_t* seq, uint32_t seqLength,
+                                       Reference* reference, const std::vector<ChromosomeInfo>* headerChrs,
+                                       uint8_t* coded, uint8_t* ref2bit);
 
 /* The same decision against a block-local squash window. `refPos` in the result stays absolute in
    the file's coordinate space; no reference match statistics are updated. */

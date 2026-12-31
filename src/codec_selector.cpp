@@ -1394,7 +1394,8 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
                            const std::vector<uint8_t>& seq,
                            const std::vector<uint32_t>& nPositions,
                            Reference* reference, uint8_t level, uint8_t mode,
-                           PreprocessInfo& info, bool useBamConfig)
+                           PreprocessInfo& info, bool useBamConfig,
+                           const std::vector<ChromosomeInfo>* headerChrs)
 {
     std::vector<uint8_t> match;
     match.reserve(seq.size());
@@ -1408,6 +1409,18 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
     std::vector<uint8_t> coded;
     std::vector<CigarOp> opsLocal;
     uint32_t refCoded = 0;
+    bool refUsable = (reference != nullptr);
+    if (refUsable && headerChrs != nullptr) {
+        refUsable = referenceLinesUpWithHeader(reference, *headerChrs);
+    }
+    Reference* effectiveRef = refUsable ? reference : nullptr;
+    std::unordered_map<std::string, uint16_t> headerChrIds;
+    if (headerChrs != nullptr) {
+        headerChrIds.reserve(headerChrs->size() * 2);
+        for (size_t i = 0; i < headerChrs->size(); ++i) {
+            headerChrIds.emplace((*headerChrs)[i].name, (uint16_t)i);
+        }
+    }
     for (size_t r = 0; r < records.size(); ++r) {
         const SeqRefRecord& rec = records[r];
         const uint32_t seqLength = rec.seqEnd - rec.seqBeg;
@@ -1430,7 +1443,13 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
         } else {
             flag = (uint16_t)parseDecimalField(rec.flag);
             startPos = parseDecimalField(rec.pos);
-            chrId = chrIndexOf(rec.rname);
+            if (headerChrs != nullptr) {
+                const std::string rname((const char*)rec.rname.data, rec.rname.len);
+                const auto it = headerChrIds.find(rname);
+                chrId = (it != headerChrIds.end()) ? it->second : SEQ_CHR_ID_NONE;
+            } else {
+                chrId = chrIndexOf(rec.rname);
+            }
             opsLocal.clear();
             refConsumed = parseCigarOps(rec.cigar.data, rec.cigar.len, opsLocal);
         }
@@ -1442,7 +1461,7 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
         ref2bit.assign(seqLength + 8, 0);
         const SeqRecordPayload payload =
             buildSeqRecordPayload(chrId, flag, startPos, refConsumed, ops, seqStart, seqLength,
-                                  reference, coded.data(), ref2bit.data());
+                                  effectiveRef, headerChrs, coded.data(), ref2bit.data());
         if (payload.usedReference) {
             ++refCoded;
         }
@@ -1478,8 +1497,9 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
 
     /* Split layout trial: code the aligned M/=/X bytes and the inserted/soft-clipped bytes as
        two streams and keep it only when it is clearly smaller than the single match stream.
-       Long reads with a meaningful I/S share are the case it targets; everything else keeps
-       the legacy layout, so a block with a small I/S share cannot regress. */
+       Long reads with a meaningful I/S share are the case it targets; short reads keep the
+       legacy layout (their sample can prefer split while per-block RANS on soft clips costs
+       more than the single match stream), so a short-read block cannot regress. */
     if (info.seqSplitMode.load(std::memory_order_relaxed) < 0) {
         bool useSplit = false;
         uint32_t singleSize = 0;
@@ -1488,7 +1508,7 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
         const bool enoughIns = (!ins.empty()) && (totalBases > 0) &&
                                ((uint64_t)ins.size() * 10 >= totalBases * 1);
         bool tried = false;
-        if (!mat.empty() && enoughIns && level < 9) {
+        if (!mat.empty() && enoughIns && level < 9 && maxSeqLen > 512) {
             tried = true;
             const CoderType trialCoder = CoderType::FC;
             const SeqRleSplit srle = splitSeqMatchStream(match.data(), (uint32_t)match.size());
@@ -1559,7 +1579,8 @@ static bool runSeqRefTrial(const std::vector<SeqRefRecord>& records,
 }
 
 static bool selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, uint8_t level,
-                                    uint8_t mode, PreprocessInfo& info)
+                                    uint8_t mode, PreprocessInfo& info,
+                                    const std::vector<ChromosomeInfo>* headerChrs)
 {
     if (block == nullptr || reference == nullptr) {
         return false;
@@ -1576,7 +1597,8 @@ static bool selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, u
     if (seq.empty()) {
         return false;
     }
-    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, false);
+    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, false,
+                          headerChrs);
 }
 
 /* BAM counterpart of selectSeqReferenceCoder: build the same 2 MB SEQ sample straight
@@ -1585,12 +1607,14 @@ static bool selectSeqReferenceCoder(RoughIOBlock* block, Reference* reference, u
    so the coder/layout verdicts stay byte-identical. */
 static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t includedRecords,
                                        Reference* reference, uint8_t level, uint8_t mode,
-                                       PreprocessInfo& info)
+                                       PreprocessInfo& info,
+                                       const std::vector<ChromosomeInfo>* headerChrs)
 {
     if (reference == nullptr) {
         return false;
     }
-    const auto& allChr = SamInfo::getInstance().getAllChromosomeInfo();
+    const std::vector<ChromosomeInfo>& allChr =
+        (headerChrs != nullptr) ? *headerChrs : SamInfo::getInstance().getAllChromosomeInfo();
     std::vector<SeqRefRecord> records;
     std::vector<uint8_t> seq;
     std::vector<uint32_t> nPositions;
@@ -1642,6 +1666,10 @@ static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t included
         }
         if (rname.empty() || (rname.size() == 1 && (rname[0] == '*' || rname[0] == '='))) {
             rec.chrId = SEQ_CHR_ID_NONE;
+        } else if (headerChrs != nullptr) {
+            /* cols.refId is the @SQ index; headerChrs keeps the same order. */
+            const uint32_t refId = (uint32_t)cols.refId[r];
+            rec.chrId = (refId < allChr.size()) ? (uint16_t)refId : SEQ_CHR_ID_NONE;
         } else {
             const uint16_t idx = SamInfo::getInstance().getChrNameIndex(rname);
             rec.chrId = (idx != 65535) ? idx : SEQ_CHR_ID_NONE;
@@ -1667,7 +1695,8 @@ static bool selectBamSeqReferenceCoder(const BamColumns& cols, uint32_t included
     if (seq.empty()) {
         return false;
     }
-    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, true);
+    return runSeqRefTrial(records, seq, nPositions, reference, level, mode, info, true,
+                          headerChrs);
 }
 
 /* Scan the QNAME column of a buffer whose lines end at npos (newline excluded),
@@ -2569,7 +2598,8 @@ static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
 }  // namespace
 
 int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
-                                  uint8_t compressLevel, uint8_t mode, Reference* reference)
+                                  uint8_t compressLevel, uint8_t mode, Reference* reference,
+                                  const std::vector<ChromosomeInfo>* headerChrs)
 {
     std::vector<std::string> fieldBufs;
     std::vector<std::vector<LineSample>> fieldLines;
@@ -2604,10 +2634,11 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
             const uint32_t sampleLen = (uint32_t)buf.size();
             const std::vector<LineSample>* sampleLines = &fieldLines[f];
             std::vector<CoderType> seqCandidates = eligibleCandidates(f, mode, compressLevel);
-            trials.push_back([block, reference, compressLevel, mode, &info, f, sampleData,
-                              sampleLen, sampleLines, seqCandidates]() {
+            trials.push_back([block, reference, headerChrs, compressLevel, mode, &info, f,
+                              sampleData, sampleLen, sampleLines, seqCandidates]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
-                if (selectSeqReferenceCoder(block, reference, compressLevel, mode, info)) {
+                if (selectSeqReferenceCoder(block, reference, compressLevel, mode, info,
+                                            headerChrs)) {
                     return;
                 }
                 if (seqCandidates.empty()) {
@@ -2794,7 +2825,8 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
 
 int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                                   PreprocessInfo& info, uint8_t compressLevel, uint8_t mode,
-                                  Reference* reference)
+                                  Reference* reference,
+                                  const std::vector<ChromosomeInfo>* headerChrs)
 {
     if (block == nullptr) {
         return -1;
@@ -2843,11 +2875,11 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
             const uint32_t sampleLen = (uint32_t)buf.size();
             const std::vector<LineSample>* sampleLines = &fieldLines[f];
             std::vector<CoderType> seqCandidates = eligibleBamCandidates(f, mode, compressLevel);
-            trials.push_back([cols, &sample, reference, compressLevel, mode, &info, f, sampleData,
-                              sampleLen, sampleLines, seqCandidates]() {
+            trials.push_back([cols, &sample, reference, headerChrs, compressLevel, mode, &info, f,
+                              sampleData, sampleLen, sampleLines, seqCandidates]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
                 if (selectBamSeqReferenceCoder(*cols, sample.records, reference, compressLevel,
-                                               mode, info)) {
+                                               mode, info, headerChrs)) {
                     return;
                 }
                 if (seqCandidates.empty()) {
@@ -3100,19 +3132,22 @@ int32_t CodecSelector::analyzeFastq(RoughIOBlock* block, uint64_t inputTotalByte
 }
 
 int32_t CodecSelector::analyze(RoughIOBlock* block, uint64_t inputTotalBytes, PreprocessInfo& info,
-                               uint8_t compressLevel, uint8_t mode, Reference* reference)
+                               uint8_t compressLevel, uint8_t mode, Reference* reference,
+                               const std::vector<ChromosomeInfo>* headerChrs)
 {
     if (block == nullptr) {
         return -1;
     }
     BlockType type = block->getBlockType();
     if (block->getBamColumns() != nullptr) {
-        return analyzeBam(block, inputTotalBytes, info, compressLevel, mode, reference);
+        return analyzeBam(block, inputTotalBytes, info, compressLevel, mode, reference,
+                          headerChrs);
     }
     info.reset(type);
 
     if (BlockUtil::isSAMBlock(type)) {
-        return analyzeSam(block, inputTotalBytes, info, compressLevel, mode, reference);
+        return analyzeSam(block, inputTotalBytes, info, compressLevel, mode, reference,
+                          headerChrs);
     }
     if (BlockUtil::isFastqBlock(type)) {
         return analyzeFastq(block, inputTotalBytes, info, compressLevel, mode);
