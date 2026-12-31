@@ -19,6 +19,8 @@
 #include <math.h>
 
 #include <limits>
+#include <algorithm>
+#include <mutex>
 
 #include "coder.h"
 #include "fc/rangecoder.h"
@@ -78,6 +80,7 @@ uint8_t g_baseSym[256];
 const uint8_t MODEL_MAGIC[] = { 'f', 'c', 'v', '2', 'p', 'r', 'i', 'o', 'r' };
 const uint16_t MODEL_FORMAT_VERSION = 9;      /* shipped layout, no counterMode field */
 const uint16_t MODEL_FORMAT_VERSION_MODE = 10; /* v10: counterMode carried in the blob */
+const uint16_t MODEL_FORMAT_VERSION_WRAP = 11; /* v11: counterMode + long-read cycleWrap */
 
 inline void appendU16(std::vector<uint8_t>& out, uint16_t value)
 {
@@ -160,13 +163,10 @@ uint8_t g_adaptShift[16];
 /* Faster steady-state schedule (counterMode 1): 2+n/4, i.e. step 1/4 -> 1/32. */
 uint8_t g_fastAdaptShift[16];
 
-bool g_tablesReady = false;
-
 void initTables()
 {
-    if (g_tablesReady) {
-        return;
-    }
+    static std::once_flag once;
+    std::call_once(once, []() {
     for (int i = 0; i < 4096; i++) {
         double v = 4096.0 / (1.0 + exp(-(i - 2048) / 256.0));
         if (v < 1)    v = 1;
@@ -195,7 +195,7 @@ void initTables()
     g_baseSym[(int)'G'] = g_baseSym[(int)'g'] = 2;
     g_baseSym[(int)'T'] = g_baseSym[(int)'t'] = 3;
     g_baseSym[(int)'N'] = g_baseSym[(int)'n'] = 4;
-    g_tablesReady = true;
+    });
 }
 
 inline int squash(int x)
@@ -216,6 +216,45 @@ inline void counterUpdate(Counter& c, int isZero, const uint8_t* shiftTab)
     p = p < 1 ? 1 : (p > 4095 ? 4095 : p);
     n += (n < 15);
     c = (Counter)(p | (n << 12));
+}
+
+/* Number of Huffman leaves for an alphabet: all symbols when it fits the cap,
+   otherwise the first TREE_CAP-1 direct symbols plus one escape leaf. */
+inline int treeLeafCount(int alpha)
+{
+    return (alpha > TREE_CAP) ? TREE_CAP : alpha;
+}
+
+/* Build the leaf weights used by the Huffman tree.  Wide alphabets reserve the
+   last leaf as ESC and put the summed weight of all extra symbols there. */
+inline void buildTreeFrequencies(int alpha, const uint16_t* quantFreq, uint32_t* leafFreq,
+                                 int& leaves)
+{
+    leaves = treeLeafCount(alpha);
+    if (alpha <= TREE_CAP) {
+        for (int i = 0; i < alpha; i++) leafFreq[i] = quantFreq[i];
+        return;
+    }
+    for (int i = 0; i < TREE_CAP - 1; i++) leafFreq[i] = quantFreq[i];
+    uint64_t sum = 0;
+    for (int i = TREE_CAP - 1; i < alpha; i++) sum += quantFreq[i];
+    if (sum == 0) sum = 1;
+    if (sum > 65535) sum = 65535;
+    leafFreq[TREE_CAP - 1] = (uint32_t)sum;
+}
+
+/* Extra-symbol alphabet size and binary-tree depth for the escape path. */
+inline int extraSymbolCount(int alpha)
+{
+    return (alpha > TREE_CAP) ? (alpha - (TREE_CAP - 1)) : 0;
+}
+
+inline int extraBitCount(int alpha)
+{
+    int n = extraSymbolCount(alpha);
+    int bits = 0;
+    while ((1 << bits) < n) ++bits;
+    return bits;
 }
 
 /* Huffman tree: leaves are quality symbols; frequency-built so common symbols
@@ -416,22 +455,64 @@ public:
     bool coversByte(uint8_t b) const { return symbolOf[b] >= 0; }
 
     int alphaSize;
+    int treeLeaves;
     int symbolOf[256];      /* raw byte -> internal symbol number */
-    int byteOf[TREE_CAP];   /* internal symbol number -> raw byte */
-    uint16_t quantFreq[TREE_CAP]; /* quantized frequencies, written to the stream so the decoder rebuilds the same tree */
+    int byteOf[FCV2_MAX_ALPHA];   /* internal symbol number -> raw byte */
+    uint16_t quantFreq[FCV2_MAX_ALPHA]; /* quantized frequencies, written to the stream so the decoder rebuilds the same tree */
+    /* Order-0 adaptive binary tree for escaped symbols beyond the Huffman cap. */
+    Counter extraTree[512];
     bool encodeStarted;
     bool flushed;
     bool modelLoaded;
 
     explicit fcv2_impl(coder_io* ioPtr, const Fcv2Cfg& cfgIn)
         : io(ioPtr), revCounter(COUNTER_INIT),
-          dupCounter(COUNTER_INIT), cfg(normalizeCfg(cfgIn)), alphaSize(0),
+          dupCounter(COUNTER_INIT), cfg(normalizeCfg(cfgIn)), alphaSize(0), treeLeaves(0),
           encodeStarted(false), flushed(false), modelLoaded(false)
     {
         initTables();
         memset(symbolOf, -1, sizeof(symbolOf));
         memset(byteOf, 0, sizeof(byteOf));
         memset(quantFreq, 0, sizeof(quantFreq));
+        for (int i = 0; i < 512; i++) extraTree[i] = COUNTER_INIT;
+    }
+
+    template <bool TRAIN = false>
+    inline void encodeExtra(FcRangeCoder& ranger, int value, const uint8_t* shiftTab)
+    {
+        const int bits = extraBitCount(alphaSize);
+        int node = 1;
+        for (int b = bits - 1; b >= 0; --b) {
+            const int bit = (value >> b) & 1;
+            int p = counterProb(extraTree[node]);
+            if (p < 1) p = 1;
+            if (p > 4095) p = 4095;
+            if constexpr (!TRAIN) {
+                if (bit) ranger.EncodeBit1<12>(p); else ranger.EncodeBit0<12>(p);
+            } else {
+                (void)ranger;
+                (void)p;
+            }
+            counterUpdate(extraTree[node], !bit, shiftTab);
+            node = node * 2 + bit;
+        }
+    }
+
+    inline int decodeExtra(FcRangeCoder& ranger, const uint8_t* shiftTab)
+    {
+        const int bits = extraBitCount(alphaSize);
+        int node = 1;
+        int value = 0;
+        for (int b = bits - 1; b >= 0; --b) {
+            int p = counterProb(extraTree[node]);
+            if (p < 1) p = 1;
+            if (p > 4095) p = 4095;
+            const int bit = ranger.DecodeBit<12>(p);
+            counterUpdate(extraTree[node], !bit, shiftTab);
+            node = node * 2 + bit;
+            value = (value << 1) | bit;
+        }
+        return value;
     }
 
     /* Combine each model's log-odds prediction with the weights, then convert
@@ -483,12 +564,15 @@ public:
     inline int cycleOf(uint32_t i, uint32_t len, bool rev) const
     {
         uint32_t c = rev ? (len - 1 - i) : i;
+        if (cfg.cycleWrap) {
+            return (int)(c % (uint32_t)cfg.cycleMax);
+        }
         return (c >= (uint32_t)cfg.cycleMax) ? (cfg.cycleMax - 1) : (int)c;
     }
 
     bool exportModel(std::vector<uint8_t>& out) const
     {
-        if (alphaSize <= 0 || alphaSize > TREE_CAP || cm.alphaSize != alphaSize) {
+        if (alphaSize <= 0 || alphaSize > FCV2_MAX_ALPHA || cm.alphaSize != alphaSize) {
             return false;
         }
 
@@ -496,14 +580,21 @@ public:
         try {
             snapshot.reserve(modelBlobSize(alphaSize, cfg));
             snapshot.insert(snapshot.end(), MODEL_MAGIC, MODEL_MAGIC + sizeof(MODEL_MAGIC));
-            /* Version 9 keeps the shipped blob byte-for-byte; the mode field is
-               only present in version 10, so mode-0 archives do not change. */
+            /* Version 9 keeps the shipped blob byte-for-byte; v10 adds counterMode;
+               v11 adds the long-read cycleWrap flag. */
+            const bool wrapBlob = cfg.cycleWrap;
             const bool modeBlob = (cfg.counterMode != 0);
-            appendU16(snapshot, modeBlob ? MODEL_FORMAT_VERSION_MODE : MODEL_FORMAT_VERSION);
+            const uint16_t blobVersion = wrapBlob
+                ? MODEL_FORMAT_VERSION_WRAP
+                : (modeBlob ? MODEL_FORMAT_VERSION_MODE : MODEL_FORMAT_VERSION);
+            appendU16(snapshot, blobVersion);
             appendU16(snapshot, (uint16_t)cfg.cycleMax);
             appendU16(snapshot, (uint16_t)cfg.cycleBucket);
             appendU16(snapshot, (uint16_t)cfg.prevShift);
-            if (modeBlob) {
+            if (blobVersion == MODEL_FORMAT_VERSION_WRAP) {
+                appendU16(snapshot, (uint16_t)cfg.counterMode);
+                appendU16(snapshot, (uint16_t)(cfg.cycleWrap ? 1 : 0));
+            } else if (blobVersion == MODEL_FORMAT_VERSION_MODE) {
                 appendU16(snapshot, (uint16_t)cfg.counterMode);
             }
             appendU16(snapshot, (uint16_t)(cfg.useDedup ? 1 : 0));
@@ -541,14 +632,19 @@ public:
         }
 
         uint16_t version = 0, cycleMax = 0, cycleBucket = 0;
-        uint16_t prevShift = 0, counterMode = 0, useDedup = 0, treeCap = 0, storedAlpha = 0;
+        uint16_t prevShift = 0, counterMode = 0, cycleWrap = 0;
+        uint16_t useDedup = 0, treeCap = 0, storedAlpha = 0;
         uint32_t m0Length = 0, m1Length = 0, m2Length = 0, m3Length = 0, m4Length = 0;
         uint32_t weightLength = 0;
         if (!reader.readU16(version) || !reader.readU16(cycleMax) ||
             !reader.readU16(cycleBucket) || !reader.readU16(prevShift)) {
             return false;
         }
-        if (version == MODEL_FORMAT_VERSION_MODE && !reader.readU16(counterMode)) {
+        if ((version == MODEL_FORMAT_VERSION_MODE || version == MODEL_FORMAT_VERSION_WRAP) &&
+            !reader.readU16(counterMode)) {
+            return false;
+        }
+        if (version == MODEL_FORMAT_VERSION_WRAP && !reader.readU16(cycleWrap)) {
             return false;
         }
         if (!reader.readU16(useDedup) || !reader.readU16(treeCap) ||
@@ -558,17 +654,18 @@ public:
             !reader.readU32(m4Length) || !reader.readU32(weightLength)) {
             return false;
         }
-        if ((version != MODEL_FORMAT_VERSION && version != MODEL_FORMAT_VERSION_MODE) ||
-            treeCap != TREE_CAP || storedAlpha == 0 || storedAlpha > TREE_CAP) {
+        if ((version != MODEL_FORMAT_VERSION && version != MODEL_FORMAT_VERSION_MODE &&
+             version != MODEL_FORMAT_VERSION_WRAP) ||
+            treeCap != TREE_CAP || storedAlpha == 0 || storedAlpha > FCV2_MAX_ALPHA) {
             return false;
         }
-        if (useDedup > 1 || prevShift > CFG_PREV_SHIFT_MAX ||
+        if (useDedup > 1 || cycleWrap > 1 || prevShift > CFG_PREV_SHIFT_MAX ||
             counterMode > CFG_COUNTER_MODE_MAX) {
             return false;
         }
 
         Fcv2Cfg storedCfg = { (int)cycleMax, (int)cycleBucket, (int)prevShift, useDedup == 1,
-                              (int)counterMode };
+                              (int)counterMode, cycleWrap == 1 };
         storedCfg = normalizeCfg(storedCfg);
         /* Adopt the prior's own tiers as the effective tiers; a later tier
            mismatch with the stream header is rejected in begin_decode. */
@@ -586,9 +683,9 @@ public:
             return false;
         }
 
-        int restoredByteOf[TREE_CAP];
+        int restoredByteOf[FCV2_MAX_ALPHA];
         int restoredSymbolOf[256];
-        uint16_t restoredQuantFreq[TREE_CAP];
+        uint16_t restoredQuantFreq[FCV2_MAX_ALPHA];
         memset(restoredByteOf, 0, sizeof(restoredByteOf));
         memset(restoredSymbolOf, -1, sizeof(restoredSymbolOf));
         memset(restoredQuantFreq, 0, sizeof(restoredQuantFreq));
@@ -598,10 +695,8 @@ public:
             restoredByteOf[s] = byte;
             restoredSymbolOf[byte] = s;
         }
-        uint32_t frequency[TREE_CAP];
         for (int s = 0; s < storedAlpha; s++) {
             if (!reader.readU16(restoredQuantFreq[s]) || restoredQuantFreq[s] == 0) return false;
-            frequency[s] = restoredQuantFreq[s];
         }
 
         Counter restoredRevCounter = 0;
@@ -616,10 +711,14 @@ public:
         }
 
         HuffTree restoredTree;
-        restoredTree.build(frequency, (int)storedAlpha);
+        uint32_t leafFreq[TREE_CAP] = {0};
+        int leaves = 0;
+        buildTreeFrequencies((int)storedAlpha, restoredQuantFreq, leafFreq, leaves);
+        restoredTree.build(leafFreq, leaves);
         cm = std::move(restored);
         cm.rebindTables();   /* see the note on ContextModel::table */
         tree = restoredTree;
+        treeLeaves = leaves;
         revCounter = restoredRevCounter;
         dupCounter = restoredDupCounter;
         prevQualLen = 0;   /* the prior carries only model state, not the previous quality string */
@@ -673,8 +772,12 @@ private:
             prevStates * cfg.cycleMax * TREE_CAP +
             prevQStates * prevQStates * cfg.cycleBucket * 2 * TREE_CAP +
             (size_t)BASE_STATES * cfg.cycleMax * TREE_CAP;
-        /* header: magic + 7 x u16 (+ 1 when the mode field is present) + 6 x u32 */
-        const size_t modeField = (cfg.counterMode != 0) ? 2 : 0;
+        /* header: magic + 7 x u16 + optional mode/cycleWrap fields + 6 x u32.
+           A v11 (cycleWrap) blob always carries both mode and wrap fields; a v10
+           (non-zero mode) blob carries mode only. */
+        const size_t modeField = cfg.cycleWrap
+            ? 4u
+            : ((cfg.counterMode != 0) ? 2u : 0u);
         return sizeof(MODEL_MAGIC) + 7 * 2 + modeField + 6 * 4 + (size_t)alpha +
             (size_t)alpha * 2 + 2 + 2 + counters * 2 +
             (size_t)cfg.cycleBucket * TREE_CAP * FCV2_MODEL_COUNT * 4;
@@ -689,39 +792,61 @@ coder_fcv2::coder_fcv2(coder_io* io, const std::vector<uint32_t>& freqTable)
 coder_fcv2::coder_fcv2(coder_io* io, const std::vector<uint32_t>& freqTable, const Fcv2Cfg& cfg)
     : impl(new fcv2_impl(io, cfg))
 {
-    /* Only quality values that actually occurred are admitted; a smaller
-       alphabet gives a shallower tree. */
-    int alpha = 0;
+    /* Only quality values that actually occurred are admitted.  Short alphabets
+       keep ascending byte order (byte-identical to earlier archives); wide
+       alphabets put the most frequent symbols in the direct Huffman leaves and
+       route the rest through the ESC leaf. */
+    std::vector<int> present;
+    present.reserve(FCV2_MAX_ALPHA);
     for (size_t b = 0; b < freqTable.size() && b < 256; b++) {
-        if (freqTable[b] == 0) {
-            continue;
+        if (freqTable[b] != 0) {
+            present.push_back((int)b);
         }
-        if (alpha >= TREE_CAP) {
-            /* Alphabet exceeds the tree capacity; leave alphaSize at 0 to signal another coder. */
-            alpha = 0;
-            break;
-        }
-        impl->symbolOf[b] = alpha;
-        impl->byteOf[alpha] = (int)b;
-        alpha++;
+    }
+    const int alpha = (int)present.size();
+    if (alpha > TREE_CAP) {
+        std::stable_sort(present.begin(), present.end(), [&](int a, int b) {
+            if (freqTable[a] != freqTable[b]) {
+                return freqTable[a] > freqTable[b];
+            }
+            return a < b;
+        });
+    }
+    for (int s = 0; s < alpha; s++) {
+        impl->symbolOf[present[s]] = s;
+        impl->byteOf[s] = present[s];
     }
     impl->alphaSize = alpha;
     if (alpha > 0) {
         /* Quantize frequencies to 1..65535 so encoder and decoder build the
            same tree from the same values. */
-        uint32_t maxFreq = 1;
-        for (int s = 0; s < alpha; s++) {
-            uint32_t f = freqTable[impl->byteOf[s]];
-            if (f > maxFreq) maxFreq = f;
+        if (alpha > TREE_CAP) {
+            uint64_t totalFreq = 0;
+            for (int s = 0; s < alpha; s++) totalFreq += freqTable[impl->byteOf[s]];
+            if (totalFreq == 0) totalFreq = 1;
+            for (int s = 0; s < alpha; s++) {
+                uint64_t scaled = (uint64_t)freqTable[impl->byteOf[s]] * 60000ULL / totalFreq;
+                if (scaled < 1) scaled = 1;
+                if (scaled > 65535) scaled = 65535;
+                impl->quantFreq[s] = (uint16_t)scaled;
+            }
+        } else {
+            uint32_t maxFreq = 1;
+            for (int s = 0; s < alpha; s++) {
+                uint32_t f = freqTable[impl->byteOf[s]];
+                if (f > maxFreq) maxFreq = f;
+            }
+            for (int s = 0; s < alpha; s++) {
+                uint64_t scaled = (uint64_t)freqTable[impl->byteOf[s]] * 65535ULL / maxFreq;
+                if (scaled < 1) scaled = 1;
+                impl->quantFreq[s] = (uint16_t)scaled;
+            }
         }
-        uint32_t ordered[TREE_CAP];
-        for (int s = 0; s < alpha; s++) {
-            uint64_t scaled = (uint64_t)freqTable[impl->byteOf[s]] * 65535ULL / maxFreq;
-            if (scaled < 1) scaled = 1;
-            impl->quantFreq[s] = (uint16_t)scaled;
-            ordered[s] = impl->quantFreq[s];
-        }
-        impl->tree.build(ordered, alpha);
+        uint32_t leafFreq[TREE_CAP] = {0};
+        int leaves = 0;
+        buildTreeFrequencies(alpha, impl->quantFreq, leafFreq, leaves);
+        impl->treeLeaves = leaves;
+        impl->tree.build(leafFreq, leaves);
         impl->cm.init(alpha, impl->cfg);
     }
 }
@@ -758,28 +883,42 @@ bool coder_fcv2::export_model(std::vector<uint8_t>& out) const
     return impl->exportModel(out);
 }
 
-void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
-                               const uint8_t* seq, uint32_t seqLen)
+template <bool TRAIN>
+static void fcv2EncodeRecordBody(fcv2_impl* d, const uint8_t* qual, uint32_t len, bool rev,
+                                 const uint8_t* seq, uint32_t seqLen)
 {
-    fcv2_impl* d = impl.get();
     if (d->alphaSize == 0 || qual == nullptr || len == 0) {
         return;
     }
+    if constexpr (!TRAIN) {
     if (!d->encodeStarted) {
         d->rc.InitEncoder(d->io->data, d->io->data_capacity);
         /* Format version first, then the parameters.  Version 3 stays exactly
            as before for the shipped counter schedule; version 4 appends the
-           mode byte. */
+           mode byte; version 5 carries wide alphabets and/or cycleWrap. */
+        const bool longStream = (d->alphaSize > TREE_CAP) || d->cfg.cycleWrap;
         const bool tuned = (d->cfg.counterMode != 0);
-        d->rc.EncodeByte(tuned ? FCV2_STREAM_VERSION_TUNED : FCV2_STREAM_VERSION);
-        d->rc.EncodeByte((unsigned)d->alphaSize);
-        /* Context parameter tiers, so the decoder can align its context indices. */
-        d->rc.EncodeByte((unsigned)d->cfg.cycleMax);
-        d->rc.EncodeByte((unsigned)d->cfg.cycleBucket);
-        d->rc.EncodeByte((unsigned)d->cfg.prevShift);
-        d->rc.EncodeByte((unsigned)(d->cfg.useDedup ? 1 : 0));
-        if (tuned) {
+        if (longStream) {
+            d->rc.EncodeByte(FCV2_STREAM_VERSION_LONG);
+            /* Encode alphabet size minus one so 256 fits in one byte. */
+            d->rc.EncodeByte((unsigned)(d->alphaSize - 1));
+            d->rc.EncodeByte((unsigned)d->cfg.cycleMax);
+            d->rc.EncodeByte((unsigned)d->cfg.cycleBucket);
+            d->rc.EncodeByte((unsigned)d->cfg.prevShift);
+            d->rc.EncodeByte((unsigned)(d->cfg.useDedup ? 1 : 0));
+            d->rc.EncodeByte((unsigned)(d->cfg.cycleWrap ? 1 : 0));
             d->rc.EncodeByte((unsigned)d->cfg.counterMode);
+        } else {
+            d->rc.EncodeByte(tuned ? FCV2_STREAM_VERSION_TUNED : FCV2_STREAM_VERSION);
+            d->rc.EncodeByte((unsigned)d->alphaSize);
+            /* Context parameter tiers, so the decoder can align its context indices. */
+            d->rc.EncodeByte((unsigned)d->cfg.cycleMax);
+            d->rc.EncodeByte((unsigned)d->cfg.cycleBucket);
+            d->rc.EncodeByte((unsigned)d->cfg.prevShift);
+            d->rc.EncodeByte((unsigned)(d->cfg.useDedup ? 1 : 0));
+            if (tuned) {
+                d->rc.EncodeByte((unsigned)d->cfg.counterMode);
+            }
         }
         /* Alphabet plus quantized frequencies, so the decoder rebuilds the same tree. */
         for (int s = 0; s < d->alphaSize; s++) {
@@ -791,9 +930,10 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         d->io->m = coder_io::MENC;
         d->io->appen_magic("coder_fcv2");
     }
+    }
 
     int rv = rev ? 1 : 0;
-    {
+    if constexpr (!TRAIN) {
         int p0 = counterProb(d->revCounter);
         if (p0 < 1)    p0 = 1;
         if (p0 > 4095) p0 = 4095;
@@ -802,20 +942,22 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         } else {
             d->rc.EncodeBit0<12>(p0);
         }
-        counterUpdate(d->revCounter, !rv, d->cm.adaptShift);
     }
+    counterUpdate(d->revCounter, !rv, d->cm.adaptShift);
 
     /* Adjacent duplicate read dedup: 1 bit when identical, else the whole string. */
     if (d->cfg.useDedup) {
         bool isDup = (len == d->prevQualLen) &&
                      (d->prevQualLen == 0 || memcmp(qual, d->prevQual.data(), len) == 0);
-        int p0 = counterProb(d->dupCounter);
-        if (p0 < 1)    p0 = 1;
-        if (p0 > 4095) p0 = 4095;
-        if (isDup) {
-            d->rc.EncodeBit1<12>(p0);
-        } else {
-            d->rc.EncodeBit0<12>(p0);
+        if constexpr (!TRAIN) {
+            int p0 = counterProb(d->dupCounter);
+            if (p0 < 1)    p0 = 1;
+            if (p0 > 4095) p0 = 4095;
+            if (isDup) {
+                d->rc.EncodeBit1<12>(p0);
+            } else {
+                d->rc.EncodeBit0<12>(p0);
+            }
         }
         counterUpdate(d->dupCounter, !isDup, d->cm.adaptShift);
         if (isDup) {
@@ -848,20 +990,29 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         int wBucket = 0;
         d->cm.slotBases(prev, prev2, cyc, rv, baseSym, base, wBucket);
 
-        int pathLen = d->tree.pathLen[sym];
+        const bool wideTree = (d->alphaSize > TREE_CAP);
+        const int directCount = wideTree ? (TREE_CAP - 1) : d->alphaSize;
+        const bool escaped = wideTree && (sym >= directCount);
+        const int leaf = escaped ? (TREE_CAP - 1) : sym;
+        int pathLen = d->tree.pathLen[leaf];
         for (int step = 0; step < pathLen; step++) {
-            int node = d->tree.pathNode[sym][step];
-            int bit  = d->tree.pathBit[sym][step];
+            int node = d->tree.pathNode[leaf][step];
+            int bit  = d->tree.pathBit[leaf][step];
             Counter* slot[FCV2_MODEL_COUNT];
             int stretched[FCV2_MODEL_COUNT];
             int* wp = nullptr;
             int p0 = d->predict(base, node, wBucket, slot, stretched, wp);
-            if (bit) {
-                d->rc.EncodeBit1<12>(p0);
-            } else {
-                d->rc.EncodeBit0<12>(p0);
+            if constexpr (!TRAIN) {
+                if (bit) {
+                    d->rc.EncodeBit1<12>(p0);
+                } else {
+                    d->rc.EncodeBit0<12>(p0);
+                }
             }
             d->update(slot, stretched, wp, p0, !bit);
+        }
+        if (escaped) {
+            d->encodeExtra<TRAIN>(d->rc, sym - directCount, d->cm.adaptShift);
         }
         prev2 = prev;
         prev = sym;
@@ -874,6 +1025,18 @@ void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
         d->prevQual.resize(len);
     }
     memcpy(d->prevQual.data(), qual, len);
+}
+
+void coder_fcv2::encode_record(const uint8_t* qual, uint32_t len, bool rev,
+                               const uint8_t* seq, uint32_t seqLen)
+{
+    fcv2EncodeRecordBody<false>(impl.get(), qual, len, rev, seq, seqLen);
+}
+
+void coder_fcv2::train_record(const uint8_t* qual, uint32_t len, bool rev,
+                              const uint8_t* seq, uint32_t seqLen)
+{
+    fcv2EncodeRecordBody<true>(impl.get(), qual, len, rev, seq, seqLen);
 }
 
 int32_t coder_fcv2::encode_flush()
@@ -893,6 +1056,27 @@ static bool readStreamHeader(FcRangeCoder& rc, const uint8_t* data, int& alpha, 
 {
     rc.InitDecoder(data);
     const int version = (int)rc.DecodeByte();
+    cfg = Fcv2Cfg();
+    if (version == (int)FCV2_STREAM_VERSION_LONG) {
+        alpha = (int)rc.DecodeByte() + 1;
+        if (alpha <= 0 || alpha > FCV2_MAX_ALPHA) {
+            return false;
+        }
+        cfg.cycleMax = (int)rc.DecodeByte();
+        cfg.cycleBucket = (int)rc.DecodeByte();
+        cfg.prevShift = (int)rc.DecodeByte();
+        const int useDedup = (int)rc.DecodeByte();
+        const int cycleWrap = (int)rc.DecodeByte();
+        cfg.counterMode = (int)rc.DecodeByte();
+        if (cfg.counterMode < 0 || cfg.counterMode > CFG_COUNTER_MODE_MAX ||
+            cfg.prevShift > CFG_PREV_SHIFT_MAX || cfg.cycleBucket > CFG_CYCLE_BUCKET_MAX ||
+            useDedup > 1 || cycleWrap > 1) {
+            return false;
+        }
+        cfg.useDedup = (useDedup != 0);
+        cfg.cycleWrap = (cycleWrap != 0);
+        return true;
+    }
     if (version != (int)FCV2_STREAM_VERSION && version != (int)FCV2_STREAM_VERSION_TUNED) {
         return false;
     }
@@ -917,6 +1101,7 @@ static bool readStreamHeader(FcRangeCoder& rc, const uint8_t* data, int& alpha, 
         return false;   /* a parameter lies outside its legal range */
     }
     cfg.useDedup = (useDedup != 0);
+    cfg.cycleWrap = false;
     return true;
 }
 
@@ -936,18 +1121,19 @@ int32_t coder_fcv2::begin_decode()
     }
     d->cfg = streamCfg;
 
-    int streamByteOf[TREE_CAP];
-    uint16_t streamQuantFreq[TREE_CAP];
+    int streamByteOf[FCV2_MAX_ALPHA];
+    uint16_t streamQuantFreq[FCV2_MAX_ALPHA];
     memset(streamByteOf, 0, sizeof(streamByteOf));
     memset(streamQuantFreq, 0, sizeof(streamQuantFreq));
-    uint32_t freq[TREE_CAP];
     for (int s = 0; s < alpha; s++) {
         int b = (int)d->rc.DecodeByte();
         int hi = (int)d->rc.DecodeByte();
         int lo = (int)d->rc.DecodeByte();
         streamByteOf[s] = b;
-        freq[s] = (uint32_t)((hi << 8) | lo);
-        streamQuantFreq[s] = (uint16_t)freq[s];
+        streamQuantFreq[s] = (uint16_t)((hi << 8) | lo);
+        if (streamQuantFreq[s] == 0) {
+            return coder_ns::CODER_ERR_UNSUPPORTED_VERSION;
+        }
     }
 
     /* Prior counters are indexed by tree node, so every header item must match
@@ -971,7 +1157,11 @@ int32_t coder_fcv2::begin_decode()
     d->alphaSize = alpha;
     /* Rebuild from the quantized frequencies carried in the stream, so the
        tree is identical to the encoder's. */
-    d->tree.build(freq, alpha);
+    uint32_t leafFreq[TREE_CAP] = {0};
+    int leaves = 0;
+    buildTreeFrequencies(alpha, d->quantFreq, leafFreq, leaves);
+    d->treeLeaves = leaves;
+    d->tree.build(leafFreq, leaves);
     d->cm.init(alpha, d->cfg);
     return 0;
 }
@@ -1028,8 +1218,8 @@ int32_t coder_fcv2::decode_record(uint8_t* dst, uint32_t len,
         d->cm.slotBases(prev, prev2, cyc, rv, baseSym, base, wBucket);
 
         int cur = d->tree.root;
-        while (cur >= d->alphaSize) {
-            int node = cur - d->alphaSize;
+        while (cur >= d->treeLeaves) {
+            int node = cur - d->treeLeaves;
             Counter* slot[FCV2_MODEL_COUNT];
             int stretched[FCV2_MODEL_COUNT];
             int* wp = nullptr;
@@ -1038,9 +1228,16 @@ int32_t coder_fcv2::decode_record(uint8_t* dst, uint32_t len,
             d->update(slot, stretched, wp, p0, !bit);
             cur = d->tree.child[node][bit];
         }
-        dst[i] = (uint8_t)d->byteOf[cur];
+        int sym = cur;
+        if (d->alphaSize > TREE_CAP && cur == TREE_CAP - 1) {
+            sym = (TREE_CAP - 1) + d->decodeExtra(d->rc, d->cm.adaptShift);
+        }
+        if (sym < 0 || sym >= d->alphaSize) {
+            return -1;
+        }
+        dst[i] = (uint8_t)d->byteOf[sym];
         prev2 = prev;
-        prev = cur;
+        prev = sym;
     }
     d->prevQualLen = len;
     if (d->prevQual.size() < (size_t)len) {

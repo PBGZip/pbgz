@@ -278,10 +278,13 @@ static FieldCodecSelection fixedSelection(CoderType type, uint32_t sampleLen)
     return sel;
 }
 
-/* Winner among the trialled candidates: smallest output only.  Timing is kept for
-   reporting but must not influence the coder choice, otherwise scheduling/load changes
-   the compressed bytes.  Ties keep the first trial in the fixed priority order. */
-static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint32_t& outLen)
+/* Winner among the trialled candidates: smallest compressed output only.
+   Timing is recorded for reporting but never influences the choice, so worker
+   scheduling or machine load cannot change the archive bytes.  Ties keep the
+   first trial in the fixed priority order.  Kept as a level-taking API for
+   compatibility with callers and tests; every level uses the same rule. */
+static CoderType pickTrialWinner(const FieldCodecSelection& sel,
+                                 [[maybe_unused]] uint8_t compressLevel, uint32_t& outLen)
 {
     CoderType best = CoderType::FC;
     uint32_t bestLen = UINT32_MAX;
@@ -296,6 +299,12 @@ static CoderType pickTrialWinner(const FieldCodecSelection& sel, uint32_t& outLe
     }
     outLen = (bestLen == UINT32_MAX) ? 0 : bestLen;
     return best;
+}
+
+CoderType CodecSelector::chooseTrialWinner(const FieldCodecSelection& sel, uint8_t compressLevel,
+                                           uint32_t& outLen)
+{
+    return pickTrialWinner(sel, compressLevel, outLen);
 }
 
 /* Sort candidates into registry trialPriority order so the verdict is order-independent
@@ -320,7 +329,8 @@ static void orderCandidates(std::vector<CoderType>& candidates)
 
 FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len,
                                                const std::vector<LineSample>* lines,
-                                               const std::vector<CoderType>& candidates)
+                                               const std::vector<CoderType>& candidates,
+                                               uint8_t compressLevel)
 {
     FieldCodecSelection sel;
     sel.sampleLen = len;
@@ -392,16 +402,17 @@ FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len
         return sel;
     }
 
-    /* Pick the winner from recorded sizes and times together (see pickTrialWinner). */
+    /* Pick the winner from recorded sizes and times under the level policy. */
     uint32_t chosenLen = 0;
     sel.status = FieldStatus::SELECTED;
-    sel.selectedCoder = pickTrialWinner(sel, chosenLen);
+    sel.selectedCoder = pickTrialWinner(sel, compressLevel, chosenLen);
     sel.bestCompLen = chosenLen;
     return sel;
 }
 
 FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len, bool trialAffix,
-                                               const std::vector<LineSample>* lines, bool allowBwtCm)
+                                               const std::vector<LineSample>* lines, bool allowBwtCm,
+                                               uint8_t compressLevel)
 {
     /* Historical candidate set: coder_fc; plus affix_match when trialAffix; plus bwt_cm when
        allowBwtCm. */
@@ -413,11 +424,12 @@ FieldCodecSelection CodecSelector::selectCoder(const uint8_t* data, uint32_t len
     if (allowBwtCm) {
         candidates.push_back(CoderType::BWT_CM);
     }
-    return selectCoder(data, len, lines, candidates);
+    return selectCoder(data, len, lines, candidates, compressLevel);
 }
 
 /* Trial bwt_cm and coder_arith on a rebuilt POS delta-varint stream. */
-static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& varint)
+static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& varint,
+                                                   uint8_t compressLevel)
 {
     FieldCodecSelection sel;
     sel.sampleLen = (uint32_t)varint.size();
@@ -447,15 +459,12 @@ static FieldCodecSelection finishPosDeltaSelection(const std::vector<uint8_t>& v
         return sel;
     }
 
-    sel.selectedCoder = CoderType::BWT_CM;
-    sel.bestCompLen = bwtLen;
-    if (okArith && arithLen < bwtLen) {
-        sel.selectedCoder = CoderType::ARITH;
-        sel.bestCompLen = arithLen;
-    }
     sel.status = FieldStatus::SELECTED;
     sel.addTrial(CoderType::BWT_CM, bwtLen, bwtUs);
     sel.addTrial(CoderType::ARITH, arithLen, arithUs);
+    uint32_t chosenLen = 0;
+    sel.selectedCoder = pickTrialWinner(sel, compressLevel, chosenLen);
+    sel.bestCompLen = chosenLen;
     return sel;
 }
 
@@ -478,7 +487,8 @@ static void appendPosVarint(std::vector<uint8_t>& varint, std::vector<uint64_t>*
    (baseline reset on RNAME change), then trial bwt_cm and coder_arith on it. */
 FieldCodecSelection CodecSelector::selectPosDeltaCoder(const std::vector<LineSample>& posLines,
                                                        const std::vector<LineSample>& chrLines,
-                                                       std::vector<uint64_t>* varintCounts)
+                                                       std::vector<uint64_t>* varintCounts,
+                                                       uint8_t compressLevel)
 {
     if (varintCounts != nullptr) {
         varintCounts->assign(256, 0);
@@ -520,7 +530,7 @@ FieldCodecSelection CodecSelector::selectPosDeltaCoder(const std::vector<LineSam
         appendPosVarint(varint, varintCounts, delta);
     }
 
-    return finishPosDeltaSelection(varint);
+    return finishPosDeltaSelection(varint, compressLevel);
 }
 
 namespace {
@@ -785,14 +795,15 @@ std::vector<uint8_t> CodecSelector::trainQualPriorModel(const QualPriorAccum& ac
         cfg.prevShift = params.prevShift;
         cfg.useDedup = params.useDedup;
         cfg.counterMode = params.counterMode;
+        cfg.cycleWrap = params.cycleWrap;
         coder_fcv2 coder(&io, acc.freqByByte, cfg);
         for (const QualSampleRecord& r : acc.records) {
-            coder.encode_record((const uint8_t*)r.qual.data(),
-                                (uint32_t)r.qual.size(), r.rev,
-                                (const uint8_t*)r.seq.data(), (uint32_t)r.seq.size());
-        }
-        if (coder.encode_flush() <= 0) {
-            return {};
+            /* The compressed stream is discarded; only the adapted model state
+               is needed for the snapshot.  train_record performs the identical
+               model/counter updates without range coding. */
+            coder.train_record((const uint8_t*)r.qual.data(),
+                               (uint32_t)r.qual.size(), r.rev,
+                               (const uint8_t*)r.seq.data(), (uint32_t)r.seq.size());
         }
 
         std::vector<uint8_t> snapshot;
@@ -1228,7 +1239,7 @@ static FieldCodecSelection seqMatchCoderChoice(const uint8_t* sample, uint32_t s
     }
 
     uint32_t chosenLen = 0;
-    sel.selectedCoder = pickTrialWinner(sel, chosenLen);
+    sel.selectedCoder = pickTrialWinner(sel, level, chosenLen);
     sel.bestCompLen = chosenLen;
     return sel;
 }
@@ -1834,6 +1845,11 @@ static bool selectQnameLayoutFromColumn(const uint8_t* buffer, const std::vector
     sel.bestCompLen = (bestLen > 0) ? (uint32_t)bestLen : 0;
     info.fields[SAM_QNAME] = sel;
     info.setQnameUseAffix(layout);
+    /* The sparse numeric QNAME path is a file-level gate: only a dedup layout whose
+       sampled tail segments are numeric and sparse enters it.  Other files keep the
+       exact old encoder path for every block. */
+    info.setQnameSparseNumeric(layout == 2 &&
+                               qnameSparseNumericFits(in, analysis, QNAME_TRIAL_LINES));
 
     /* Seed the reader-thread confirmation. A full 20k-line first sample needs no
        second stage; the default 10k-read block does. */
@@ -2499,7 +2515,8 @@ static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
                                                   const BamSampleInfo& sample,
                                                   uint32_t sampledPosLines,
                                                   uint32_t maxLines,
-                                                  std::vector<uint64_t>* varintCounts)
+                                                  std::vector<uint64_t>* varintCounts,
+                                                  uint8_t compressLevel)
 {
     if (varintCounts != nullptr) {
         varintCounts->assign(256, 0);
@@ -2546,7 +2563,7 @@ static FieldCodecSelection selectBamPosDeltaCoder(const BamColumns& cols,
         appendPosVarint(varint, varintCounts, delta);
         ++taken;
     }
-    return finishPosDeltaSelection(varint);
+    return finishPosDeltaSelection(varint, compressLevel);
 }
 
 }  // namespace
@@ -2597,7 +2614,8 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     info.fields[f].status = FieldStatus::SKIPPED;
                     info.fields[f].sampleLen = sampleLen;
                 } else {
-                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, seqCandidates);
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, seqCandidates,
+                                                 compressLevel);
                 }
             });
             continue;
@@ -2610,8 +2628,8 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
             const uint32_t sampleLen = (uint32_t)buf.size();
             const std::vector<LineSample>* sampleLines = &fieldLines[f];
             std::vector<CoderType> qnameCandidates = eligibleCandidates(f, mode, compressLevel);
-            trials.push_back([block, mode, &info, f, sampleData, sampleLen, sampleLines,
-                              qnameCandidates]() {
+            trials.push_back([block, mode, compressLevel, &info, f, sampleData, sampleLen,
+                              sampleLines, qnameCandidates]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
                 /* Fast mode has one coder for QNAME: skip the affix/qname layout trial. */
                 if (mode == PBGZ_MODE_FAST) {
@@ -2626,7 +2644,8 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     info.fields[f].status = FieldStatus::SKIPPED;
                     info.fields[f].sampleLen = sampleLen;
                 } else {
-                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, qnameCandidates);
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, qnameCandidates,
+                                                 compressLevel);
                 }
             });
             continue;
@@ -2704,11 +2723,13 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
                 }
                 extractPosDeltaSamples(block, posLines, chrLines, posTrialLines);
                 if (posLines.size() > fieldLines[SAM_POS].size()) {
-                    info.fields[SAM_POS] = selectPosDeltaCoder(posLines, chrLines, &posCounts);
+                    info.fields[SAM_POS] = selectPosDeltaCoder(posLines, chrLines, &posCounts,
+                                                               compressLevel);
                 } else {
                     /* Small file: the generic sampler's views already cover the whole block. */
                     info.fields[SAM_POS] = selectPosDeltaCoder(fieldLines[SAM_POS],
-                                                               fieldLines[SAM_RNAME], &posCounts);
+                                                               fieldLines[SAM_RNAME], &posCounts,
+                                                               compressLevel);
                 }
                 posSampleBytes = info.fields[SAM_POS].sampleLen;
             });
@@ -2727,9 +2748,11 @@ int32_t CodecSelector::analyzeSam(RoughIOBlock* block, uint64_t inputTotalBytes,
         const uint8_t* sampleData = (const uint8_t*)buf.data();
         const uint32_t sampleLen = (uint32_t)buf.size();
         const std::vector<LineSample>* sampleLines = &fieldLines[f];
-        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates]() {
+        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates,
+                          compressLevel]() {
             PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
-            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates);
+            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates,
+                                         compressLevel);
         });
     }
 
@@ -2831,7 +2854,8 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     info.fields[f].status = FieldStatus::SKIPPED;
                     info.fields[f].sampleLen = sampleLen;
                 } else {
-                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, seqCandidates);
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, seqCandidates,
+                                                 compressLevel);
                 }
             });
             continue;
@@ -2843,8 +2867,8 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
             const uint32_t sampleLen = (uint32_t)buf.size();
             const std::vector<LineSample>* sampleLines = &fieldLines[f];
             std::vector<CoderType> qnameCandidates = eligibleBamCandidates(f, mode, compressLevel);
-            trials.push_back([cols, &sample, mode, &info, f, sampleData, sampleLen, sampleLines,
-                              qnameCandidates]() {
+            trials.push_back([cols, &sample, mode, compressLevel, &info, f, sampleData, sampleLen,
+                              sampleLines, qnameCandidates]() {
                 PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
                 if (mode == PBGZ_MODE_FAST) {
                     info.fields[f] = fixedSelection(CoderType::RANS, sampleLen);
@@ -2858,7 +2882,8 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     info.fields[f].status = FieldStatus::SKIPPED;
                     info.fields[f].sampleLen = sampleLen;
                 } else {
-                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, qnameCandidates);
+                    info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, qnameCandidates,
+                                                 compressLevel);
                 }
             });
             continue;
@@ -2922,7 +2947,7 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
                     posTrialLines = POS_TRIAL_MAX_LINES;
                 }
                 info.fields[SAM_POS] = selectBamPosDeltaCoder(
-                    *cols, sample, sampledPosLines, posTrialLines, &posCounts);
+                    *cols, sample, sampledPosLines, posTrialLines, &posCounts, compressLevel);
                 posSampleBytes = info.fields[SAM_POS].sampleLen;
             });
             continue;
@@ -2938,9 +2963,11 @@ int32_t CodecSelector::analyzeBam(RoughIOBlock* block, uint64_t inputTotalBytes,
         const uint8_t* sampleData = (const uint8_t*)buf.data();
         const uint32_t sampleLen = (uint32_t)buf.size();
         const std::vector<LineSample>* sampleLines = &fieldLines[f];
-        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates]() {
+        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates,
+                          compressLevel]() {
             PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
-            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates);
+            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates,
+                                         compressLevel);
         });
     }
 
@@ -3047,9 +3074,11 @@ int32_t CodecSelector::analyzeFastq(RoughIOBlock* block, uint64_t inputTotalByte
         const uint8_t* sampleData = (const uint8_t*)buf.data();
         const uint32_t sampleLen = (uint32_t)buf.size();
         const std::vector<LineSample>* sampleLines = &fieldLines[f];
-        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates]() {
+        trials.push_back([&info, f, sampleData, sampleLen, sampleLines, trialCandidates,
+                          compressLevel]() {
             PBGZ_PROF_SCOPE(pbgzprof::READ_TRIAL_BASE + f);
-            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates);
+            info.fields[f] = selectCoder(sampleData, sampleLen, sampleLines, trialCandidates,
+                                         compressLevel);
         });
     }
 

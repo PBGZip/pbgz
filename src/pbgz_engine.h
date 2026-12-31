@@ -204,6 +204,10 @@ public:
     /* Absolute offset of the prior block's container header; -1 means none. */
     virtual int64_t getQualPriorAddress() const { return -1; }
 
+    /* Deferred prior publication: wait until the prior is trained/published or
+       decided absent.  No-op for the normal blocking path. */
+    virtual void waitForQualPrior() {}
+
     /* File-level POS delta prior, parsed from file meta; empty if none. */
     virtual AuxPayloadPtr getPosPrior() { return AuxPayloadPtr(); }
 

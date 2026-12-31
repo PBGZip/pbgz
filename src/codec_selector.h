@@ -69,21 +69,31 @@ public:
      */
     static FieldCodecSelection selectCoder(const uint8_t* data, uint32_t len,
                                            const std::vector<LineSample>* lines,
-                                           const std::vector<CoderType>& candidates);
+                                           const std::vector<CoderType>& candidates,
+                                           uint8_t compressLevel = 5);
 
     /* Convenience overload: rebuilds the historical candidate set (coder_fc; plus
        coder_affix_match when trialAffix; plus coder_bwt_cm when allowBwtCm). */
     static FieldCodecSelection selectCoder(const uint8_t* data, uint32_t len,
                                            bool trialAffix = false,
                                            const std::vector<LineSample>* lines = nullptr,
-                                           bool allowBwtCm = false);
+                                           bool allowBwtCm = false,
+                                           uint8_t compressLevel = 5);
+
+    /* Pick the winner among a field's recorded trial results under the compression
+       level's size/speed policy: levels below 8 and level 9 select by compressed size
+       only; level 8 allows a clearly faster coder to win within a small size penalty.
+       Exposed for tests; outLen receives the chosen coder's measured length. */
+    static CoderType chooseTrialWinner(const FieldCodecSelection& sel, uint8_t compressLevel,
+                                       uint32_t& outLen);
 
     /* Compare coder_bwt_cm and coder_arith on the rebuilt POS delta-varint stream (not
        the raw text). posLines/chrLines supply the per-line samples; returns SKIPPED when
        the stream is too small. */
     static FieldCodecSelection selectPosDeltaCoder(const std::vector<LineSample>& posLines,
                                                    const std::vector<LineSample>& chrLines,
-                                                   std::vector<uint64_t>* varintCounts = nullptr);
+                                                   std::vector<uint64_t>* varintCounts = nullptr,
+                                                   uint8_t compressLevel = 5);
 
     /* Reader-thread second-stage QNAME layout confirmation: accumulates a few lines
        from later blocks and flips info.qnameUseAffix only when the alternative is

@@ -114,6 +114,43 @@ std::vector<Rec> makeCycleRecords(size_t n, uint32_t readLen, uint32_t seed)
     return recs;
 }
 
+/* Wide-alphabet long-read generator: quality spans all printable Phred+33 values
+ * with one dominant value and a long read, matching the long-read / >64-symbol case
+ * that the v5 escape-leaf stream and cycleWrap tier target. */
+std::vector<Rec> makeWideLongRecords(size_t n, uint32_t readLen, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    static const char bases[] = "ACGT";
+    std::vector<Rec> recs;
+    recs.reserve(n);
+    for (size_t r = 0; r < n; r++) {
+        Rec rec;
+        rec.rev = ((r & 1) != 0);
+        rec.qual.resize(readLen);
+        rec.seq.resize(readLen);
+        for (uint32_t c = 0; c < readLen; c++) {
+            rec.seq[c] = bases[rng() % 4];
+            uint32_t pick = rng() % 1000;
+            int symbol;
+            if (pick < 530) {
+                symbol = '~';
+            } else {
+                symbol = (int)('!' + (rng() % 94));
+            }
+            if (c < 94) {
+                symbol = (int)('!' + ((c + r) % 94));   /* ensure the whole alphabet occurs */
+            }
+            rec.qual[c] = (char)symbol;
+        }
+        if (rec.rev) {
+            std::reverse(rec.qual.begin(), rec.qual.end());
+            std::reverse(rec.seq.begin(), rec.seq.end());
+        }
+        recs.push_back(std::move(rec));
+    }
+    return recs;
+}
+
 std::vector<uint32_t> frequencies(const std::vector<Rec>& recs)
 {
     std::vector<uint32_t> freq(256, 0);
@@ -559,4 +596,84 @@ TEST_F(Fcv2CfgTest, NarrowAlphabetRoundTrips)
                   (int32_t)out.size());
         EXPECT_EQ(out, qual);
     }
+}
+
+/* Wide alphabet (> FCV2_TREE_CAP=64) and long-read cycle wrapping round-trip, both
+ * directly and through a v11 prior snapshot, without touching the short-alphabet path. */
+TEST_F(Fcv2CfgTest, WideAlphabetLongReadRoundTrip)
+{
+    std::vector<Rec> recs = makeWideLongRecords(80, 1024, 17);
+    std::vector<uint32_t> freq = frequencies(recs);
+    int distinct = 0;
+    for (uint32_t c : freq) {
+        if (c > 0) ++distinct;
+    }
+    ASSERT_GT(distinct, 64);
+
+    Fcv2Cfg cfg;
+    cfg.cycleMax = 128;
+    cfg.cycleBucket = 8;
+    cfg.prevShift = 2;
+    cfg.cycleWrap = true;
+    EXPECT_TRUE(roundtripWithCfg(recs, cfg));
+
+    /* Prior snapshot round-trip carries cycleWrap in the v11 blob. */
+    std::vector<uint8_t> blob = trainPrior(recs, cfg);
+    ASSERT_FALSE(blob.empty());
+    size_t total = 0;
+    for (const Rec& r : recs) total += r.qual.size();
+    std::vector<uint8_t> comp(total * 2 + (1u << 16), 0);
+    coder_io io(comp.data(), (int32_t)comp.size());
+    bool loaded = false;
+    coder_fcv2 enc(&io, freq, cfg, blob, &loaded);
+    ASSERT_TRUE(loaded);
+    ASSERT_TRUE(encodeAll(enc, recs));
+    int32_t packed = enc.encode_flush();
+    ASSERT_GT(packed, 0);
+
+    coder_io dio(comp.data(), packed);
+    bool decLoaded = false;
+    coder_fcv2 dec(&dio, freq, Fcv2Cfg(), blob, &decLoaded);
+    ASSERT_TRUE(decLoaded);
+    ASSERT_TRUE(decodeAll(dec, recs));
+}
+
+/* Long/wide QUAL selection keeps fcv2 in play with the long-read cycleWrap tier,
+ * while short-alphabet short reads remain on the shipped presets. */
+TEST_F(Fcv2CfgTest, QualSelectorUsesLongTierOnlyForLongOrWide)
+{
+    std::vector<Rec> wide = makeWideLongRecords(100, 800, 23);
+    std::vector<QualSampleRecord> wideRecords;
+    std::vector<uint32_t> wideFreq(256, 0);
+    for (const Rec& r : wide) {
+        QualSampleRecord qr;
+        qr.qual = r.qual;
+        qr.seq = r.seq;
+        qr.rev = r.rev;
+        for (uint8_t ch : qr.qual) ++wideFreq[ch];
+        wideRecords.push_back(std::move(qr));
+    }
+    const std::vector<CoderType> fcv2Only = {CoderType::FCV2};
+    FieldCodecSelection wideSel =
+        QualSelector::select(wideRecords, wideFreq, 8, fcv2Only, false, false);
+    ASSERT_EQ(wideSel.status, FieldStatus::SELECTED);
+    EXPECT_EQ(wideSel.selectedCoder, CoderType::FCV2);
+    EXPECT_TRUE(wideSel.fcv2Params.cycleWrap);
+
+    std::vector<Rec> shortReads = makeCycleRecords(4000, 151, 13);
+    std::vector<QualSampleRecord> shortRecords;
+    std::vector<uint32_t> shortFreq(256, 0);
+    for (const Rec& r : shortReads) {
+        QualSampleRecord qr;
+        qr.qual = r.qual;
+        qr.seq = r.seq;
+        qr.rev = r.rev;
+        for (uint8_t ch : qr.qual) ++shortFreq[ch];
+        shortRecords.push_back(std::move(qr));
+    }
+    FieldCodecSelection shortSel =
+        QualSelector::select(shortRecords, shortFreq, 8, fcv2Only, false, false);
+    ASSERT_EQ(shortSel.status, FieldStatus::SELECTED);
+    EXPECT_EQ(shortSel.selectedCoder, CoderType::FCV2);
+    EXPECT_FALSE(shortSel.fcv2Params.cycleWrap);
 }

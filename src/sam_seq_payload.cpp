@@ -17,6 +17,9 @@
 #include <chrono>
 #include <memory>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "seq_stream_util.h"   /* appendVarint, used by the payload writers */
 #include <cctype>
 #include <cstdio>
@@ -543,6 +546,65 @@ bool deriveMdNm(Reference* reference, int64_t chrStart, uint64_t pos, uint16_t f
                     }
                 };
                 uint32_t i = 0;
+#if defined(__AVX2__)
+                /* x86 AVX2 counterpart of the NEON block match below: compare 32
+                   bases at once and fall back to the per-base path only when a
+                   block contains a mismatch (or N). */
+                if (op.len >= 32) {
+                    const __m256i vLowerA = _mm256_set1_epi8((char)('a' - 1));
+                    const __m256i vLowerZ = _mm256_set1_epi8((char)('z' + 1));
+                    const __m256i vClear = _mm256_set1_epi8((char)0xDF);
+                    const __m256i vN = _mm256_set1_epi8('N');
+                    const __m256i vEqMark = _mm256_set1_epi8('=');
+                    while (i + 32 <= op.len) {
+                        const __m256i cbRaw = _mm256_loadu_si256(
+                            (const __m256i*)(seq + readPos + i));
+                        const __m256i rbRaw = _mm256_loadu_si256(
+                            (const __m256i*)(refScratch.data() + lead + i));
+                        const __m256i cbLower = _mm256_and_si256(
+                            _mm256_cmpgt_epi8(cbRaw, vLowerA),
+                            _mm256_cmpgt_epi8(vLowerZ, cbRaw));
+                        const __m256i rbLower = _mm256_and_si256(
+                            _mm256_cmpgt_epi8(rbRaw, vLowerA),
+                            _mm256_cmpgt_epi8(vLowerZ, rbRaw));
+                        const __m256i cb = _mm256_blendv_epi8(
+                            cbRaw, _mm256_and_si256(cbRaw, vClear), cbLower);
+                        const __m256i rb = _mm256_blendv_epi8(
+                            rbRaw, _mm256_and_si256(rbRaw, vClear), rbLower);
+                        const __m256i isN = _mm256_or_si256(
+                            _mm256_cmpeq_epi8(cb, vN), _mm256_cmpeq_epi8(rb, vN));
+                        const __m256i isMatch = _mm256_or_si256(
+                            _mm256_and_si256(_mm256_cmpeq_epi8(cb, rb),
+                                             _mm256_xor_si256(isN, _mm256_set1_epi8((char)0xFF))),
+                            _mm256_cmpeq_epi8(cb, vEqMark));
+                        const uint32_t matchMask =
+                            (uint32_t)_mm256_movemask_epi8(isMatch);
+                        if (matchMask == 0xFFFFFFFFu) {
+                            matched += 32;
+                            i += 32;
+                            continue;
+                        }
+                        uint32_t mism = ~matchMask;
+                        uint32_t last = 0;
+                        while (mism != 0) {
+                            const uint32_t bit = (uint32_t)__builtin_ctz(mism);
+                            matched += bit - last;
+                            appendNum(matched);
+                            matched = 0;
+                            uint8_t rb = refScratch[lead + i + bit];
+                            if (rb >= (uint8_t)'a' && rb <= (uint8_t)'z') {
+                                rb = (uint8_t)(rb - ((uint8_t)'a' - (uint8_t)'A'));
+                            }
+                            md.push_back((char)rb);
+                            ++nm;
+                            last = bit + 1;
+                            mism &= mism - 1;
+                        }
+                        matched += 32 - last;
+                        i += 32;
+                    }
+                }
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
                 /* Most M blocks match end to end; compare 16 bases at a time and only run the
                    per-base path for a block that has a mismatch.  The canonical form below

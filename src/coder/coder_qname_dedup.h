@@ -36,6 +36,18 @@ public:
         for (uint32_t p = 0; p < 3; ++p) {
             model_plane[p].reset();
         }
+        /* Optional context-coded flags (meta "ctx" = 1..4): context is the last
+           ctx bits of the flag sequence.  Absent/0 keeps the original order-0
+           flag stream, so old archives and non-gated files are unchanged. */
+        flag_ctx_bits = 0;
+        if (io->meta.isMember("ctx")) {
+            const uint32_t c = io->meta["ctx"].asUInt();
+            if (c >= 1 && c <= 4) {
+                flag_ctx_bits = c;
+            }
+        }
+        flag_ctx_mask = (1u << flag_ctx_bits) - 1u;
+        flag_state = 0;
         flushed = false;
     }
 
@@ -60,8 +72,16 @@ public:
             rc.StartEncode();
             io->m = coder_io::MENC;
         }
+        flag_state = 0;
         for (uint32_t i = 0; i < lines; ++i) {
-            model_flag.encodeSymbol(&rc, in[i] ? 1 : 0);
+            const uint32_t bit = in[i] ? 1u : 0u;
+            if (flag_ctx_bits == 0) {
+                model_flag.encodeSymbol(&rc, (uint16_t)bit);
+            } else {
+                const uint32_t ctx = flag_state & flag_ctx_mask;
+                model_flag_ctx[ctx].encodeSymbol(&rc, (uint16_t)bit);
+                flag_state = ((flag_state << 1) | bit) & flag_ctx_mask;
+            }
         }
         for (uint32_t p = 0; p < 3; ++p) {
             const uint8_t *plane = in + lines + (size_t)p * reps;
@@ -85,8 +105,17 @@ public:
             rc.StartDecode();
             io->m = coder_io::MDEC;
         }
+        flag_state = 0;
         for (uint32_t i = 0; i < lines; ++i) {
-            out[i] = (uint8_t)model_flag.decodeSymbol(&rc);
+            uint16_t bit;
+            if (flag_ctx_bits == 0) {
+                bit = model_flag.decodeSymbol(&rc);
+            } else {
+                const uint32_t ctx = flag_state & flag_ctx_mask;
+                bit = model_flag_ctx[ctx].decodeSymbol(&rc);
+                flag_state = ((flag_state << 1) | (uint32_t)(bit & 1u)) & flag_ctx_mask;
+            }
+            out[i] = (uint8_t)bit;
         }
         for (uint32_t p = 0; p < 3; ++p) {
             uint8_t *plane = out + lines + (size_t)p * reps;
@@ -127,7 +156,11 @@ private:
 
     RangeCoder rc;
     SIMPLE_MODEL<2> model_flag;
+    SIMPLE_MODEL<2> model_flag_ctx[16];
     SIMPLE_MODEL<256> model_plane[3];
+    uint32_t flag_ctx_bits = 0;
+    uint32_t flag_ctx_mask = 0;
+    uint32_t flag_state = 0;
     bool flushed;
 };
 

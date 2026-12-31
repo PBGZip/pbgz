@@ -87,6 +87,7 @@ public:
         bamRefs.reset();
         qnameVerdictSnapshot = kVerdictUnset;
         qualCoderSnapshot = kVerdictUnset;
+        qualPriorAllowed = true;
     }
 
     /* Grow the buffer on demand; returns 0 on success, -1 on realloc failure. */
@@ -269,6 +270,11 @@ public:
     int32_t getQnameVerdictSnapshot() const { return qnameVerdictSnapshot; }
     void setQualCoderSnapshot(int32_t v) { qualCoderSnapshot = v; }
     int32_t getQualCoderSnapshot() const { return qualCoderSnapshot; }
+    /* Snapshot of whether the QUAL prior was already published when the reader
+       dispatched this block.  Deferred publication must not depend on worker
+       scheduling, otherwise the set of blocks using the prior changes per run. */
+    void setQualPriorAllowed(bool v) { qualPriorAllowed = v; }
+    bool isQualPriorAllowed() const { return qualPriorAllowed; }
 
 private:
     uint8_t *buffer;
@@ -291,4 +297,5 @@ private:
     std::shared_ptr<const std::vector<BamRef>> bamRefs; /* BAM ref table for worker-side rendering */
     int32_t qnameVerdictSnapshot = kVerdictUnset;
     int32_t qualCoderSnapshot = kVerdictUnset;
+    bool qualPriorAllowed = true;
 };

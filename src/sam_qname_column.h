@@ -22,6 +22,13 @@ struct coder_err_sink;
 /* Cap on distinct values the "dict" layout may carry for one segment. */
 inline constexpr uint32_t kMaxDictEntries = 16;
 
+/* Sparse numeric segment layout ("sparsed"): a sorted delta-coded dictionary plus
+   an adaptive full-bit tree over the dictionary index.  The cap bounds both the
+   per-block dictionary and the 2^width index tree. */
+inline constexpr uint32_t kMaxSparseEntries = 8192;
+inline constexpr uint32_t kSparseMinDistinct = 32;
+inline constexpr uint32_t kSparseMinSpanFactor = 8;
+
 /* Caps for the fixed-alphabet layout ("hexd"): alphabet size and segment length. */
 inline constexpr uint32_t kMaxHexAlphabet = 32;
 inline constexpr uint32_t kMaxHexLen = 64;
@@ -96,14 +103,23 @@ constexpr uint8_t kQnameDigitSplit = 0x01;
 int32_t encodeQnameSplit(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
                          RoughIOBlock* outBlock, coder_err_sink* sink, uint32_t trialLines,
                          Json::Value& fieldMeta, uint32_t& fieldSrcLen,
-                         const std::vector<uint8_t>* lineKeep = nullptr);
+                         const std::vector<uint8_t>* lineKeep = nullptr,
+                         bool allowSparse = false);
 
 /* QNAME dedup layout: the block's first occurrences go through encodeQnameSplit, while
    an exact repeat is a flag plus its line distance in a separate entropy-coded stream.
    `trialLines` limits the sample (0 = whole block). */
 int32_t encodeQnameDedup(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
                          RoughIOBlock* outBlock, coder_err_sink* sink, uint32_t trialLines,
-                         Json::Value& fieldMeta, uint32_t& fieldSrcLen);
+                         Json::Value& fieldMeta, uint32_t& fieldSrcLen,
+                         bool optimize = false);
+
+/* File-level gate for the sparse-numeric QNAME path: true only when the last
+   two segments of the sample are both numeric with a small distinct set over
+   a wide value span (the RNAS x/y shape).  Non-matching files keep the old
+   code path byte-for-byte. */
+bool qnameSparseNumericFits(const QnameColumnInput& in, const IdSplitAnalysis& analysis,
+                            uint32_t trialLines);
 
 /* Same, with coder_qname: the column as one stream, deduplicated across lines. */
 int32_t encodeQnameByQname(const QnameColumnInput& in, RoughIOBlock* outBlock, coder_err_sink* sink,
